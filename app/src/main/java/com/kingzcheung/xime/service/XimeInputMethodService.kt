@@ -883,6 +883,17 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
         predictionManager.getPrediction(contextText)
     }
 
+    /**
+     * 手写定稿等不经过 commitText 的上屏路径，补发一次联想请求。
+     * 与 commitText 内的逻辑保持一致，否则手写永远不会出现联想词。
+     */
+    internal fun requestPredictionAfterHandwritingCommit() {
+        if (!isChineseMode || uiState.value.isAsciiMode) return
+        mainHandler.post {
+            getPredictionFromPlugin(predictionManager.lastCommittedText)
+        }
+    }
+
     internal fun requestEnglishAssociations(prefix: String) {
         serviceScope.launch {
             val candidates = predictionManager.getEnglishAssociations(
@@ -1397,6 +1408,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
                                     floatingOffsetY = state.floatingOffsetY,
                                     floatingMinOffsetY = floatingMinY,
                                     t9ResetSignal = state.t9ResetSignal,
+                                    handwritingResetSignal = state.handwritingResetSignal,
                                     swipeCancelEpoch = state.swipeCancelEpoch,
                                     t9RightCandidateSelectedCount = state.t9RightCandidateSelectedCount,
                                     t9SelectedCandidatePinyin = state.t9SelectedCandidatePinyin,
@@ -1999,6 +2011,9 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
         }
         uiState.value = uiState.value.copy(
             t9ResetSignal = uiState.value.t9ResetSignal + 1,
+            // 手写候选/笔迹是 KeyboardView 内的本地状态，收键盘或结束输入后必须显式通知清理，
+            // 否则再次点输入框时旧的候选仍会显示。
+            handwritingResetSignal = uiState.value.handwritingResetSignal + 1,
             t9RightCandidateSelectedCount = 0,
             t9SelectedCandidatePinyin = ""
         )

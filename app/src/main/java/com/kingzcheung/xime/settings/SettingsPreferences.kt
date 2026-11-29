@@ -910,6 +910,16 @@ object SettingsPreferences {
         ).apply()
     }
 
+    /** 手写候选是否过滤特殊符号与纯部首字形（默认开启；「一」等普通汉字保留）。 */
+    private const val KEY_HANDWRITING_FILTER_SYMBOLS = "handwriting_filter_symbols"
+
+    fun isHandwritingFilterSymbolsEnabled(context: Context): Boolean =
+        getPrefs(context).getBoolean(KEY_HANDWRITING_FILTER_SYMBOLS, true)
+
+    fun setHandwritingFilterSymbolsEnabled(context: Context, enabled: Boolean) {
+        getPrefs(context).edit().putBoolean(KEY_HANDWRITING_FILTER_SYMBOLS, enabled).apply()
+    }
+
     const val KEY_CLIPBOARD_SYNC_ENABLED = "clipboard_sync_enabled"
     const val KEY_CLIPBOARD_SYNC_PLUGIN_ID = "clipboard_sync_plugin_id"
     /** 剪贴板同步启用的通道（逗号分隔，首个为优先通道）。 */

@@ -36,6 +36,7 @@ data class InputUIState(
     val isDeploying: Boolean = false,
     val deploymentMessage: String = "",
     val inputSessionId: Long = 0,
+    val handwritingResetSignal: Long = 0,
     val t9ResetSignal: Long = 0,
     val swipeCancelEpoch: Long = 0,
     val t9RightCandidateSelectedCount: Long = 0,

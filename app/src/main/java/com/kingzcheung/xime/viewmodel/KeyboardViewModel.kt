@@ -78,6 +78,8 @@ data class KeyboardUiState(
     val floatingOffsetY: Int = 0,
     val floatingMinOffsetY: Int = 0,
     val t9ResetSignal: Long = 0L,
+    // 键盘隐藏/输入结束时自增，通知 UI 清理手写候选与笔迹等本地状态
+    val handwritingResetSignal: Long = 0L,
     val swipeCancelEpoch: Long = 0L,
     val t9RightCandidateSelectedCount: Long = 0L,
     val t9SelectedCandidatePinyin: String = "",

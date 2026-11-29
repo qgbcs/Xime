@@ -169,6 +169,8 @@ internal class ImeTextCommit(private val service: XimeInputMethodService) {
         if (service.isChineseMode) {
             service.predictionManager.appendCommittedText(text)
             service.predictionManager.recordInput(text)
+            // 手写定稿不走 commitText，需要单独请求联想，否则候选栏不会有联想词
+            service.requestPredictionAfterHandwritingCommit()
         }
     }
 

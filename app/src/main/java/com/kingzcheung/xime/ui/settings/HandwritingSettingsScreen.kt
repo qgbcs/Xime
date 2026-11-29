@@ -2,7 +2,9 @@ package com.kingzcheung.xime.ui.settings
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
@@ -13,14 +15,17 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -33,6 +38,9 @@ fun HandwritingSettingsContent(onBack: () -> Unit) {
     val context = LocalContext.current
     var strokeWaitMs by remember {
         mutableIntStateOf(SettingsPreferences.getHandwritingStrokeWaitMs(context))
+    }
+    var filterSymbols by remember {
+        mutableStateOf(SettingsPreferences.isHandwritingFilterSymbolsEnabled(context))
     }
 
     Scaffold(
@@ -96,6 +104,38 @@ fun HandwritingSettingsContent(onBack: () -> Unit) {
                             text = "范围 150–2000 ms，默认 500 ms（越短上屏越快，越长越适合慢写）",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                })
+            }
+            item {
+                SettingsSection(title = "候选", content = {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "过滤特殊符号与偏旁部首",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = "默认开启：手写候选只保留汉字，去掉符号、字母、数字及康熙部首等纯部首字形；" +
+                                    "「一」这类常用汉字仍然保留。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 4.dp)
+                            )
+                        }
+                        Switch(
+                            checked = filterSymbols,
+                            onCheckedChange = {
+                                filterSymbols = it
+                                SettingsPreferences.setHandwritingFilterSymbolsEnabled(context, it)
+                            }
                         )
                     }
                 })

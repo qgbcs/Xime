@@ -293,6 +293,16 @@ fun KeyboardView(
             var handwritingClearSignal by remember { mutableIntStateOf(0) }
             var isHandwritingLookup by remember { mutableStateOf(false) }
 
+            // 手写候选/注释/找字态/笔迹都是本组合内的本地状态，不随 service 的 CandidateState 重置。
+            // 收键盘（onWindowHidden）或结束输入时服务层递增 resetSignal，这里显式清理，
+            // 避免再次点输入框时上一次的候选仍然显示。
+            LaunchedEffect(state.inputSessionId, state.handwritingResetSignal) {
+                handwritingCandidates = emptyList()
+                handwritingComments = emptyList()
+                isHandwritingLookup = false
+                handwritingClearSignal++
+            }
+
             val isHandwritingPage = page is KeyboardPage.Main && (page as KeyboardPage.Main).type == MainType.HANDWRITING
             val showHandwritingCandidates = (isHandwritingPage || isHandwritingLookup) && handwritingCandidates.isNotEmpty()
 
@@ -734,7 +744,11 @@ fun KeyboardView(
                                 modifier = Modifier.weight(1f).then(cursorMod),
                                 isHandwritingLookup = isHandwritingLookup,
                                 onHandwritingCandidates = { candidates ->
-                                    val chars = candidates.map { it.char }
+                                    val rawChars = candidates.map { it.char }
+                                    // 手写候选过滤：默认只保留汉字，去掉符号/字母/数字与康熙部首
+                                    val chars = if (SettingsPreferences
+                                            .isHandwritingFilterSymbolsEnabled(context)
+                                    ) filterHandwritingCandidates(rawChars) else rawChars
                                     handwritingCandidates = chars
                                     handwritingComments = chars.map { RimeEngine.getInstance().lookupText(it) }
                                 },
@@ -786,7 +800,11 @@ fun KeyboardView(
                                 }
                             },
                             onCandidates = { candidates ->
-                                val chars = candidates.map { it.char }
+                                val rawChars = candidates.map { it.char }
+                                // 默认过滤特殊符号与纯部首字形，保留「一」等普通汉字
+                                val chars = if (SettingsPreferences
+                                        .isHandwritingFilterSymbolsEnabled(context)
+                                ) filterHandwritingCandidates(rawChars) else rawChars
                                 handwritingCandidates = chars
                                 handwritingComments = emptyList()
                                 // 停笔等待时间到：首选自动上屏为“等待态”，可再点候选替换
@@ -1210,4 +1228,34 @@ private fun VoiceStatusLabel(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
         )
     }
+}
+
+/**
+ * 手写候选过滤：只保留 CJK 统一汉字码位。
+ * 这样会去掉标点/字母/数字等特殊符号，以及康熙部首（U+2F00–U+2FDF）、
+ * 部首补充（U+2E80–U+2EFF）、笔画（U+31C0–U+31EF）这类纯部首字形；
+ * 而“一”“二”等在统一汉字区内的常用字不受影响。
+ */
+private fun isCjkIdeographCodePoint(cp: Int): Boolean =
+    cp in 0x4E00..0x9FFF ||    // CJK 统一汉字
+        cp in 0x3400..0x4DBF ||  // 扩展 A
+        cp in 0xF900..0xFAFF ||  // 兼容汉字
+        cp in 0x20000..0x323AF   // 扩展 B 及以后
+
+/** 统一汉字区内的纯偏旁/笔画字形（常见手写候选里的“部首字”），默认过滤；不含「一」等常用字。 */
+private val HANDWRITING_RADICAL_ONLY = setOf(
+    '丶', '丿', '丨', '亅', '乚', '乛',
+    '亻', '氵', '扌', '忄', '阝', '刂', '讠', '钅', '纟',
+    '艹', '辶', '宀', '犭', '饣', '礻', '衤', '疒',
+    '卩', '廴', '匚', '匸', '凵', '冂', '冖', '勹'
+)
+
+private fun filterHandwritingCandidates(candidates: List<String>): List<String> {
+    val kept = candidates.filter { s ->
+        s.isNotEmpty() &&
+            s.codePoints().allMatch { cp -> isCjkIdeographCodePoint(cp) } &&
+            s.none { it in HANDWRITING_RADICAL_ONLY }
+    }
+    // 全部被过滤时退回原列表，避免没有任何候选可选
+    return kept.ifEmpty { candidates }
 }
