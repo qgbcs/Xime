@@ -29,6 +29,7 @@ fun SettingsScreen(
                 onNavigateToMarket = { navController.navigate(SettingsRoutes.Market) },
                 onNavigateToTheme = { navController.navigate(SettingsRoutes.Theme) },
                 onNavigateToKeyEffect = { navController.navigate(SettingsRoutes.KeyEffect) },
+                onNavigateToHandwriting = { navController.navigate(SettingsRoutes.Handwriting) },
                 onNavigateToLayoutDisplay = { navController.navigate(SettingsRoutes.LayoutDisplay) },
                 onNavigateToDictionary = { navController.navigate(SettingsRoutes.Dictionary) },
                 onNavigateToPlugins = { navController.navigate(SettingsRoutes.Plugins) },
@@ -145,6 +146,11 @@ fun SettingsScreen(
         }
         composable(SettingsRoutes.KeyEffect) {
             KeyEffectSettingsContent(
+                onBack = { navController.popBackStack() }
+            )
+        }
+        composable(SettingsRoutes.Handwriting) {
+            HandwritingSettingsContent(
                 onBack = { navController.popBackStack() }
             )
         }

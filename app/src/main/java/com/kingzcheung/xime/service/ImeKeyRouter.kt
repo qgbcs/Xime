@@ -39,6 +39,8 @@ internal class ImeKeyRouter(private val service: XimeInputMethodService) {
 
     internal fun handleKeyPress(key: String, isShifted: Boolean) {
         ImeEventBridge.key(key, isShifted)
+        // 手写等待态遇到任意按键即定稿，避免组字区残留
+        service.textCommit.finishHandwritingPending()
         if (service.uiState.value.quickSendFormFocused) {
             when (key) {
                 "enter" -> {

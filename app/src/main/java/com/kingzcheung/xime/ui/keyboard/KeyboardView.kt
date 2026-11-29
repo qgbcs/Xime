@@ -423,7 +423,7 @@ fun KeyboardView(
                 callbacks = CandidateBarCallbacks(
                     onCandidateSelect = { index, candidate ->
                         if (showHandwritingCandidates && index in handwritingCandidates.indices) {
-                            callbacks.onCommitText?.invoke(candidate)
+                            callbacks.onHandwritingReplacePending?.invoke(candidate)
                             handwritingCandidates = emptyList()
                             handwritingComments = emptyList()
                             handwritingClearSignal++
@@ -481,7 +481,7 @@ fun KeyboardView(
                         val handwritingIndex = handwritingCandidates.indexOf(candidate)
                         if (showHandwritingCandidates && handwritingIndex >= 0) {
                             val ch = handwritingCandidates[handwritingIndex]
-                            callbacks.onCommitText?.invoke(ch)
+                            callbacks.onHandwritingReplacePending?.invoke(ch)
                             handwritingCandidates = emptyList()
                             handwritingComments = emptyList()
                             handwritingClearSignal++
@@ -755,6 +755,8 @@ fun KeyboardView(
                                 when (key) {
                                     "delete" -> {
                                         if (handwritingCandidates.isNotEmpty()) {
+                                            // 等待态：删除键先结束等待，候选栏回到常规
+                                            callbacks.onHandwritingFinishPending?.invoke()
                                             handwritingCandidates = emptyList()
                                             handwritingComments = emptyList()
                                             handwritingClearSignal++
@@ -770,8 +772,8 @@ fun KeyboardView(
                                     }
                                     "space" -> {
                                         if (handwritingCandidates.isNotEmpty()) {
-                                            val ch = handwritingCandidates[0]
-                                            callbacks.onCommitText?.invoke(ch)
+                                            // 首选已在停笔时自动上屏，空格只负责定稿
+                                            callbacks.onHandwritingFinishPending?.invoke()
                                             handwritingCandidates = emptyList()
                                             handwritingComments = emptyList()
                                             handwritingClearSignal++
@@ -784,9 +786,16 @@ fun KeyboardView(
                                 }
                             },
                             onCandidates = { candidates ->
-                                handwritingCandidates = candidates.map { it.char }
+                                val chars = candidates.map { it.char }
+                                handwritingCandidates = chars
                                 handwritingComments = emptyList()
+                                // 停笔等待时间到：首选自动上屏为“等待态”，可再点候选替换
+                                chars.firstOrNull()?.let { callbacks.onHandwritingCommitPending?.invoke(it) }
                             },
+                            onStrokeStart = { callbacks.onHandwritingFinishPending?.invoke() },
+                            strokeWaitMs = SettingsPreferences
+                                .getHandwritingStrokeWaitMs(LocalContext.current)
+                                .toLong(),
                             onButtonFeedback = { key ->
                                 callbacks.onKeyPressDown?.invoke(key)
                             },

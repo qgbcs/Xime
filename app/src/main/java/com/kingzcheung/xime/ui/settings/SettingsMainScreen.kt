@@ -38,6 +38,7 @@ import androidx.compose.material.icons.twotone.Ballot
 import androidx.compose.material.icons.twotone.Build
 import androidx.compose.material.icons.twotone.CloudSync
 import androidx.compose.material.icons.twotone.Description
+import androidx.compose.material.icons.twotone.Edit
 import androidx.compose.material.icons.twotone.Extension
 import androidx.compose.material.icons.twotone.GraphicEq
 import androidx.compose.material.icons.twotone.Info
@@ -140,6 +141,7 @@ fun SettingsMainContent(
     onNavigateToMarket: () -> Unit = {},
     onNavigateToTheme: () -> Unit,
     onNavigateToKeyEffect: () -> Unit,
+    onNavigateToHandwriting: () -> Unit = {},
     onNavigateToLayoutDisplay: () -> Unit,
     onNavigateToDictionary: () -> Unit,
     onNavigateToPlugins: () -> Unit,
@@ -366,6 +368,18 @@ fun SettingsMainContent(
                         title = "布局与显示",
                         subtitle = "候选词显示、键盘布局等",
                         onClick = onNavigateToLayoutDisplay,
+                        showArrow = true
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 56.dp),
+                        thickness = 0.5.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                    )
+                    SettingsItem(
+                        icon = Icons.TwoTone.Edit,
+                        title = "手写",
+                        subtitle = "笔画等待时间、自动上屏",
+                        onClick = onNavigateToHandwriting,
                         showArrow = true
                     )
                 })

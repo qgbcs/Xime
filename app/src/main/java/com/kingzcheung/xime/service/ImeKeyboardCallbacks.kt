@@ -203,6 +203,9 @@ internal fun rememberImeKeyboardCallbacks(
             },
             onKeyboardTopPositioned = { top -> service.stableKeyboardTopPx = top },
             onCommitText = { text -> service.textCommit.commitClipboardText(text) },
+            onHandwritingCommitPending = { text -> service.textCommit.commitHandwritingPending(text) },
+            onHandwritingReplacePending = { text -> service.textCommit.replaceHandwritingPending(text) },
+            onHandwritingFinishPending = { service.textCommit.finishHandwritingPending() },
             onDeleteText = { count -> service.textCommit.deleteClipboardChars(count) },
             onQuickSend = {},
             onKeyboardResize = {

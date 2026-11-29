@@ -135,6 +135,43 @@ internal class ImeTextCommit(private val service: XimeInputMethodService) {
         service.commitText(text)
     }
 
+    /** 手写等待态文本：以组字态上屏，候选栏仍可替换，直到下一次输入/按键时定稿。 */
+    private var handwritingPendingText: String? = null
+
+    /** 手写识别完成后自动上屏首选字（组字态）。 */
+    internal fun commitHandwritingPending(text: String) {
+        if (text.isEmpty()) return
+        // 上一笔的等待态先定稿，避免新旧组字区互相覆盖
+        finishHandwritingPending()
+        val ic = service.currentInputConnection ?: return
+        ic.setComposingText(text, 1)
+        handwritingPendingText = text
+    }
+
+    /** 候选栏换字：替换等待态文字并立即定稿。 */
+    internal fun replaceHandwritingPending(text: String) {
+        if (text.isEmpty()) return
+        if (handwritingPendingText == null) {
+            service.commitText(text)
+            return
+        }
+        val ic = service.currentInputConnection ?: return
+        ic.setComposingText(text, 1)
+        handwritingPendingText = text
+        finishHandwritingPending()
+    }
+
+    /** 结束手写等待态（写入宿主为普通文本）。 */
+    internal fun finishHandwritingPending() {
+        val text = handwritingPendingText ?: return
+        handwritingPendingText = null
+        service.currentInputConnection?.finishComposingText()
+        if (service.isChineseMode) {
+            service.predictionManager.appendCommittedText(text)
+            service.predictionManager.recordInput(text)
+        }
+    }
+
     internal fun deleteClipboardChars(count: Int) {
         service.currentInputConnection?.deleteSurroundingText(count, 0)
     }
