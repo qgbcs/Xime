@@ -18,6 +18,12 @@ data class KeyboardCallbacks(
     val onClipboard: (() -> Unit)? = null,
     val onClipboardSelect: ((String) -> Unit)? = null,
     val onCommitText: ((String) -> Unit)? = null,
+    /** 手写识别结果自动上屏：以组字态写入，仍可被候选栏替换。 */
+    val onHandwritingCommitPending: ((String) -> Unit)? = null,
+    /** 手写等待态被候选换字：替换后立即定稿。 */
+    val onHandwritingReplacePending: ((String) -> Unit)? = null,
+    /** 手写等待态定稿：开始下一笔、按空格/删除或切换键盘时调用。 */
+    val onHandwritingFinishPending: (() -> Unit)? = null,
     val onDeleteText: ((Int) -> Unit)? = null,
     val onQuickSend: (() -> Unit)? = null,
     val onKeyboardResize: (() -> Unit)? = null,

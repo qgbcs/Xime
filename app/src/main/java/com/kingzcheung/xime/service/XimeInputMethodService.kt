@@ -1975,6 +1975,8 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
     private fun clearInputState() {
         calculatorEngine.clear()
         rimeEngine.clearComposition()
+        // 输入结束/键盘隐藏：手写等待态立即定稿，避免组字区随连接断开而丢失
+        textCommit.finishHandwritingPending()
         t9PartialSegments.clear()
         partialCandidateSegments.clear()
         // 输入法隐藏/结束输入：静默停止语音会话，丢弃未识别文本，避免迟到结果写入新输入框
@@ -2226,6 +2228,8 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
     }
 
     override fun commitText(text: String) {
+        // 手写等待态先定稿，避免后续上屏内容并入组字区
+        textCommit.finishHandwritingPending()
         // 剪贴板历史搜索态：RIME 上屏（拼音候选/空格首选/标点/英文键）一律重定向到搜索框，
         // 绝不写入宿主输入框；同时跳过联想学习，避免搜索词污染用户语言模型。
         if (uiState.value.clipboardSearchActive) {

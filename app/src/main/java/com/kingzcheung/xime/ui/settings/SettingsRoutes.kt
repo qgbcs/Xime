@@ -12,6 +12,7 @@ object SettingsRoutes {
     const val PluginMarketDetail = "plugin_market_detail/{pluginId}"
     const val Theme = "theme"
     const val KeyEffect = "key_effect"
+    const val Handwriting = "handwriting"
     const val LayoutDisplay = "layout_display"
     const val Dictionary = "dictionary"
     const val Plugins = "plugins"

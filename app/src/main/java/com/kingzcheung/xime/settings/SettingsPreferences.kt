@@ -891,6 +891,25 @@ object SettingsPreferences {
         getPrefs(context).edit().putInt(KEY_CANDIDATE_TEXT_SIZE, size).apply()
     }
 
+    /** 手写笔画等待时间：停笔超过该时长即视为当前字写完。 */
+    private const val KEY_HANDWRITING_STROKE_WAIT_MS = "handwriting_stroke_wait_ms"
+    const val HANDWRITING_STROKE_WAIT_MS_MIN = 150
+    const val HANDWRITING_STROKE_WAIT_MS_MAX = 2000
+    const val HANDWRITING_STROKE_WAIT_MS_DEFAULT = 500
+
+    fun getHandwritingStrokeWaitMs(context: Context): Int =
+        getPrefs(context).getInt(
+            KEY_HANDWRITING_STROKE_WAIT_MS,
+            HANDWRITING_STROKE_WAIT_MS_DEFAULT
+        ).coerceIn(HANDWRITING_STROKE_WAIT_MS_MIN, HANDWRITING_STROKE_WAIT_MS_MAX)
+
+    fun setHandwritingStrokeWaitMs(context: Context, ms: Int) {
+        getPrefs(context).edit().putInt(
+            KEY_HANDWRITING_STROKE_WAIT_MS,
+            ms.coerceIn(HANDWRITING_STROKE_WAIT_MS_MIN, HANDWRITING_STROKE_WAIT_MS_MAX)
+        ).apply()
+    }
+
     const val KEY_CLIPBOARD_SYNC_ENABLED = "clipboard_sync_enabled"
     const val KEY_CLIPBOARD_SYNC_PLUGIN_ID = "clipboard_sync_plugin_id"
     /** 剪贴板同步启用的通道（逗号分隔，首个为优先通道）。 */

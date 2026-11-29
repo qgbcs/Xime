@@ -25,7 +25,6 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -44,7 +43,6 @@ import com.kingzcheung.xime.handwriting.StrokePoint
 import com.kingzcheung.xime.handwriting.renderStrokes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
@@ -52,6 +50,10 @@ fun HandwritingKeyboardLayout(
     onKeyPress: (String) -> Unit = {},
     onCandidates: ((List<HandwritingCandidate>) -> Unit)? = null,
     onButtonFeedback: ((String) -> Unit)? = null,
+    /** 开始一笔新笔画：用于让服务层把上一个等待态字定稿。 */
+    onStrokeStart: (() -> Unit)? = null,
+    /** 笔画等待时间：停笔超过该时长视为当前字写完并触发识别。 */
+    strokeWaitMs: Long = 500L,
     keyTextColor: Color = Color(0xFF333333),
     keyBackgroundColor: Color = Color(0xFFE0E0E0),
     specialKeyBackgroundColor: Color = Color(0xFFD0D0D0),
@@ -66,7 +68,6 @@ fun HandwritingKeyboardLayout(
     var lastStrokeEndMs by remember { mutableLongStateOf(0L) }
     var pressedButton by remember { mutableIntStateOf(-1) }
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val density = androidx.compose.ui.platform.LocalDensity.current
     val sheetWPx = with(density) { 56.dp.toPx() }
     val barHPx = with(density) { 48.dp.toPx() }
@@ -76,15 +77,6 @@ fun HandwritingKeyboardLayout(
             HandwritingEngine.initialize(context)
         }
     }
-
-    LaunchedEffect(lastStrokeEndMs) {
-        if (lastStrokeEndMs > 0L) {
-            delay(1000L)
-            strokes.clear()
-            dragVersion++
-        }
-    }
-    LaunchedEffect(clearSignal) { strokes.clear(); dragVersion++ }
 
     suspend fun runPrediction() {
         if (!HandwritingEngine.isInitialized()) return
@@ -100,6 +92,19 @@ fun HandwritingKeyboardLayout(
     fun onStrokeEnd() {
         lastStrokeEndMs = System.currentTimeMillis()
     }
+
+    LaunchedEffect(lastStrokeEndMs, strokeWaitMs) {
+        if (lastStrokeEndMs > 0L) {
+            // 停笔达到“笔画等待时间”才认为这个字写完：识别并回调，随后清空笔迹。
+            delay(strokeWaitMs)
+            if (strokes.isNotEmpty()) {
+                runPrediction()
+            }
+            strokes.clear()
+            dragVersion++
+        }
+    }
+    LaunchedEffect(clearSignal) { strokes.clear(); dragVersion++ }
 
     Box(modifier = modifier.fillMaxSize().padding(bottom = bottomPaddingDp.dp)) {
         Column(
@@ -212,6 +217,7 @@ fun HandwritingKeyboardLayout(
                                         lastStrokeEndMs = 0L
                                         dragged = true
                                         pressedButton = -1
+                                        onStrokeStart?.invoke()
                                         currentStrokePoints = listOf(StrokePoint(sx, sy))
                                         dragVersion++
                                     }
@@ -228,9 +234,6 @@ fun HandwritingKeyboardLayout(
                                     }
                                     currentStrokePoints = emptyList()
                                     onStrokeEnd()
-                                    if (strokes.isNotEmpty()) {
-                                        scope.launch { runPrediction() }
-                                    }
                                 } else {
                                         if (sx >= w - sheetWPx && sy < h - barHPx) {
                                         val cellH = (h - barHPx) / 5f
