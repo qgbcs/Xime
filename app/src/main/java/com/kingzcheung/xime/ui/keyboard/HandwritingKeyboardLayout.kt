@@ -13,8 +13,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Backspace
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -69,7 +73,6 @@ fun HandwritingKeyboardLayout(
     var pressedButton by remember { mutableIntStateOf(-1) }
     val context = LocalContext.current
     val density = androidx.compose.ui.platform.LocalDensity.current
-    val sheetWPx = with(density) { 56.dp.toPx() }
     val barHPx = with(density) { 48.dp.toPx() }
 
     LaunchedEffect(Unit) {
@@ -107,27 +110,69 @@ fun HandwritingKeyboardLayout(
     LaunchedEffect(clearSignal) { strokes.clear(); dragVersion++ }
 
     Box(modifier = modifier.fillMaxSize().padding(bottom = bottomPaddingDp.dp)) {
-        Column(
+        // 左上角提示
+        Text(
+            text = "手写",
+            modifier = Modifier.align(Alignment.TopStart).padding(start = 16.dp, top = 12.dp),
+            color = keyTextColor.copy(alpha = 0.35f),
+            fontSize = 12.sp
+        )
+
+        // 右侧标点列：单张浅色圆角卡片，4 个等分格
+        Box(
             modifier = Modifier
-                .align(Alignment.CenterEnd)
+                .align(Alignment.TopEnd)
                 .fillMaxHeight()
+                .padding(top = 62.dp, end = 4.dp, bottom = 60.dp)
                 .width(56.dp)
-                .padding(end = 4.dp, top = 4.dp, bottom = 52.dp),
-            verticalArrangement = Arrangement.SpaceEvenly
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0x12000000))
         ) {
-            listOf("，", "。", "？", "！", "删除").forEachIndexed { i, text ->
-                val pressed = pressedButton == i
-                Box(
-                    modifier = Modifier.weight(1f).fillMaxWidth().padding(1.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(if (pressed) Color(0x80000000) else Color(0x12000000)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(text, color = keyTextColor, fontSize = 16.sp,
-                        fontWeight = if (text.length <= 1) FontWeight.Normal else FontWeight.Medium,
-                        textAlign = TextAlign.Center)
+            Column(modifier = Modifier.fillMaxSize()) {
+                listOf("，", "。", "？", "！").forEachIndexed { i, text ->
+                    if (i > 0) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(0.5.dp)
+                                .background(Color(0x1A000000))
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .background(if (pressedButton == i) Color(0x80000000) else Color.Transparent),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = text,
+                            color = keyTextColor,
+                            fontSize = 18.sp,
+                            textAlign = TextAlign.Center
+                        )
+                    }
                 }
             }
+        }
+
+        // 删除键：书写区右上角
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(end = 4.dp, top = 14.dp)
+                .width(56.dp)
+                .height(40.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(if (pressedButton == 4) Color(0x80000000) else Color(0x12000000)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Backspace,
+                contentDescription = "删除",
+                tint = keyTextColor,
+                modifier = Modifier.size(20.dp)
+            )
         }
 
         Row(
@@ -168,13 +213,6 @@ fun HandwritingKeyboardLayout(
             }
         }
 
-        val buttonActions = remember {
-            listOf(
-                listOf("，" to "，", "。" to "。", "？" to "？", "！" to "！", "删除" to "delete"),
-                emptyList()
-            )
-        }
-
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -188,11 +226,22 @@ fun HandwritingKeyboardLayout(
                         val w = size.width.toFloat()
                         val h = size.height.toFloat()
 
+                        val padInsetPx = 4.dp.toPx()
+                        val colWidthPx = 56.dp.toPx()
+                        val delTopPx = 14.dp.toPx()
+                        val delBottomPx = delTopPx + 40.dp.toPx()
+                        val punctTopPx = delBottomPx + 8.dp.toPx()
+                        val punctBottomPx = h - barHPx - padInsetPx - 8.dp.toPx()
+                        val colLeftPx = w - padInsetPx - colWidthPx
+
+                        fun columnIndex(y: Float): Int {
+                            if (y < delBottomPx) return 4
+                            val cellH = (punctBottomPx - punctTopPx) / 4f
+                            return ((y - punctTopPx) / cellH).toInt().coerceIn(0, 3)
+                        }
+
                         pressedButton = when {
-                            sx >= w - sheetWPx && sy < h - barHPx -> {
-                                val cellH = (h - barHPx) / 5f
-                                ((sy / cellH).toInt().coerceIn(0, 4))
-                            }
+                            sx >= colLeftPx && sy <= punctBottomPx -> columnIndex(sy)
                             sy >= h - barHPx -> {
                                 val seg = w / 5.2f
                                 val btnIdx = when {
@@ -235,11 +284,12 @@ fun HandwritingKeyboardLayout(
                                     currentStrokePoints = emptyList()
                                     onStrokeEnd()
                                 } else {
-                                        if (sx >= w - sheetWPx && sy < h - barHPx) {
-                                        val cellH = (h - barHPx) / 5f
-                                        val idx = (sy / cellH).toInt().coerceIn(0, 4)
-                                        onButtonFeedback?.invoke(listOf("，", "。", "？", "！", "delete")[idx])
-                                        onKeyPress(listOf("，", "。", "？", "！", "delete")[idx])
+                                    if (sx >= colLeftPx && sy <= punctBottomPx) {
+                                        val idx = columnIndex(sy)
+                                        val action = if (idx == 4) "delete"
+                                            else listOf("，", "。", "？", "！")[idx]
+                                        onButtonFeedback?.invoke(action)
+                                        onKeyPress(action)
                                     } else if (sy >= h - barHPx) {
                                         val seg = w / 5.2f
                                         val idx = when {
