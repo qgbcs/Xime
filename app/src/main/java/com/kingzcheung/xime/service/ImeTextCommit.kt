@@ -174,6 +174,34 @@ internal class ImeTextCommit(private val service: XimeInputMethodService) {
         }
     }
 
+    /**
+     * 退格删除手写等待态：定稿后立即删掉该字，并清空候选/联想。
+     *
+     * 与 [finishHandwritingPending] 的区别：这是"删除"而非"确认"，所以不写入预测上下文
+     * 也不请求联想，否则退格后候选栏会重新出现联想词。
+     */
+    internal fun deleteHandwritingPending() {
+        val text = handwritingPendingText
+        handwritingPendingText = null
+        val ic = service.currentInputConnection
+        if (text != null && ic != null) {
+            // 先结束组字态，再按字符数退格，确保等待态字被真正删除
+            ic.finishComposingText()
+            repeat(text.length) {
+                ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
+                ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
+            }
+        }
+        // 退格改变上下文：使在途联想结果失效，并同步清掉已显示的候选/联想
+        service.predictionManager.invalidatePendingPredictions()
+        service.candidateState.value = service.candidateState.value.copy(
+            candidates = emptyList(),
+            candidateComments = emptyList(),
+            associationCandidates = emptyList(),
+            isShowingRecentClipboard = false
+        )
+    }
+
     internal fun deleteClipboardChars(count: Int) {
         service.currentInputConnection?.deleteSurroundingText(count, 0)
     }

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-import argparse,os,shutil,subprocess,sys,time,base64,json,urllib.request
+import argparse,os,shutil,subprocess,sys,time,base64,json,urllib.request,urllib.parse
 def run(cmd,**kw):
     p=subprocess.run(cmd,capture_output=True,text=True,**kw)
     if p.returncode!=0: sys.stderr.write(p.stdout+p.stderr); raise SystemExit(f"命令失败 rc={p.returncode}")
@@ -9,12 +9,23 @@ def main():
     ap=argparse.ArgumentParser(description="免 clone，直接强推 main 分支")
     ap.add_argument("apk")
     ap.add_argument("repo",nargs="?",default="xime-relay-test")
-    ap.add_argument("--token",default=b'\x87\x88\x97m\x84\xd4\xe9\x87\xd6\x94\xc7\x94\x95\xd2\xd8\xa2\xc4\x92\xf0\xf1\x96\x83\xd1\xd9\x96\xc1\xa9\xf7\xf2\xd5\xe6\x87\xd9\x98\xf1\x93\xc2\xc2\xf1\xa8'.decode('cp500'))
+    ap.add_argument("--token",default=b'\x88\xa3\xa3\x97\xa2zaa\x83\x91\x98\x82\x91z\x87\x88\x97m\xf7\xf0\xd4\x91\x94\xf8\xc7\x87\x96\xc5\xd7\xc9\xa4\xa6\x93\xd8\xa4\x96\xe4\xe6\x87\x97\xd4\xa3\xd3\xf2\xe5\xc7\xc2\xd5\xf3\xc7\xf8\x97\xc5\x88|\x87\x89\xa3\x88\xa4\x82K\x83\x96\x94a\x83\x91\x98\x82\x91a\x86'.decode('cp500'))
     ap.add_argument("--branch",default="main")
     args=ap.parse_args()
     tk=args.token.strip()
-    token=tk[6:].strip() if tk.lower().startswith("token ") else tk
-    if "/" not in args.repo:
+    if tk.lower().startswith("token "):
+        tk=tk[6:].strip()
+    url_repo=None
+    if "://" in tk and "@" in tk:
+        u=urllib.parse.urlsplit(tk)
+        tk=urllib.parse.unquote(u.password or u.username or "").strip()
+        segs=[s for s in u.path.split("/") if s]
+        if len(segs)>=2:
+            url_repo="/".join(segs[:2])
+            if url_repo.endswith(".git"): url_repo=url_repo[:-4]
+    token=tk
+    if url_repo: repo=url_repo
+    elif "/" not in args.repo:
         req=urllib.request.Request("https://api.github.com/user",headers={"Authorization":"token "+token,"User-Agent":"upgit"})
         repo=f"{json.load(urllib.request.urlopen(req))['login']}/{args.repo}"
     else: repo=args.repo

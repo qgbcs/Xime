@@ -769,8 +769,8 @@ fun KeyboardView(
                                 when (key) {
                                     "delete" -> {
                                         if (handwritingCandidates.isNotEmpty()) {
-                                            // 等待态：删除键先结束等待，候选栏回到常规
-                                            callbacks.onHandwritingFinishPending?.invoke()
+                                            // 等待态：删除键直接删掉等待字，并清候选/联想（不再定稿后回填联想）
+                                            callbacks.onHandwritingDeletePending?.invoke()
                                             handwritingCandidates = emptyList()
                                             handwritingComments = emptyList()
                                             handwritingClearSignal++

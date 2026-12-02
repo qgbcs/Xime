@@ -5,6 +5,7 @@ import asyncio
 import builtins
 import collections
 import io
+import queue
 import sys
 import threading
 import textwrap
@@ -44,6 +45,52 @@ ALIAS_REGEX = False
 # body 顶层自由变量里的内置名不算「可绑定参数」：它们不属于调用方数据，
 # 也不该被必填校验（print/open 等永远从内置命名空间解析）。
 _BUILTIN_NAMES = frozenset(dir(builtins))
+
+# 执行线程池：旧实现每次 execute 都新建一个线程（排队等锁的请求也照样建），
+# 线程创建/销毁既浪费调度，又会让 glibc 为每个新线程扩散 arena、放大堆碎片。
+# 改为固定数量的 daemon 工作线程 + 有界待办队列：
+# - 执行串行性仍由 PythonExecutor.lock 保证，语义不变；
+# - 队列满时拒绝新请求（明确 busy 错误），不再无界堆线程。
+EXEC_POOL_WORKERS = 4
+EXEC_POOL_MAX_PENDING = 128
+
+
+class _BoundedDaemonPool:
+    def __init__(self, workers=EXEC_POOL_WORKERS,
+                 max_pending=EXEC_POOL_MAX_PENDING, name="rpc-exec"):
+        self._q = queue.Queue(maxsize=max(1, int(max_pending)))
+        for _i in range(max(1, int(workers))):
+            threading.Thread(target=self._loop,
+                             name="%s-%d" % (name, _i),
+                             daemon=True).start()
+
+    def _loop(self):
+        while True:
+            job = self._q.get()
+            try:
+                job()
+            except BaseException:      # job 自带兜底，这里防线程意外退出
+                traceback.print_exc()
+
+    def submit(self, job) -> bool:
+        try:
+            self._q.put_nowait(job)
+            return True
+        except queue.Full:
+            return False
+
+
+_EXEC_POOL = None
+_EXEC_POOL_LOCK = threading.Lock()
+
+
+def _get_exec_pool() -> _BoundedDaemonPool:
+    global _EXEC_POOL
+    if _EXEC_POOL is None:
+        with _EXEC_POOL_LOCK:
+            if _EXEC_POOL is None:
+                _EXEC_POOL = _BoundedDaemonPool()
+    return _EXEC_POOL
 
 
 class AliasSpecError(ValueError):
@@ -807,7 +854,10 @@ class PythonExecutor:
                 done.set()
                 self._stuck = False
 
-        threading.Thread(target=_work, name="rpc-exec", daemon=True).start()
+        if not _get_exec_pool().submit(_work):
+            return {"r": None, "stdout": "", "ok": False,
+                    "error": f"executor busy: 后台执行队列已满"
+                             f"（{EXEC_POOL_MAX_PENDING} 个待办），本请求已拒绝"}
 
         def _result_or_internal_error(v):
             # worker 在 started 后撞见作废标志退出时不产生结果：仍须返回

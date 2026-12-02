@@ -206,6 +206,7 @@ internal fun rememberImeKeyboardCallbacks(
             onHandwritingCommitPending = { text -> service.textCommit.commitHandwritingPending(text) },
             onHandwritingReplacePending = { text -> service.textCommit.replaceHandwritingPending(text) },
             onHandwritingFinishPending = { service.textCommit.finishHandwritingPending() },
+            onHandwritingDeletePending = { service.textCommit.deleteHandwritingPending() },
             onDeleteText = { count -> service.textCommit.deleteClipboardChars(count) },
             onQuickSend = {},
             onKeyboardResize = {

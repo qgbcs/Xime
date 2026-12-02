@@ -894,7 +894,13 @@ class MultiMQTTManager:
     # [修复-N3] stop() 中等待分发线程退出的超时（秒）。
     DISPATCH_JOIN_TIMEOUT = 5.0
 
-    def __init__(self,brokers=None,broker_module=None,broker_add=None,log_messages=False,enable_crypto=False, server_public_key_bytes=None, client_private_key_bytes=None, enable_stats=True, log_connection=None, keepalive=60*5, max_reconnect_delay=3600, recovery_enabled=True, recovery_interval=15.0, recovery_probe_timeout=3.0, recovery_force_gap=30.0, recovery_start_grace=90.0,timestamp_window=400,stats_print_interval=None, stats_ping_interval=None, publish_health_enabled=True, publish_ack_timeout=100, publish_backlog_threshold=16, publish_backlog_rounds=3, publish_health_max_rebuild=2):
+    def __init__(self,brokers=None,broker_module=None,broker_add=None,log_messages=False,enable_crypto=False, server_public_key_bytes=None, client_private_key_bytes=None, enable_stats=True, log_connection=None, keepalive=60*5, max_reconnect_delay=3600, recovery_enabled=True, recovery_interval=15.0, recovery_probe_timeout=3.0, recovery_force_gap=30.0, recovery_start_grace=90.0,timestamp_window=400,stats_print_interval=None, stats_ping_interval=None, publish_health_enabled=True, publish_ack_timeout=100, publish_backlog_threshold=16, publish_backlog_rounds=3, publish_health_max_rebuild=2, max_queued_messages=200, max_inflight_messages=20):
+        # paho 默认 max_queued_messages=0（无上限）：慢 broker/半死连接时
+        # QoS0 帧会无限堆积。终端流属于"宁可丢旧帧也不能涨内存"的场景，
+        # 超限后 paho 返回 MQTT_ERR_QUEUE_SIZE，publish_broadcast 只统计
+        # 成功入队数，不阻塞调用线程。
+        self.max_queued_messages = max(0, int(max_queued_messages))
+        self.max_inflight_messages = max(0, int(max_inflight_messages))
         if brokers is None:
             # 直读通道：rpc.json 三键合成 + broker_list_no 按 broker_module 屏蔽，
             # server_mqtt 与 client 启动读到同一份 broker。晚绑定导入：rpc_config
@@ -1201,6 +1207,12 @@ class MultiMQTTManager:
             except Exception:
                 logger.exception("设置 Broker [%s] 用户名密码失败，仍尝试匿名连接", host)
         client.reconnect_delay_set(min_delay=1, max_delay=self.max_reconnect_delay)
+        # 发送队列硬上限（见 __init__ 注释）；设置失败只记 debug，不影响连接
+        try:
+            client.max_queued_messages_set(self.max_queued_messages)
+            client.max_inflight_messages_set(self.max_inflight_messages)
+        except Exception:
+            logger.debug("设置 paho 发送队列上限失败", exc_info=True)
         client.on_connect = self._on_connect
         client.on_disconnect = self._on_disconnect
         client.on_message = self._on_message

@@ -71,6 +71,8 @@ fun HandwritingKeyboardLayout(
     var dragVersion by remember { mutableIntStateOf(0) }
     var lastStrokeEndMs by remember { mutableLongStateOf(0L) }
     var pressedButton by remember { mutableIntStateOf(-1) }
+    // 识别代际号：清空笔迹/退格取消时自增，丢弃在途识别结果，避免退格后候选又冒出来
+    var predictEpoch by remember { mutableIntStateOf(0) }
     val context = LocalContext.current
     val density = androidx.compose.ui.platform.LocalDensity.current
     val barHPx = with(density) { 48.dp.toPx() }
@@ -85,10 +87,12 @@ fun HandwritingKeyboardLayout(
         if (!HandwritingEngine.isInitialized()) return
         val snapshot = strokes.toList()
         if (snapshot.isEmpty()) return
+        val epoch = predictEpoch
         val pairs = snapshot.map { stroke -> stroke.map { Pair(it.x, it.y) } }
         val result = withContext(Dispatchers.Default) {
             HandwritingEngine.predict(pairs, 20)
         }
+        if (epoch != predictEpoch) return
         onCandidates?.invoke(result)
     }
 
@@ -107,7 +111,7 @@ fun HandwritingKeyboardLayout(
             dragVersion++
         }
     }
-    LaunchedEffect(clearSignal) { strokes.clear(); dragVersion++ }
+    LaunchedEffect(clearSignal) { predictEpoch++; strokes.clear(); dragVersion++ }
 
     Box(modifier = modifier.fillMaxSize().padding(bottom = bottomPaddingDp.dp)) {
         // 左上角提示
@@ -286,10 +290,24 @@ fun HandwritingKeyboardLayout(
                                 } else {
                                     if (sx >= colLeftPx && sy <= punctBottomPx) {
                                         val idx = columnIndex(sy)
-                                        val action = if (idx == 4) "delete"
-                                            else listOf("，", "。", "？", "！")[idx]
-                                        onButtonFeedback?.invoke(action)
-                                        onKeyPress(action)
+                                        if (idx == 4) {
+                                            onButtonFeedback?.invoke("delete")
+                                            if (strokes.isNotEmpty() || currentStrokePoints.isNotEmpty()) {
+                                                // 尚未识别完的笔迹：退格只取消本次书写，
+                                                // 并让在途识别结果失效，避免退格后候选才冒出来
+                                                predictEpoch++
+                                                lastStrokeEndMs = 0L
+                                                strokes.clear()
+                                                currentStrokePoints = emptyList()
+                                                dragVersion++
+                                            } else {
+                                                onKeyPress("delete")
+                                            }
+                                        } else {
+                                            val action = listOf("，", "。", "？", "！")[idx]
+                                            onButtonFeedback?.invoke(action)
+                                            onKeyPress(action)
+                                        }
                                     } else if (sy >= h - barHPx) {
                                         val seg = w / 5.2f
                                         val idx = when {
