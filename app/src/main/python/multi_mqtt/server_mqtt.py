@@ -92,6 +92,69 @@ sys.modules[__name__].__class__ = _ServerMqttModule
 logger = logging.getLogger("Server")
 DEFAULT_REPLY_TOPIC = "sys/device/response"
 
+
+# --- 分配器治理（Linux/glibc，纯边缘优化） -------------------------------
+# 长期驻留 + 多线程 + 大字符串短命分配会让 glibc 保留大量已 free 的 arena
+# 页（mallinfo2.fordblks），RSS 远大于真实用量。这里做三件事：
+#   1. mallopt(M_ARENA_MAX) 限制 arena 数量（等价于启动前的 MALLOC_ARENA_MAX，
+#      对运行中进程只能约束后续新建的 arena）；
+#   2. 压低 M_TRIM_THRESHOLD / M_MMAP_THRESHOLD，让大块空闲内存更容易还给 OS；
+#   3. 低频 malloc_trim 兜底（见 _start_malloc_trim）。
+# 任何一步失败都只记 debug：这是附加优化，绝不允许影响启动与主流程。
+def _tune_glibc_malloc():
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        import ctypes
+        libc = ctypes.CDLL("libc.so.6")
+    except Exception:
+        logger.debug("加载 libc 失败，跳过分配器治理", exc_info=True)
+        return
+    for _param, _value, _name in (
+            (-8, 2, "M_ARENA_MAX"),
+            (-1, 256 * 1024, "M_TRIM_THRESHOLD"),
+            (-3, 256 * 1024, "M_MMAP_THRESHOLD")):
+        try:
+            libc.mallopt(_param, _value)
+        except Exception:
+            logger.debug("mallopt(%s=%s) 失败", _name, _value, exc_info=True)
+    # 子进程（PTY 里 fork 的 bash/tmux）也继承一个保守的 arena 上限
+    os.environ.setdefault("MALLOC_ARENA_MAX", "2")
+
+
+def _start_malloc_trim(interval=300.0):
+    """低频把 glibc 已 free 的页归还 OS；返回线程（重复调用复用同一个）。"""
+    global _MALLOC_TRIM_THREAD
+    if _MALLOC_TRIM_THREAD is not None:
+        return _MALLOC_TRIM_THREAD
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        import ctypes
+        libc = ctypes.CDLL("libc.so.6")
+        libc.malloc_trim.argtypes = [ctypes.c_size_t]
+        libc.malloc_trim.restype = ctypes.c_int
+    except Exception:
+        logger.debug("libc.malloc_trim 不可用，跳过周期 trim", exc_info=True)
+        return None
+
+    def _loop():
+        while True:
+            time.sleep(max(30.0, float(interval)))
+            try:
+                libc.malloc_trim(0)
+            except Exception:
+                pass
+
+    _MALLOC_TRIM_THREAD = threading.Thread(
+        target=_loop, name="malloc-trim", daemon=True)
+    _MALLOC_TRIM_THREAD.start()
+    return _MALLOC_TRIM_THREAD
+
+
+_MALLOC_TRIM_THREAD = None
+_tune_glibc_malloc()
+
 # rpc.json 路径不再由本模块决定：登记到 rpc_config 的唯一路径上。
 # app.py 里 “server_mqtt.RPC_CONFIG_PATH = files/rpc.json” 的旧写法继续有效，
 # 并会同步 server_http（HTTP 的 basic_auth / http_aliases 与 MQTT 读同一份文件）。
@@ -1133,6 +1196,7 @@ def main(port=None, host="0.0.0.0", globals=None, locals=None, block=False,
     走 rpc.json。block=True 阻塞到 KeyboardInterrupt（脚本入口用），默认
     False 启动即返回。
     """
+    _start_malloc_trim()          # 低频兜底回收 glibc 空闲页（失败不影响启动）
     if globals is None:
         globals = sys.modules[__name__].__dict__
     rpc_settings = _rpc_config_with_cli_overrides(

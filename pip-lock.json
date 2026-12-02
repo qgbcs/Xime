@@ -19,8 +19,8 @@
       "sha256": "c1453022f490d2459a11819d83ad1d586e9ff65a12ac3e705ffebd46d3685dcf"
     },
     "cryptography": {
-      "version": "50.0.2",
-      "sha256": "9dab55f57c74c3cad24c323bacbbd04be4705ba6eb0d92e920b1fc4837ed5079"
+      "version": "51.0.0",
+      "sha256": "f757462a434cacd8ce84f669b6ff375bf4dcf15588bbba66fa8fd0ddb8b6483d"
     },
     "ecdsa": {
       "version": "0.19.2",

@@ -22,8 +22,10 @@ data class KeyboardCallbacks(
     val onHandwritingCommitPending: ((String) -> Unit)? = null,
     /** 手写等待态被候选换字：替换后立即定稿。 */
     val onHandwritingReplacePending: ((String) -> Unit)? = null,
-    /** 手写等待态定稿：开始下一笔、按空格/删除或切换键盘时调用。 */
+    /** 手写等待态定稿：开始下一笔、按空格或切换键盘时调用。 */
     val onHandwritingFinishPending: (() -> Unit)? = null,
+    /** 手写等待态退格删除：删掉等待字并清空候选/联想（不触发联想）。 */
+    val onHandwritingDeletePending: (() -> Unit)? = null,
     val onDeleteText: ((Int) -> Unit)? = null,
     val onQuickSend: (() -> Unit)? = null,
     val onKeyboardResize: (() -> Unit)? = null,
