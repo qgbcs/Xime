@@ -18,7 +18,7 @@ fi
 # ============================================================
 # 注：BUILD_ABIS 可用环境变量覆盖（如 BUILD_ABIS=armeabi-v7a ./debug_build_secexp.sh 出 arm32 包），默认 arm64-v8a。
 unset APPLICATION_ID VERSION_CODE VERSION_NAME APP_NAME
-VERSION_CODE="${VERSION_CODE:-20261128}"
+VERSION_CODE="${VERSION_CODE:-20261203}"
 
 APP_CHINESE_NAME="${APP_CHINESE_NAME:-讯飞}"
 APP_NAME="${APP_CHINESE_NAME}输入法"
@@ -828,17 +828,19 @@ APK_PATH="$ALIGNED_APK"
 "$ZIPALIGN_BIN" -c -p 4 "$APK_PATH"
 
 # 6) 使用 apk_sign.py 通过 secexp 确定性生成签名密钥并签名。
-#    构建时间由签名脚本写入签名块内的自定义 pair（不在 v2/v3 摘要范围内），
-#    改时间不改变签名值，整包只在签名块的 48 字节时间字段上不同。
+#    构建时间与 git 短哈希由签名脚本写入签名块内的自定义 pair（不在 v2/v3 摘要范围），
+#    改这两个字段不改变签名值，也不进 dex；同一份源码跨 commit 构建时 dex 完全一致。
 #    BUILD_TIME_VALUE 可固定时间（可重复性测试），缺省取当前构建机本地时间。
 SIGN_TIME_ARGS=()
 if [[ -n "${BUILD_TIME_VALUE:-}" ]]; then
   SIGN_TIME_ARGS+=(--build-time "$BUILD_TIME_VALUE")
 fi
+GIT_HASH_VALUE="$(git -C "$PROJECT_DIR" rev-parse --short HEAD 2>/dev/null || printf 'unknown')"
 python3 "$PROJECT_DIR/apk_sign.py" "$APK_PATH" \
   --mode secexp \
   --secexp "$SECEXP" \
   --sdk "$ANDROID_HOME_DEFAULT" \
+  --git-hash "$GIT_HASH_VALUE" \
   "${SIGN_TIME_ARGS[@]}"
 
 SIGNED_APK="${APK_PATH%.apk}-signed.apk"

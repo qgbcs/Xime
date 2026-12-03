@@ -329,6 +329,8 @@ SIGNING_BLOCK_PADDING_ID = 0x42726577   # AOSP verity padding 对，验证器忽
 SIGNING_BLOCK_TARGET_SIZE = 4096        # 固定签名块总长，避免中央目录位移
 SIGNING_BLOCK_TIME_ID = 0x51474254      # 自定义构建时间戳对（未知 ID，验证器忽略）
 BUILD_TIME_FIELD_SIZE = 48              # 时间戳固定字节数（右侧空格补齐，长度恒定）
+SIGNING_BLOCK_GIT_ID = 0x51474247       # 自定义 git 短哈希对（未知 ID，验证器忽略）
+GIT_HASH_FIELD_SIZE = 48                # git 哈希固定字节数（右侧空格补齐，长度恒定）
 
 
 def private_key_from_pem(pem_path: Path) -> ec.EllipticCurvePrivateKey:
@@ -603,19 +605,30 @@ def _format_build_time(raw: str | None) -> bytes:
     return encoded + b" " * (BUILD_TIME_FIELD_SIZE - len(encoded))
 
 
+def _format_git_hash(raw: str | None) -> bytes:
+    """把 git 短哈希格式化为固定 48 字节（右侧空格补齐），保证签名块长度恒定。"""
+    encoded = (raw or "").strip().encode("utf-8")
+    if len(encoded) > GIT_HASH_FIELD_SIZE:
+        raise ValueError(
+            f"git 哈希过长（{len(encoded)} > {GIT_HASH_FIELD_SIZE} 字节）: {raw!r}"
+        )
+    return encoded + b" " * (GIT_HASH_FIELD_SIZE - len(encoded))
+
+
 def _build_signing_block(
-    v2_value: bytes, v3_value: bytes, build_time: bytes
+    v2_value: bytes, v3_value: bytes, build_time: bytes, git_hash: bytes
 ) -> bytes:
     """构造函数签名块。
 
-    时间戳写入自定义 ID 的 pair（长度固定 48 字节），它位于签名块内、
-    不在 v2/v3 摘要覆盖范围，因此改时间只改这些字节，签名值完全不变。
+    时间戳与 git 哈希写入自定义 ID 的 pair（各固定 48 字节），它们位于签名块内、
+    不在 v2/v3 摘要覆盖范围，因此改这两个字段只改这些字节，签名值完全不变。
     """
     pairs = b""
     for block_id, value in (
         (V2_BLOCK_ID, v2_value),
         (V3_BLOCK_ID, v3_value),
         (SIGNING_BLOCK_TIME_ID, build_time),
+        (SIGNING_BLOCK_GIT_ID, git_hash),
     ):
         pairs += struct.pack("<Q", 4 + len(value))
         pairs += struct.pack("<I", block_id)
@@ -649,11 +662,13 @@ def sign_apk_deterministic(
     output_path: Path,
     min_sdk: int = 24,
     build_time: str | None = None,
+    git_hash: str | None = None,
 ) -> Path:
     """对未签名 APK 写入确定性 v2+v3 签名块，返回输出路径。
 
-    build_time 写入签名块内的自定义 pair；缺省取当前本地时间。
-    时间戳不进 v2/v3 摘要，改时间不影响签名值（整包仅时间字节不同）。
+    build_time / git_hash 写入签名块内的自定义 pair；时间缺省取当前本地时间，
+    git 哈希缺省为空。两者都不进 v2/v3 摘要、也不进 dex，因此改它们不影响签名值，
+    同一份源码跨 commit 构建出的 dex 逐字节相同。
     """
     if not apk_path.is_file():
         raise FileNotFoundError(f"找不到需要签名的 APK: {apk_path}")
@@ -677,7 +692,9 @@ def sign_apk_deterministic(
     v2_value, v3_value = _build_signer_values(
         private_key, cert_der, digest, min_sdk
     )
-    block = _build_signing_block(v2_value, v3_value, _format_build_time(build_time))
+    block = _build_signing_block(
+        v2_value, v3_value, _format_build_time(build_time), _format_git_hash(git_hash)
+    )
 
     # 写回：条目区 + 签名块 + 中央目录 + EOCD（CD 偏移加上块长度）
     struct.pack_into("<I", eocd, 16, cd_off + len(block))
@@ -751,6 +768,10 @@ def parse_args() -> argparse.Namespace:
         help="写入签名块内的构建时间（缺省取当前本地时间）",
     )
     parser.add_argument(
+        "--git-hash",
+        help="写入签名块内的 git 短哈希（不参与 dex，缺省为空）",
+    )
+    parser.add_argument(
         "--test-deterministic",
         action="store_true",
         help="验证同一 key + message 的确定性 ECDSA 输出是否完全一致",
@@ -810,6 +831,7 @@ def main() -> int:
         output_path,
         min_sdk=args.min_sdk,
         build_time=args.build_time,
+        git_hash=args.git_hash,
     )
     if not verify_with_apksigner(output_path, args.sdk):
         return 1
