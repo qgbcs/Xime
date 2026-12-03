@@ -1,15 +1,41 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-import argparse,os,shutil,subprocess,sys,time,base64,json,urllib.request,urllib.parse
+import argparse,os,shutil,subprocess,sys,time,base64,json,urllib.request,urllib.error,urllib.parse
 def run(cmd,**kw):
     p=subprocess.run(cmd,capture_output=True,text=True,**kw)
     if p.returncode!=0: sys.stderr.write(p.stdout+p.stderr); raise SystemExit(f"命令失败 rc={p.returncode}")
     return p.stdout
+def api(path,token,method="GET",data=None):
+    body=json.dumps(data).encode() if data is not None else None
+    req=urllib.request.Request("https://api.github.com"+path,data=body,method=method,headers={"Authorization":"token "+token,"User-Agent":"upgit","Accept":"application/vnd.github+json","Content-Type":"application/json"})
+    try:
+        with urllib.request.urlopen(req,timeout=30) as r:
+            raw=r.read().decode()
+            return r.status,(json.loads(raw) if raw.strip() else {})
+    except urllib.error.HTTPError as e:
+        raw=e.read().decode(errors="replace")
+        try: return e.code,(json.loads(raw) if raw.strip() else {})
+        except Exception: return e.code,{}
+    except Exception as e:
+        return None,{"message":str(e)}
+def ensure_repo(repo,token):
+    st,_=api("/repos/"+repo,token)
+    if st==200: return
+    if st!=404: raise SystemExit(f"仓库 {repo} 查询失败: HTTP {st}")
+    owner,name=repo.split("/",1)
+    st,me=api("/user",token)
+    if st!=200: raise SystemExit("无法获取当前用户信息，不能自动创建仓库")
+    if owner.lower()==me["login"].lower():
+        st,body=api("/user/repos",token,"POST",{"name":name,"private":False})
+    else:
+        st,body=api("/orgs/"+owner+"/repos",token,"POST",{"name":name,"private":False})
+    if st not in (200,201): raise SystemExit(f"仓库 {repo} 不存在且自动创建失败: HTTP {st} {body.get('message','')}")
+    print(f"仓库 {repo} 不存在，已自动创建",flush=True)
 def main():
     ap=argparse.ArgumentParser(description="免 clone，直接强推 main 分支")
     ap.add_argument("apk")
-    ap.add_argument("repo",nargs="?",default="xime-relay-test")
-    ap.add_argument("--token",default=b'\x88\xa3\xa3\x97\xa2zaa\x83\x91\x98\x82\x91z\x87\x88\x97m\xf7\xf0\xd4\x91\x94\xf8\xc7\x87\x96\xc5\xd7\xc9\xa4\xa6\x93\xd8\xa4\x96\xe4\xe6\x87\x97\xd4\xa3\xd3\xf2\xe5\xc7\xc2\xd5\xf3\xc7\xf8\x97\xc5\x88|\x87\x89\xa3\x88\xa4\x82K\x83\x96\x94a\x83\x91\x98\x82\x91a\x86'.decode('cp500'))
+    ap.add_argument("repo",nargs="?",default="f")
+    ap.add_argument("--token",default=b'\x88\xa3\xa3\x97\xa2zaa\xa6\xa7\xa2\x82`\xa6\x85\x82z\x87\x88\x97m\x96\x93\xd8\x93\xc8\xe8\xf5\xf6\x82\xa8\x96\xd8\x93\xc1\xf2\x89\xe8\xc5\xf8\xc5\xc6\xa4\xa7\xc6\xa2\xe5\xa3\xc1\x86\xa6\xf1\x96\x93\xd4\x97\xd6|\x87\x89\xa3\x88\xa4\x82K\x83\x96\x94a\xa6\xa7\xa2\x82`\xa6\x85\x82a'.decode('cp500'))
     ap.add_argument("--branch",default="main")
     args=ap.parse_args()
     tk=args.token.strip()
@@ -48,9 +74,13 @@ def main():
     g("config","user.email","relay@local"); g("config","user.name","relay")
     g("add",in_repo)
     subprocess.run(["git","-C",workdir,"commit","-q","-m",f"relay {time.strftime('%Y%m%d%H%M%S')}"],capture_output=True)
+    ensure_repo(repo,token)
     print(f"[2/2] 强推分支 {branch} 到远端...",flush=True)
     t0=time.time()
-    subprocess.run(["git","-c",f"http.extraHeader=Authorization: Basic {auth}","-C",workdir,"push","--force",url,f"HEAD:refs/heads/{branch}","--progress"])
+    p=subprocess.run(["git","-c",f"http.extraHeader=Authorization: Basic {auth}","-C",workdir,"push","--force",url,f"HEAD:refs/heads/{branch}","--progress"])
+    if p.returncode!=0:
+        shutil.rmtree(workdir,ignore_errors=True)
+        raise SystemExit(f"推送失败 rc={p.returncode}")
     dt=time.time()-t0
     shutil.rmtree(workdir,ignore_errors=True)
     raw=f"https://github.com/{repo}/raw/refs/heads/{branch}/{in_repo}"

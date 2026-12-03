@@ -48,18 +48,6 @@ chaquopy {
 apply(from = "build-logic/tasks-native.gradle.kts")
 apply(from = "build-logic/tasks-plugin-dev.gradle.kts")
 
-// 获取 Git 提交哈希
-fun getGitHash(): String {
-    return try {
-        val process = ProcessBuilder("git", "rev-parse", "--short", "HEAD")
-            .directory(rootDir)
-            .start()
-        process.inputStream.bufferedReader().readText().trim()
-    } catch (e: Exception) {
-        "unknown"
-    }
-}
-
 fun getSourceFingerprint(): String {
     val sourceRoots = listOf(
         file("src/main/java"),
@@ -256,7 +244,6 @@ android {
         }
 
         // 构建信息
-        buildConfigField("String", "GIT_HASH", "\"${getGitHash()}\"")
         buildConfigField("String", "SOURCE_FINGERPRINT", "\"${getSourceFingerprint()}\"")
         // submodule 精确 commit（递归），构建期固化；buildInfo 仅在传参时返回
         val escapedGitSubmodules = getGitSubmodules().replace("\\", "\\\\").replace("\"", "\\\"")

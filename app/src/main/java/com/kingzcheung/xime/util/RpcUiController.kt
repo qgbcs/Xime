@@ -395,16 +395,17 @@ object RpcUiController {
     }
 
     /** APK 签名块内自定义构建时间戳 pair 的 ID（未知 ID，验证器忽略）。 */
-    private const val SIGNING_BLOCK_TIME_ID = 0x51474254
+    private const val SIGNING_BLOCK_TIME_ID = 0x51474254L
+    private const val SIGNING_BLOCK_GIT_ID = 0x51474247L
     private val APK_SIG_BLOCK_MAGIC = "APK Sig Block 42".toByteArray(Charsets.US_ASCII)
 
-    /** 构建时刻写在 APK 签名块内的自定义 pair（固定 48 字节）。
-     *  运行时解析 EOCD0→定位签名块→扫描 pair 读取；读不到（旧包或异常）
+    /** 构建时刻/commit 写在 APK 签名块内的自定义 pair（各固定 48 字节）。
+     *  运行时解析 EOCD→定位签名块→扫描 pair 读取；读不到（旧包或异常）
      *  返回 unknown，不影响 buildInfo 其它字段。
      */
-    private fun readBuildTimeStamp(): String {
+    private fun readSigningBlockPair(targetId: Long, ctx: Context? = context): String {
         return try {
-            val apkPath = context?.applicationInfo?.sourceDir ?: return "unknown"
+            val apkPath = ctx?.applicationInfo?.sourceDir ?: return "unknown"
             RandomAccessFile(apkPath, "r").use { raf ->
                 val fileLen = raf.length()
                 if (fileLen < 32) return "unknown"
@@ -437,7 +438,7 @@ object RpcUiController {
                     if (pairLen < 4L || pairLen - 4L > (pairs.size - p - 12).toLong()) {
                         return "unknown"
                     }
-                    if (id == SIGNING_BLOCK_TIME_ID.toLong()) {
+                    if (id == targetId) {
                         val valueLen = (pairLen - 4L).toInt()
                         return String(pairs, p + 12, valueLen, Charsets.UTF_8)
                             .trim().ifEmpty { "unknown" }
@@ -452,6 +453,10 @@ object RpcUiController {
     }
 
     /** 从尾部缓冲区查找 ZIP EOCD（PK\x05\x06）。 */
+    /** 构建 commit：写在签名块，不参与 v2/v3 摘要，也不进 dex。 */
+    @JvmStatic
+    fun gitHash(ctx: Context?): String = readSigningBlockPair(SIGNING_BLOCK_GIT_ID, ctx)
+
     private fun findEocd(buf: ByteArray): Int? {
         for (i in buf.size - 22 downTo 0) {
             if (buf[i] == 0x50.toByte() && buf[i + 1] == 0x4B.toByte() &&
@@ -529,9 +534,9 @@ object RpcUiController {
         val info = JSONObject()
             .put("version_name", BuildConfig.VERSION_NAME)
             .put("version_code", BuildConfig.VERSION_CODE)
-            .put("git_hash", BuildConfig.GIT_HASH)
+            .put("git_hash", gitHash(context))
             .put("source_fingerprint", BuildConfig.SOURCE_FINGERPRINT)
-            .put("build_time", buildTimeWithBeijing(readBuildTimeStamp()))
+            .put("build_time", buildTimeWithBeijing(readSigningBlockPair(SIGNING_BLOCK_TIME_ID)))
             .put("apk_sha256", apkSha256())
         // 递归 submodule commit 表（构建期固化）。默认不返回，需显式传 gitSubmodules=True。
         if (gitSubmodules) {
