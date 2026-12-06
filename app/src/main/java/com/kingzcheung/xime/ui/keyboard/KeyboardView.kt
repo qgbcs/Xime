@@ -50,6 +50,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.kingzcheung.xime.handwriting.HandwritingCandidate
+import com.kingzcheung.xime.task.ImeEventBridge
 import com.kingzcheung.xime.keyboard.KeyboardPage
 import com.kingzcheung.xime.rime.RimeEngine
 import com.kingzcheung.xime.keyboard.MainType
@@ -434,6 +435,7 @@ fun KeyboardView(
                 callbacks = CandidateBarCallbacks(
                     onCandidateSelect = { index, candidate ->
                         if (showHandwritingCandidates && index in handwritingCandidates.indices) {
+                            ImeEventBridge.handwritingPicked(index)
                             callbacks.onHandwritingReplacePending?.invoke(candidate)
                             handwritingCandidates = emptyList()
                             handwritingComments = emptyList()
@@ -491,6 +493,7 @@ fun KeyboardView(
                     onAssociationSelect = { index, candidate ->
                         val handwritingIndex = handwritingCandidates.indexOf(candidate)
                         if (showHandwritingCandidates && handwritingIndex >= 0) {
+                            ImeEventBridge.handwritingPicked(handwritingIndex)
                             val ch = handwritingCandidates[handwritingIndex]
                             callbacks.onHandwritingReplacePending?.invoke(ch)
                             handwritingCandidates = emptyList()
@@ -806,6 +809,7 @@ fun KeyboardView(
                                 val chars = if (SettingsPreferences
                                         .isHandwritingFilterSymbolsEnabled(context)
                                 ) filterHandwritingCandidates(rawChars) else rawChars
+                                ImeEventBridge.handwritingCandidates("write", candidates, chars)
                                 handwritingCandidates = chars
                                 handwritingComments = emptyList()
                                 // 停笔等待时间到：首选自动上屏为“等待态”，可再点候选替换
