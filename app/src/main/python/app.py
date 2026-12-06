@@ -743,7 +743,7 @@ def build_info(*args, **kw):
         return RpcUiController.buildInfo(site_packages, git_submodules)
     except Exception:
         return json.dumps({"error": traceback.format_exc(limit=3)}, ensure_ascii=False)
-
+buildInfo=build_info
 
 def mqtt_stats_report():
     """设置页按钮入口：执行 gms.mqtt_net.stats.get_report() 并把报告打印进运行日志。"""

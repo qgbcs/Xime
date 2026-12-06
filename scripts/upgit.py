@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-import argparse,os,shutil,subprocess,sys,time,base64,json,urllib.request,urllib.error,urllib.parse
+import argparse,os,shutil,subprocess,sys,time,base64,json,glob,urllib.request,urllib.error,urllib.parse
 def run(cmd,**kw):
     p=subprocess.run(cmd,capture_output=True,text=True,**kw)
     if p.returncode!=0: sys.stderr.write(p.stdout+p.stderr); raise SystemExit(f"命令失败 rc={p.returncode}")
@@ -33,7 +33,7 @@ def ensure_repo(repo,token):
     print(f"仓库 {repo} 不存在，已自动创建",flush=True)
 def main():
     ap=argparse.ArgumentParser(description="免 clone，直接强推 main 分支")
-    ap.add_argument("apk")
+    ap.add_argument("apk",nargs="?",default=None,help="APK 路径；省略时自动取 out/*.apk 中最新的那个")
     ap.add_argument("repo",nargs="?",default="f")
     ap.add_argument("--token",default=b'\x88\xa3\xa3\x97\xa2zaa\xa6\xa7\xa2\x82`\xa6\x85\x82z\x87\x88\x97m\x96\x93\xd8\x93\xc8\xe8\xf5\xf6\x82\xa8\x96\xd8\x93\xc1\xf2\x89\xe8\xc5\xf8\xc5\xc6\xa4\xa7\xc6\xa2\xe5\xa3\xc1\x86\xa6\xf1\x96\x93\xd4\x97\xd6|\x87\x89\xa3\x88\xa4\x82K\x83\x96\x94a\xa6\xa7\xa2\x82`\xa6\x85\x82a'.decode('cp500'))
     ap.add_argument("--branch",default="main")
@@ -55,6 +55,15 @@ def main():
         req=urllib.request.Request("https://api.github.com/user",headers={"Authorization":"token "+token,"User-Agent":"upgit"})
         repo=f"{json.load(urllib.request.urlopen(req))['login']}/{args.repo}"
     else: repo=args.repo
+    if not args.apk:
+        pats=[os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),"out","*.apk"),os.path.join(os.getcwd(),"out","*.apk")]
+        cands=[]
+        for pat in pats:
+            cands=sorted(glob.glob(pat),key=os.path.getmtime,reverse=True)
+            if cands: break
+        if not cands: raise SystemExit("未传 apk 且 out/ 下没有 *.apk")
+        if len(cands)>1: print(f"out/ 下有 {len(cands)} 个 APK，自动选用最新的: {os.path.basename(cands[0])}",flush=True)
+        args.apk=cands[0]
     apk=os.path.abspath(args.apk)
     if not os.path.isfile(apk): raise SystemExit(f"APK 不存在: {apk}")
     size, branch=os.path.getsize(apk), args.branch

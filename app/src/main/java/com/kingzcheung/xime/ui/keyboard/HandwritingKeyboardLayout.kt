@@ -36,15 +36,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kingzcheung.xime.handwriting.HandwritingCandidate
 import com.kingzcheung.xime.handwriting.HandwritingEngine
 import com.kingzcheung.xime.handwriting.StrokePoint
 import com.kingzcheung.xime.handwriting.renderStrokes
+import com.kingzcheung.xime.task.ImeEventBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -71,6 +74,7 @@ fun HandwritingKeyboardLayout(
     var dragVersion by remember { mutableIntStateOf(0) }
     var lastStrokeEndMs by remember { mutableLongStateOf(0L) }
     var pressedButton by remember { mutableIntStateOf(-1) }
+    var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     // 识别代际号：清空笔迹/退格取消时自增，丢弃在途识别结果，避免退格后候选又冒出来
     var predictEpoch by remember { mutableIntStateOf(0) }
     val context = LocalContext.current
@@ -93,6 +97,11 @@ fun HandwritingKeyboardLayout(
             HandwritingEngine.predict(pairs, 20)
         }
         if (epoch != predictEpoch) return
+        ImeEventBridge.handwritingStrokes(
+            snapshot,
+            canvasSize.width.toFloat(),
+            canvasSize.height.toFloat(),
+        )
         onCandidates?.invoke(result)
     }
 
@@ -113,7 +122,12 @@ fun HandwritingKeyboardLayout(
     }
     LaunchedEffect(clearSignal) { predictEpoch++; strokes.clear(); dragVersion++ }
 
-    Box(modifier = modifier.fillMaxSize().padding(bottom = bottomPaddingDp.dp)) {
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(bottom = bottomPaddingDp.dp)
+            .onSizeChanged { canvasSize = it }
+    ) {
         // 左上角提示
         Text(
             text = "手写",
