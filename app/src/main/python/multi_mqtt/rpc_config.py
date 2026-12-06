@@ -281,6 +281,26 @@ def _without_broker_identities(entries, identities):
     return kept
 
 
+def _merge_broker_entries(existing, incoming):
+    """按身份合并 broker 条目：已有条目原样保留，同身份用新值原位替换。
+
+    ``existing`` / ``incoming`` 是已归一化的 ``(host, port[, auth])`` 条目。
+    add_broker 只该动被点名的那条：未点名的历史 add 记录原样保留（它们可能
+    承载着线上正在使用的凭据），新身份才追加到末尾。
+    """
+    merged = list(existing or ())
+    positions = {_broker_identity(entry): index for index, entry in enumerate(merged)}
+    for entry in incoming or ():
+        identity = _broker_identity(entry)
+        index = positions.get(identity)
+        if index is None:
+            positions[identity] = len(merged)
+            merged.append(entry)
+        else:
+            merged[index] = entry
+    return merged
+
+
 def _normalize_positive_seconds(value, name):
     """正数秒校验：接受 int/float/纯数字字符串，统一归一为 float。"""
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
@@ -1156,10 +1176,19 @@ def _write_rpc_config_updates(updates, path=None, force_write=False):
             stored = {}
         # 校验用净化后的配置（脏键回落默认值），写回仍以用户文件的原始键为准
         source = _sanitize_rpc_document(stored, config_path)
+        previous_add = source.get("broker_list_add", [])
         source.update(updates)
-        # 与内存合并同一套镜像规则：显式 add 的身份撤销落盘的旧 del，
-        # 显式 del 的身份从落盘的 add 行里摘掉，保证重启后状态一致。
+        # 与内存合并同一套镜像规则：显式 add 按身份合并到落盘的 add 行（未点名
+        # 的旧记录保留，它们可能承载线上正在用的凭据），并撤销旧 del；显式 del
+        # 的身份从落盘的 add 行里摘掉，保证重启后状态一致。
         if "broker_list_add" in updates:
+            try:
+                previous_add = _normalize_broker_list(
+                    previous_add, "broker_list_add", allow_empty=True)
+            except ValueError:
+                previous_add = []
+            source["broker_list_add"] = _merge_broker_entries(
+                previous_add, updates["broker_list_add"])
             source["broker_list_del"] = _without_broker_identities(
                 source.get("broker_list_del", ()),
                 _broker_identities(updates["broker_list_add"]))
@@ -1364,6 +1393,11 @@ def _merge_rpc_updates(current, updates):
     broker_list 走 _broker_list_base 语义：基线里 broker_list 是"生效结果"，
     叠加时要先还原成 base，再按 broker_list_add / broker_list_del 重新合成。
 
+    broker_list_add 按身份（host:port，host 大小写不敏感）合并而不是整表替换：
+    未点名的历史 add 记录原样保留（它们往往承载着线上正在用的凭据），只有本次
+    显式点名的身份才无条件用新值替换——这样 add_broker 只影响被点名的 broker，
+    其它已连接的 broker 条目不变，也不会被判定为"变更"而重连。
+
     add / del 只影响被点名的那条：本次显式 add 的身份会从历史 del 里撤销
     （删掉后再加回来要能生效），本次显式 del 的身份会从历史 add 里撤销
     （加进去的条目要能真正删掉），其它身份的 add/del 记录原样保留。
@@ -1373,6 +1407,8 @@ def _merge_rpc_updates(current, updates):
     if "broker_list" in updates:
         merged["_broker_list_base"] = updates["broker_list"]
     if "broker_list_add" in updates:
+        merged["broker_list_add"] = _merge_broker_entries(
+            merged.get("broker_list_add", ()), updates["broker_list_add"])
         merged["broker_list_del"] = _without_broker_identities(
             merged.get("broker_list_del", ()),
             _broker_identities(updates["broker_list_add"]))
@@ -1380,4 +1416,7 @@ def _merge_rpc_updates(current, updates):
         merged["broker_list_add"] = _without_broker_identities(
             merged.get("broker_list_add", ()),
             _broker_identities(updates["broker_list_del"]))
-    return _normalize_rpc_config({**merged, **updates})
+    # broker_list_add 已按身份合并，不能再被 updates 的整表值覆盖
+    merged.update({key: value for key, value in updates.items()
+                   if key != "broker_list_add"})
+    return _normalize_rpc_config(merged)
