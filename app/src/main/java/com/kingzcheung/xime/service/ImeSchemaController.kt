@@ -1,4 +1,5 @@
 package com.kingzcheung.xime.service
+import com.kingzcheung.xime.settings.*
 
 import android.content.Intent
 import android.os.SystemClock

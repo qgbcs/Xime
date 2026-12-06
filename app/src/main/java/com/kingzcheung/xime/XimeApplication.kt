@@ -1,4 +1,5 @@
 package com.kingzcheung.xime
+import com.kingzcheung.xime.settings.*
 
 import android.app.Application
 import android.os.Build

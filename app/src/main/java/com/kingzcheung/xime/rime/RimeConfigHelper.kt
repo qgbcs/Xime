@@ -1,4 +1,5 @@
 package com.kingzcheung.xime.rime
+import com.kingzcheung.xime.settings.*
 
 import com.kingzcheung.xime.util.FileLogger
 import android.content.Context

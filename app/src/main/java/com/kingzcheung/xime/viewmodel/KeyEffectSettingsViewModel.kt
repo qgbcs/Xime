@@ -1,4 +1,5 @@
 package com.kingzcheung.xime.viewmodel
+import com.kingzcheung.xime.settings.*
 
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel

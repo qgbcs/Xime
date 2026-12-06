@@ -1,4 +1,5 @@
 package com.kingzcheung.xime.util
+import com.kingzcheung.xime.settings.*
 
 import android.content.ComponentName
 import android.content.Context
