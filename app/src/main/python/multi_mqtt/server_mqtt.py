@@ -241,6 +241,8 @@ def set_rpc_config(*, path=None, force_write=False, **updates):
                                      ["ajbkvbp/device", "新密码"])])
     broker 身份按 host:port（host 大小写不敏感）：同 host 换密码/用户名就是
     原位替换那一条，不会新增重复条目，也不会动其它 broker 的连接。
+    add 按身份合并而不是整表替换：rpc.json / 内存里已有的 add 记录原样保留
+    （它们可能承载着线上正在用的凭据），只有本次显式点名的身份才无条件更新。
     """
     global gms, RPC_CONFIG_PATH
     if not updates:
