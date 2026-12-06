@@ -138,11 +138,23 @@ internal class ImeTextCommit(private val service: XimeInputMethodService) {
     /** 手写等待态文本：以组字态上屏，候选栏仍可替换，直到下一次输入/按键时定稿。 */
     private var handwritingPendingText: String? = null
 
-    /** 手写识别完成后自动上屏首选字（组字态）。 */
+    /**
+     * 终端类输入框（TYPE_NULL，如 Termux）不渲染 composing 文本，
+     * 此时等待态退化为直接 commit，保证写完立即上屏。
+     */
+    private var handwritingPendingCommitted = false
+
+    /** 手写识别完成后自动上屏首选字（组字态；终端类输入框直接提交）。 */
     internal fun commitHandwritingPending(text: String) {
         if (text.isEmpty()) return
         // 上一笔的等待态先定稿，避免新旧组字区互相覆盖
         finishHandwritingPending()
+        if (EditorInfoClassifier.isRestrictedEditor(service.currentInputEditorInfo)) {
+            service.commitText(text)
+            handwritingPendingText = text
+            handwritingPendingCommitted = true
+            return
+        }
         val ic = service.currentInputConnection ?: return
         ic.setComposingText(text, 1)
         handwritingPendingText = text
@@ -155,6 +167,12 @@ internal class ImeTextCommit(private val service: XimeInputMethodService) {
             service.commitText(text)
             return
         }
+        if (handwritingPendingCommitted) {
+            // 已直接提交：先退格删掉旧字，再提交新字（commitText 内部会刷新联想）
+            deleteHandwritingPending()
+            service.commitText(text)
+            return
+        }
         val ic = service.currentInputConnection ?: return
         ic.setComposingText(text, 1)
         handwritingPendingText = text
@@ -164,7 +182,10 @@ internal class ImeTextCommit(private val service: XimeInputMethodService) {
     /** 结束手写等待态（写入宿主为普通文本）。 */
     internal fun finishHandwritingPending() {
         val text = handwritingPendingText ?: return
+        val committed = handwritingPendingCommitted
         handwritingPendingText = null
+        handwritingPendingCommitted = false
+        if (committed) return
         service.currentInputConnection?.finishComposingText()
         if (service.isChineseMode) {
             service.predictionManager.appendCommittedText(text)
@@ -182,11 +203,15 @@ internal class ImeTextCommit(private val service: XimeInputMethodService) {
      */
     internal fun deleteHandwritingPending() {
         val text = handwritingPendingText
+        val committed = handwritingPendingCommitted
         handwritingPendingText = null
+        handwritingPendingCommitted = false
         val ic = service.currentInputConnection
         if (text != null && ic != null) {
-            // 先结束组字态，再按字符数退格，确保等待态字被真正删除
-            ic.finishComposingText()
+            // 组字态先结束再退格；终端类输入框没有组字态，直接按字符数退格
+            if (!committed) {
+                ic.finishComposingText()
+            }
             repeat(text.length) {
                 ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
                 ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
