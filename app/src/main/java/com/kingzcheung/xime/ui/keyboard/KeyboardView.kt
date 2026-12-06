@@ -1,4 +1,5 @@
 package com.kingzcheung.xime.ui.keyboard
+import com.kingzcheung.xime.settings.*
 
 import android.content.res.Configuration
 import androidx.compose.foundation.background

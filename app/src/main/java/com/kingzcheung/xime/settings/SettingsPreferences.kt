@@ -30,12 +30,6 @@ object SettingsPreferences {
 
     /** 模糊拼音选中的规则 id 集合；空集合 = 关闭。 */
     private const val KEY_FUZZY_PINYIN_RULES = "fuzzy_pinyin_rules"
-    private const val KEY_RPC_LOG_TO_DISK = "rpc_log_to_disk"
-    private const val KEY_RPC_LOG_AUTO_WRAP = "rpc_log_auto_wrap"
-    private const val KEY_RPC_LOG_HEIGHT_DP = "rpc_log_height_dp"
-    private const val KEY_LAUNCHER_ICON_HIDDEN = "launcher_icon_hidden"
-    private const val KEY_CLIPBOARD_CLEAR_ALL_VISIBLE = "clipboard_clear_all_visible"
-    private const val KEY_SETTING_ITEM_VISIBLE_PREFIX = "setting_item_visible_"
     
     private const val KEY_SOUND_ENABLED = "sound_enabled"
     private const val KEY_SOUND_VOLUME = "sound_volume"
@@ -54,8 +48,6 @@ object SettingsPreferences {
     const val KEY_STT_USE_LOCAL = "stt_use_local"
     const val KEY_STT_KEEP_ENGINE_ALIVE = "stt_keep_engine_alive"
     const val KEY_STT_DEBUG_RECORD = "stt_debug_record"
-    const val KEY_STT_MUTE_OTHERS = "stt_mute_others"
-    const val KEY_STT_FLOATING_LABEL = "stt_floating_label"
     
     /** 默认主题 ID，可从 xime.yaml 的 style.color_scheme 初始化。 */
     @JvmStatic
@@ -124,7 +116,6 @@ object SettingsPreferences {
     fun setToolbarButtons(context: Context, buttons: List<String>) {
         getPrefs(context).edit().putString(KEY_TOOLBAR_BUTTONS, buttons.joinToString(",")).apply()
     }
-
 
     private const val KEY_SCHEMA_IMPORT_WARNING_DISMISSED = "schema_import_warning_dismissed"
 
@@ -320,48 +311,6 @@ object SettingsPreferences {
             .apply()
     }
 
-    fun isRpcLogToDiskEnabled(context: Context): Boolean {
-        return getPrefs(context).getBoolean(KEY_RPC_LOG_TO_DISK, false)
-    }
-
-    fun setRpcLogToDiskEnabled(context: Context, enabled: Boolean) {
-        getPrefs(context).edit().putBoolean(KEY_RPC_LOG_TO_DISK, enabled).apply()
-    }
-
-    fun isRpcLogAutoWrapEnabled(context: Context): Boolean {
-        return getPrefs(context).getBoolean(KEY_RPC_LOG_AUTO_WRAP, false)
-    }
-
-    fun setRpcLogAutoWrapEnabled(context: Context, enabled: Boolean) {
-        getPrefs(context).edit().putBoolean(KEY_RPC_LOG_AUTO_WRAP, enabled).apply()
-    }
-
-    fun getRpcLogHeightDp(context: Context): Float {
-        return getPrefs(context).getFloat(KEY_RPC_LOG_HEIGHT_DP, 1f)
-    }
-
-    fun setRpcLogHeightDp(context: Context, heightDp: Float) {
-        require(heightDp.isFinite() && heightDp >= 0f) { "RPC log height must be a finite non-negative value" }
-        getPrefs(context).edit().putFloat(KEY_RPC_LOG_HEIGHT_DP, heightDp.coerceAtMost(1000f)).apply()
-    }
-
-    fun isLauncherIconHidden(context: Context): Boolean {
-        return getPrefs(context).getBoolean(KEY_LAUNCHER_ICON_HIDDEN, false)
-    }
-
-    fun setLauncherIconHidden(context: Context, hidden: Boolean) {
-        getPrefs(context).edit().putBoolean(KEY_LAUNCHER_ICON_HIDDEN, hidden).apply()
-    }
-
-    /** 剪贴板面板右上角「清空剪贴板」按钮是否显示，默认显示。 */
-    fun isClipboardClearAllVisible(context: Context): Boolean {
-        return getPrefs(context).getBoolean(KEY_CLIPBOARD_CLEAR_ALL_VISIBLE, true)
-    }
-
-    fun setClipboardClearAllVisible(context: Context, visible: Boolean) {
-        getPrefs(context).edit().putBoolean(KEY_CLIPBOARD_CLEAR_ALL_VISIBLE, visible).apply()
-    }
-
     fun isSetupCompleted(context: Context): Boolean {
         return getPrefs(context).getBoolean(KEY_SETUP_COMPLETED, false)
     }
@@ -410,7 +359,6 @@ object SettingsPreferences {
     fun setVibrationIntensity(context: Context, intensity: Int) {
         getPrefs(context).edit().putInt(KEY_VIBRATION_INTENSITY, intensity).apply()
     }
-
 
     private const val KEY_HAPTIC_MODE = "haptic_mode"
     private const val KEY_HAPTIC_ON_KEYUP = "haptic_on_keyup"
@@ -577,24 +525,6 @@ object SettingsPreferences {
 
     fun setSttKeepEngineAlive(context: Context, enabled: Boolean) {
         getPrefs(context).edit().putBoolean(KEY_STT_KEEP_ENGINE_ALIVE, enabled).apply()
-    }
-
-    /** 语音录音时是否请求音频焦点，静音/暂停其他应用（如抖音、音乐）的播放。 */
-    fun isSttMuteOthers(context: Context): Boolean {
-        return getPrefs(context).getBoolean(KEY_STT_MUTE_OTHERS, false)
-    }
-
-    fun setSttMuteOthers(context: Context, mute: Boolean) {
-        getPrefs(context).edit().putBoolean(KEY_STT_MUTE_OTHERS, mute).apply()
-    }
-
-    /** 是否在语音录音/识别期间通过系统悬浮窗（键盘窗口之外）显示状态。 */
-    fun isSttFloatingLabel(context: Context): Boolean {
-        return getPrefs(context).getBoolean(KEY_STT_FLOATING_LABEL, false)
-    }
-
-    fun setSttFloatingLabel(context: Context, enabled: Boolean) {
-        getPrefs(context).edit().putBoolean(KEY_STT_FLOATING_LABEL, enabled).apply()
     }
 
     /** 是否把语音识别期间的录音写入文件（调试用）。 */
@@ -863,7 +793,6 @@ object SettingsPreferences {
         return effectivePageSize(getPrefs(context).getInt(KEY_PAGE_SIZE, 0))
     }
 
-
     fun setPageSize(context: Context, pageSize: Int) {
         getPrefs(context).edit().putInt(KEY_PAGE_SIZE, pageSize).apply()
     }
@@ -892,33 +821,10 @@ object SettingsPreferences {
     }
 
     /** 手写笔画等待时间：停笔超过该时长即视为当前字写完。 */
-    private const val KEY_HANDWRITING_STROKE_WAIT_MS = "handwriting_stroke_wait_ms"
     const val HANDWRITING_STROKE_WAIT_MS_MIN = 150
     const val HANDWRITING_STROKE_WAIT_MS_MAX = 2000
-    const val HANDWRITING_STROKE_WAIT_MS_DEFAULT = 500
-
-    fun getHandwritingStrokeWaitMs(context: Context): Int =
-        getPrefs(context).getInt(
-            KEY_HANDWRITING_STROKE_WAIT_MS,
-            HANDWRITING_STROKE_WAIT_MS_DEFAULT
-        ).coerceIn(HANDWRITING_STROKE_WAIT_MS_MIN, HANDWRITING_STROKE_WAIT_MS_MAX)
-
-    fun setHandwritingStrokeWaitMs(context: Context, ms: Int) {
-        getPrefs(context).edit().putInt(
-            KEY_HANDWRITING_STROKE_WAIT_MS,
-            ms.coerceIn(HANDWRITING_STROKE_WAIT_MS_MIN, HANDWRITING_STROKE_WAIT_MS_MAX)
-        ).apply()
-    }
 
     /** 手写候选是否过滤特殊符号与纯部首字形（默认开启；「一」等普通汉字保留）。 */
-    private const val KEY_HANDWRITING_FILTER_SYMBOLS = "handwriting_filter_symbols"
-
-    fun isHandwritingFilterSymbolsEnabled(context: Context): Boolean =
-        getPrefs(context).getBoolean(KEY_HANDWRITING_FILTER_SYMBOLS, true)
-
-    fun setHandwritingFilterSymbolsEnabled(context: Context, enabled: Boolean) {
-        getPrefs(context).edit().putBoolean(KEY_HANDWRITING_FILTER_SYMBOLS, enabled).apply()
-    }
 
     const val KEY_CLIPBOARD_SYNC_ENABLED = "clipboard_sync_enabled"
     const val KEY_CLIPBOARD_SYNC_PLUGIN_ID = "clipboard_sync_plugin_id"
@@ -948,38 +854,6 @@ object SettingsPreferences {
     fun bumpClipboardSyncPeersRevision(context: Context) {
         getPrefs(context).edit()
             .putLong(KEY_CLIPBOARD_SYNC_PEERS_REVISION, System.currentTimeMillis())
-            .apply()
-    }
-
-    const val KEY_BACKGROUND_CAPTURE_ENABLED = "background_capture_enabled"
-    const val KEY_BACKGROUND_CAPTURE_WAKE_LOCK = "background_capture_wake_lock"
-
-    fun isBackgroundCaptureEnabled(context: Context): Boolean =
-        getPrefs(context).getBoolean(KEY_BACKGROUND_CAPTURE_ENABLED, false)
-
-    fun setBackgroundCaptureEnabled(context: Context, enabled: Boolean) {
-        getPrefs(context).edit().putBoolean(KEY_BACKGROUND_CAPTURE_ENABLED, enabled).apply()
-    }
-
-    fun isBackgroundCaptureWakeLockEnabled(context: Context): Boolean =
-        getPrefs(context).getBoolean(KEY_BACKGROUND_CAPTURE_WAKE_LOCK, false)
-
-    fun setBackgroundCaptureWakeLockEnabled(context: Context, enabled: Boolean) {
-        getPrefs(context).edit().putBoolean(KEY_BACKGROUND_CAPTURE_WAKE_LOCK, enabled).apply()
-    }
-
-    fun isSettingItemVisible(context: Context, itemId: String): Boolean {
-        require(itemId.matches(Regex("[a-z][a-z0-9_]*"))) { "Invalid setting item ID: $itemId" }
-        return getPrefs(context).getBoolean(
-            "$KEY_SETTING_ITEM_VISIBLE_PREFIX$itemId",
-            itemId !in SettingItems.hiddenByDefault
-        )
-    }
-
-    fun setSettingItemVisible(context: Context, itemId: String, visible: Boolean) {
-        require(itemId.matches(Regex("[a-z][a-z0-9_]*"))) { "Invalid setting item ID: $itemId" }
-        getPrefs(context).edit()
-            .putBoolean("$KEY_SETTING_ITEM_VISIBLE_PREFIX$itemId", visible)
             .apply()
     }
 
@@ -1106,125 +980,4 @@ object SettingsPreferences {
             .apply()
     }
 
-    // ── 兼容块：上游已移除、用户分支仍在使用（WebDAV 同步 / 部署状态 / 市场安装 / 手势提示）──
-    private const val KEY_DEPLOYMENT_DONE = "deployment_done"
-    private const val KEY_DEPLOYMENT_HASH = "deployment_hash"
-    private const val KEY_RIME_ASSETS_VERSION = "rime_assets_version"
-    const val KEY_SWIPE_UP_HINTS_ENABLED = "swipe_up_hints_enabled"
-    const val KEY_SWIPE_DOWN_HINTS_ENABLED = "swipe_down_hints_enabled"
-    const val KEY_SHOW_PRESS_BUBBLE = "show_press_bubble"
-    private const val KEY_WEBDAV_URL = "webdav_url"
-    private const val KEY_WEBDAV_USERNAME = "webdav_username"
-    private const val KEY_WEBDAV_PASSWORD = "webdav_password"
-    private const val KEY_WEBDAV_PATH = "webdav_path"
-    private const val KEY_INSTALLED_MARKET_IDS = "installed_market_ids"
-
-    fun isDeploymentDone(context: Context): Boolean {
-        return getPrefs(context).getBoolean(KEY_DEPLOYMENT_DONE, false)
-    }
-
-    fun setDeploymentDone(context: Context, done: Boolean) {
-        getPrefs(context).edit().putBoolean(KEY_DEPLOYMENT_DONE, done).apply()
-    }
-
-    fun getDeploymentHash(context: Context): String {
-        return getPrefs(context).getString(KEY_DEPLOYMENT_HASH, "") ?: ""
-    }
-
-    fun setDeploymentHash(context: Context, hash: String) {
-        getPrefs(context).edit().putString(KEY_DEPLOYMENT_HASH, hash).apply()
-    }
-
-    fun getRimeAssetsVersion(context: Context): Int {
-        return getPrefs(context).getInt(KEY_RIME_ASSETS_VERSION, 0)
-    }
-
-    fun setRimeAssetsVersion(context: Context, version: Int) {
-        getPrefs(context).edit().putInt(KEY_RIME_ASSETS_VERSION, version).apply()
-    }
-
-    fun isSwipeUpHintsEnabled(context: Context): Boolean {
-        return getPrefs(context).getBoolean(KEY_SWIPE_UP_HINTS_ENABLED, true)
-    }
-
-    fun setSwipeUpHintsEnabled(context: Context, enabled: Boolean) {
-        getPrefs(context).edit().putBoolean(KEY_SWIPE_UP_HINTS_ENABLED, enabled).apply()
-    }
-
-    fun isSwipeDownHintsEnabled(context: Context): Boolean {
-        return getPrefs(context).getBoolean(KEY_SWIPE_DOWN_HINTS_ENABLED, true)
-    }
-
-    fun setSwipeDownHintsEnabled(context: Context, enabled: Boolean) {
-        getPrefs(context).edit().putBoolean(KEY_SWIPE_DOWN_HINTS_ENABLED, enabled).apply()
-    }
-
-    fun shouldShowPressBubble(context: Context): Boolean {
-        return getPrefs(context).getBoolean(KEY_SHOW_PRESS_BUBBLE, true)
-    }
-
-    fun setShowPressBubble(context: Context, show: Boolean) {
-        getPrefs(context).edit().putBoolean(KEY_SHOW_PRESS_BUBBLE, show).apply()
-    }
-
-    fun getWebDavUrl(context: Context): String {
-        return getPrefs(context).getString(KEY_WEBDAV_URL, "") ?: ""
-    }
-
-    fun setWebDavUrl(context: Context, url: String) {
-        getPrefs(context).edit().putString(KEY_WEBDAV_URL, url).apply()
-    }
-
-    fun getWebDavUsername(context: Context): String {
-        return getPrefs(context).getString(KEY_WEBDAV_USERNAME, "") ?: ""
-    }
-
-    fun setWebDavUsername(context: Context, username: String) {
-        getPrefs(context).edit().putString(KEY_WEBDAV_USERNAME, username).apply()
-    }
-
-    fun getWebDavPassword(context: Context): String {
-        return getPrefs(context).getString(KEY_WEBDAV_PASSWORD, "") ?: ""
-    }
-
-    fun setWebDavPassword(context: Context, password: String) {
-        getPrefs(context).edit().putString(KEY_WEBDAV_PASSWORD, password).apply()
-    }
-
-    fun getWebDavPath(context: Context): String {
-        return getPrefs(context).getString(KEY_WEBDAV_PATH, "xime") ?: "xime"
-    }
-
-    fun setWebDavPath(context: Context, path: String) {
-        getPrefs(context).edit().putString(KEY_WEBDAV_PATH, path).apply()
-    }
-
-    fun getInstalledMarketIds(context: Context): Set<String> =
-        getPrefs(context).getStringSet(KEY_INSTALLED_MARKET_IDS, emptySet())?.toSet() ?: emptySet()
-
-    fun addInstalledMarketId(context: Context, id: String) {
-        val cur = getInstalledMarketIds(context).toMutableSet()
-        if (cur.add(id)) {
-            getPrefs(context).edit().putStringSet(KEY_INSTALLED_MARKET_IDS, cur).apply()
-        }
-    }
-
-    fun removeInstalledMarketId(context: Context, id: String) {
-        val cur = getInstalledMarketIds(context).toMutableSet()
-        if (cur.remove(id)) {
-            getPrefs(context).edit().putStringSet(KEY_INSTALLED_MARKET_IDS, cur).apply()
-        }
-    }
-}
-
-/**
- * 每页候选词数缺省值：schema 里的 page_size 来自 PC 版（5），太短。
- * 放在 object 外，便于纯 JVM 单测直接校验，不触发 SettingsPreferences 的
- * 静态初始化（会拉起 ToolbarButton → Compose 图标）。
- */
-internal const val DEFAULT_CANDIDATE_PAGE_SIZE = 30
-
-/** 设备上存了正数就用设备值（以设备设置为准），未设置/非法值回落 30。 */
-internal fun effectivePageSize(storedValue: Int): Int {
-    return if (storedValue > 0) storedValue else DEFAULT_CANDIDATE_PAGE_SIZE
 }

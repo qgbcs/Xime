@@ -162,7 +162,7 @@ object UserPhraseManager {
     private fun getEntries(context: Context, schemaId: String): List<LearnedCandidateEntry> {
         if (schemaId.isBlank()) return emptyList()
         autoCache[schemaId]?.let { return it }
-        val loaded = PersonalDictManager.loadAutoPhrases(context.applicationContext, schemaId)
+        val loaded = AutoPhraseStore.load(context.applicationContext, schemaId)
             .mapNotNull(LearnedCandidateIndex::parse)
             .let(LearnedCandidateIndex::ordered)
         autoCache[schemaId] = loaded
@@ -316,7 +316,7 @@ object UserPhraseManager {
                 val snapshot = synchronized(this@UserPhraseManager) {
                     autoCache[schemaId].orEmpty().map(LearnedCandidateIndex::serialize)
                 }
-                PersonalDictManager.saveAutoPhrases(app, schemaId, snapshot)
+                AutoPhraseStore.save(app, schemaId, snapshot)
             }
         }
     }

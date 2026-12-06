@@ -1,4 +1,5 @@
 package com.kingzcheung.xime.ui.settings
+import com.kingzcheung.xime.settings.*
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement

@@ -1,4 +1,5 @@
 package com.kingzcheung.xime.service
+import com.kingzcheung.xime.settings.*
 
 import android.view.KeyEvent
 import androidx.compose.runtime.Composable

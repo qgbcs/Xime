@@ -1,4 +1,5 @@
 package com.kingzcheung.xime.ui.menubar
+import com.kingzcheung.xime.settings.*
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
