@@ -519,6 +519,200 @@ object SystemEventMonitor {
         )
     }
 
+    /**
+     * 输入会话上下文（零文本、零额外 IPC）：EditorInfo + 本地 display/config/subtype/app。
+     * 仅在 Python 侧有任务订阅 ime_context 时投递；payload 构建与 Python 调用放到事件线程，
+     * 避免 PackageManager 首次查询等边缘开销拖慢输入法主流程。
+     */
+    @JvmStatic
+    fun notifyImeContext(
+        info: android.view.inputmethod.EditorInfo?,
+        source: String,
+        restarting: Boolean,
+    ) {
+        if (!started) return
+        if (!hasSubscriber("ime_context")) return
+        val ctx = appContext ?: return
+        try {
+            handler.post {
+                try {
+                    val payload = JSONObject()
+                        .put("ts", System.currentTimeMillis())
+                        .put("source", source)
+                        .put("restarting", restarting)
+                        .put("input_view_shown", keyboardVisible)
+                        .put("editor", imeEditorJson(info))
+                        .put("display", imeDisplayJson(ctx))
+                        .put("config", imeConfigJson(ctx))
+                        .put("subtype", imeSubtypeJson(ctx))
+                        .put("app", imeAppJson(ctx, info?.packageName))
+                    append("ime_context", payload)
+                } catch (t: Throwable) {
+                    FileLogger.w(TAG, "ime_context 构造失败: ${t.javaClass.simpleName}")
+                }
+            }
+        } catch (t: Throwable) {
+            FileLogger.w(TAG, "ime_context 投递失败: ${t.javaClass.simpleName}")
+        }
+    }
+
+    private fun imeEditorJson(info: android.view.inputmethod.EditorInfo?): JSONObject {
+        if (info == null) return JSONObject().put("attached", false)
+        val o = JSONObject()
+            .put("attached", true)
+            .put("package", info.packageName ?: "")
+            .put("input_type", info.inputType)
+            .put("input_type_hex", "0x" + Integer.toHexString(info.inputType))
+            .put("ime_options", info.imeOptions)
+            .put("ime_options_hex", "0x" + Integer.toHexString(info.imeOptions))
+            .put("field_id", info.fieldId)
+            .put("action_id", info.actionId)
+            .put("action_label", info.actionLabel?.toString() ?: "")
+            .put("initial_sel_start", info.initialSelStart)
+            .put("initial_sel_end", info.initialSelEnd)
+            .put("initial_caps_mode", info.initialCapsMode)
+            .put("hint_len", info.hintText?.length ?: 0)
+            .put("label_len", info.label?.length ?: 0)
+            .put("private_ime_options", info.privateImeOptions ?: "")
+        val mime = try {
+            info.javaClass.getField("contentMimeType").get(info) as? String ?: ""
+        } catch (t: Throwable) {
+            ""
+        }
+        o.put("content_mime_type", mime)
+        val locales = JSONArray()
+        if (Build.VERSION.SDK_INT >= 28) {
+            val list = info.hintLocales
+            if (list != null) {
+                for (i in 0 until list.size()) {
+                    locales.put(list.get(i).toLanguageTag())
+                }
+            }
+        }
+        o.put("hint_locales", locales)
+        if (Build.VERSION.SDK_INT >= 29) {
+            o.put("field_name", info.fieldName ?: "")
+        } else {
+            o.put("field_name", "")
+        }
+        return o
+    }
+
+    @Suppress("DEPRECATION")
+    private fun imeDisplayJson(ctx: Context): JSONObject {
+        val res = ctx.resources
+        val dm = res.displayMetrics
+        val o = JSONObject()
+            .put("width_px", dm.widthPixels)
+            .put("height_px", dm.heightPixels)
+            .put("density", dm.density.toDouble())
+            .put("density_dpi", dm.densityDpi)
+            .put("scaled_density", dm.scaledDensity.toDouble())
+            .put("xdpi", dm.xdpi.toDouble())
+            .put("ydpi", dm.ydpi.toDouble())
+        val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as? android.view.WindowManager
+        val display = if (Build.VERSION.SDK_INT >= 30) {
+            ctx.display
+        } else {
+            wm?.defaultDisplay
+        }
+        o.put("rotation", display?.rotation ?: -1)
+        if (Build.VERSION.SDK_INT >= 30 && wm != null) {
+            val metrics = wm.currentWindowMetrics
+            val bounds = metrics.bounds
+            o.put("window_width_px", bounds.width())
+                .put("window_height_px", bounds.height())
+            val insets = metrics.windowInsets
+            val sys = insets.getInsetsIgnoringVisibility(
+                android.view.WindowInsets.Type.systemBars()
+            )
+            o.put(
+                "insets",
+                JSONObject()
+                    .put("status_top", sys.top)
+                    .put("nav_bottom", sys.bottom)
+                    .put("nav_left", sys.left)
+                    .put("nav_right", sys.right),
+            )
+            val ime = insets.getInsets(android.view.WindowInsets.Type.ime())
+            o.put("ime_insets", JSONObject().put("bottom", ime.bottom))
+        } else {
+            val real = android.util.DisplayMetrics()
+            display?.getRealMetrics(real)
+            if (real.widthPixels > 0) {
+                o.put("window_width_px", real.widthPixels)
+                    .put("window_height_px", real.heightPixels)
+            }
+            val statusId = res.getIdentifier("status_bar_height", "dimen", "android")
+            val navId = res.getIdentifier("navigation_bar_height", "dimen", "android")
+            val status = if (statusId > 0) res.getDimensionPixelSize(statusId) else 0
+            val nav = if (navId > 0) res.getDimensionPixelSize(navId) else 0
+            o.put(
+                "insets",
+                JSONObject()
+                    .put("status_top", status)
+                    .put("nav_bottom", nav),
+            )
+        }
+        return o
+    }
+
+    @Suppress("DEPRECATION")
+    private fun imeConfigJson(ctx: Context): JSONObject {
+        val c = ctx.resources.configuration
+        val locales = JSONArray()
+        if (Build.VERSION.SDK_INT >= 24) {
+            val list = c.locales
+            for (i in 0 until list.size()) locales.put(list.get(i).toLanguageTag())
+        } else {
+            locales.put(c.locale?.toLanguageTag() ?: "")
+        }
+        return JSONObject()
+            .put("locale", if (locales.length() > 0) locales.optString(0) else "")
+            .put("locales", locales)
+            .put("orientation", c.orientation)
+            .put("ui_mode", c.uiMode)
+            .put("font_scale", c.fontScale.toDouble())
+            .put("keyboard", c.keyboard)
+            .put("keyboard_hidden", c.hardKeyboardHidden)
+            .put("screen_layout", c.screenLayout)
+            .put("smallest_width_dp", c.smallestScreenWidthDp)
+            .put("screen_width_dp", c.screenWidthDp)
+            .put("screen_height_dp", c.screenHeightDp)
+            .put("density_dpi", c.densityDpi)
+    }
+
+    private fun imeSubtypeJson(ctx: Context): JSONObject {
+        val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE)
+            as? android.view.inputmethod.InputMethodManager
+        val st = imm?.currentInputMethodSubtype
+            ?: return JSONObject().put("attached", false)
+        return JSONObject()
+            .put("attached", true)
+            .put("hash", st.hashCode())
+            .put("locale", st.locale ?: "")
+            .put("mode", st.mode)
+            .put("extra", st.extraValue ?: "")
+    }
+
+    private fun imeAppJson(ctx: Context, pkg: String?): JSONObject {
+        if (pkg.isNullOrEmpty()) return JSONObject().put("package", "")
+        val o = JSONObject().put("package", pkg)
+        try {
+            val pm = ctx.packageManager
+            val ai = pm.getApplicationInfo(pkg, 0)
+            o.put("label", pm.getApplicationLabel(ai).toString())
+                .put("is_system", (ai.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0)
+                .put("target_sdk", ai.targetSdkVersion)
+            val pi = pm.getPackageInfo(pkg, 0)
+            o.put("version_name", pi.versionName ?: "")
+                .put("version_code", if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else pi.versionCode.toLong())
+        } catch (t: Throwable) {
+            o.put("error", t.javaClass.simpleName)
+        }
+        return o
+    }
+
     /** 写环形缓冲；仅当 Python 侧有启用的事件任务订阅了该事件时才投递。 */
     private fun append(name: String, payload: JSONObject) {
         val line = "${System.currentTimeMillis()} | $name | $payload"

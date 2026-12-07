@@ -230,6 +230,7 @@ EVENTS = (
     "pressure_changed",
     "keyboard_shown",
     "keyboard_hidden",
+    "ime_context",
     "clipboard_changed",
     "ime_keys",
     "clipboard_text",
@@ -1610,8 +1611,42 @@ def list_events():
     return list(EVENTS)
 
 
-def export_tasks(ids=None, include_code=True):
-    """导出任务定义（可原样传给 import_tasks）。"""
+def export_tasks(*args, **kwargs):
+    """导出任务定义（可原样传给 import_tasks）。
+
+    兼容写法：
+      export_tasks()                                   # 全部
+      export_tasks(ids=['a', 'b'], include_code=True)  # 原有关键字写法
+      export_tasks(['a', 'b'])                         # 位置参数：一个列表
+      export_tasks('a', 'b', 'c')                      # 位置参数：多个任务 ID
+      export_tasks('a', 'b', include_code=False)       # 位置 ID + 关键字开关
+
+    ids 为空/None 时导出全部；任务 ID 必须放在列表/元组/集合或直接作为位置参数。
+    """
+    ids = kwargs.pop("ids", None)
+    include_code = kwargs.pop("include_code", True)
+    if kwargs:
+        raise TypeError("export_tasks() got unexpected keyword argument(s): %s"
+                        % ", ".join(sorted(kwargs)))
+
+    pos = list(args)
+    # 允许 export_tasks('a', 'b', False) 这种把开关放在最后的位置写法。
+    if pos and isinstance(pos[-1], bool):
+        include_code = pos.pop()
+    # 允许 export_tasks(['a', 'b']) / export_tasks(('a', 'b'))。
+    if len(pos) == 1 and isinstance(pos[0], (list, tuple, set, frozenset)):
+        pos = list(pos[0])
+    pos = [x for x in pos if x is not None]
+
+    if ids is not None:
+        if isinstance(ids, str):
+            ids = [ids]
+        else:
+            ids = list(ids)
+        ids.extend(pos)
+    elif pos:
+        ids = pos
+
     with _LOCK:
         out = {}
         for tid, t in _STATE["tasks"].items():
