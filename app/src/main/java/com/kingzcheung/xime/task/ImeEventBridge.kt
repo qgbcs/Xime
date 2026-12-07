@@ -5,15 +5,12 @@ import android.os.HandlerThread
 import com.chaquo.python.Python
 import com.kingzcheung.xime.handwriting.HandwritingCandidate
 import com.kingzcheung.xime.handwriting.StrokePoint
-import com.kingzcheung.xime.handwriting.capture.HandwritingSample
-import com.kingzcheung.xime.handwriting.capture.HandwritingSampleCodec
-import com.kingzcheung.xime.handwriting.capture.StrokePointMs
 import com.kingzcheung.xime.util.FileLogger
 import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * 输入法侧通用事件桥：按键 / 剪贴板 / 语音文件 → Python task_manager 事件任务。
+ * 输入法侧通用事件桥：按键 / 剪贴板 / 语音文件 / 手写 → Python task_manager 事件任务。
  *
  * 铁律：RPC 任务（含归档落盘）绝不能拖慢输入法主流程。因此：
  *  - 主流程只做一次订阅判断 + O(1) 入队，不碰文件 I/O，也不直接调用 Python；
@@ -24,6 +21,8 @@ import org.json.JSONObject
  *  ime_keys        {"items":[[ts,key,shifted],...],"dropped":n}（200ms 合批）
  *  clipboard_text  {"ts":..., "text":"..."}
  *  speech_recorded {"ts":..., "path":"...","text":"...","started_ms":...,"duration_ms":...}
+ *  handwriting_recognized {rec_id, ts, mode, top, n, candidates}
+ *  handwriting_outcome    见 [HandwritingSessionTracker]（终态样本，record=false）
  */
 object ImeEventBridge {
 
@@ -35,7 +34,6 @@ object ImeEventBridge {
     const val EVENT_CLIPBOARD = "clipboard_text"
     const val EVENT_SPEECH = "speech_recorded"
     const val EVENT_HANDWRITING_RECOGNIZED = "handwriting_recognized"
-    const val EVENT_HANDWRITING_PICK = "handwriting_pick"
 
     /** 单批最多缓存的按键数；超出丢最旧，避免异常场景无限堆积。 */
     private const val MAX_PENDING_KEYS = 200
@@ -46,26 +44,10 @@ object ImeEventBridge {
 
     private class KeyItem(val ts: Long, val key: String, val shifted: Boolean)
 
-    private class HwPending(
-        val recId: Long,
-        val mode: String,
-        val raw: List<HandwritingCandidate>,
-        val chars: List<String>,
-        val strokes: List<List<StrokePoint>>,
-        val canvasW: Float,
-        val canvasH: Float,
-        val at: Long,
-    )
-
-    @Volatile private var hwStrokes: List<List<StrokePoint>> = emptyList()
-    @Volatile private var hwCanvasW = 0f
-    @Volatile private var hwCanvasH = 0f
-    @Volatile private var hwPending: HwPending? = null
-
     private val lock = Any()
     private val pendingKeys = ArrayDeque<KeyItem>()
     private var droppedKeys = 0
-    private val pendingEvents = ArrayDeque<Pair<String, String>>()
+    private val pendingEvents = ArrayDeque<Triple<String, String, Boolean>>()
     private var flushScheduled = false
 
     private val handler: Handler by lazy {
@@ -100,7 +82,7 @@ object ImeEventBridge {
         val payload = JSONObject()
             .put("ts", System.currentTimeMillis())
             .put("text", text)
-        enqueue(EVENT_CLIPBOARD, payload.toString())
+        enqueueEvent(EVENT_CLIPBOARD, payload.toString())
     }
 
     /** 语音录音文件（已在 App 私有目录）：目标位置由 Python 任务决定。 */
@@ -112,18 +94,15 @@ object ImeEventBridge {
             .put("text", text ?: "")
             .put("started_ms", startedAtMs)
             .put("duration_ms", durationMs)
-        enqueue(EVENT_SPEECH, payload.toString())
+        enqueueEvent(EVENT_SPEECH, payload.toString())
     }
 
-    /** 手写识别前保留原始笔迹（只在 pick 事件被订阅时保留，避免无谓内存）。 */
+    /** 手写识别前保留原始笔迹（委托会话追踪器；未订阅时零开销）。 */
     fun handwritingStrokes(strokes: List<List<StrokePoint>>, canvasW: Float, canvasH: Float) {
-        if (!SystemEventMonitor.hasSubscriber(EVENT_HANDWRITING_PICK)) return
-        hwStrokes = strokes
-        hwCanvasW = canvasW
-        hwCanvasH = canvasH
+        HandwritingSessionTracker.recordStrokes(strokes, canvasW, canvasH)
     }
 
-    /** 手写候选生成：发轻量识别计数事件，并保留候选/笔迹供非首选点击时取证。 */
+    /** 手写候选生成：发轻量识别计数事件，并交给会话追踪器开启新会话。 */
     fun handwritingCandidates(mode: String, raw: List<HandwritingCandidate>, chars: List<String>) {
         if (chars.isEmpty()) return
         val recId = System.currentTimeMillis()
@@ -135,62 +114,24 @@ object ImeEventBridge {
                 .put("top", chars.first())
                 .put("n", raw.size)
                 .put("candidates", JSONArray(chars))
-            enqueue(EVENT_HANDWRITING_RECOGNIZED, p.toString())
+            enqueueEvent(EVENT_HANDWRITING_RECOGNIZED, p.toString())
         }
-        if (SystemEventMonitor.hasSubscriber(EVENT_HANDWRITING_PICK)) {
-            hwPending = HwPending(
-                recId, mode, raw, chars, hwStrokes, hwCanvasW, hwCanvasH, recId
-            )
-        }
+        HandwritingSessionTracker.onRecognized(recId, mode, raw, chars)
     }
 
-    /** 用户点选候选：只有非首选（index > 0）才记录原始笔迹与完整候选。 */
-    fun handwritingPicked(index: Int) {
-        if (index <= 0) return
-        val p = hwPending ?: return
-        if (System.currentTimeMillis() - p.at > 120_000L) return
-        if (!SystemEventMonitor.hasSubscriber(EVENT_HANDWRITING_PICK)) return
-        val picked = p.chars.getOrNull(index) ?: return
-        val uiTop = p.chars.first()
-        val rawTop = p.raw.firstOrNull()
-        val rawRank = p.raw.indexOfFirst { it.char == picked }
+    /** 用户点选候选（含首选 index=0）：委托会话追踪器记录终态。 */
+    fun handwritingPicked(index: Int) = HandwritingSessionTracker.onPicked(index)
 
-        val base = p.strokes.firstOrNull()?.firstOrNull()?.timeMs ?: 0L
-        val relStrokes = p.strokes.map { stroke ->
-            stroke.map { StrokePointMs(it.x, it.y, it.timeMs - base) }
-        }
-        val sample = HandwritingSample(
-            target = picked,
-            canvasWidthPx = p.canvasW,
-            canvasHeightPx = p.canvasH,
-            strokes = relStrokes,
-            modelTop = rawTop?.char,
-            modelTopScore = rawTop?.score,
-        )
-        val obj = HandwritingSampleCodec.sampleToJson(sample)
-        obj.put("rec_id", p.recId)
-            .put("ts", System.currentTimeMillis())
-            .put("mode", p.mode)
-            .put("picked_index", index)
-            .put("picked", picked)
-            .put("raw_rank", rawRank)
-            .put("ui_top", uiTop)
-            .put("same_as_top", picked == uiTop)
-            .put("stroke_count", p.strokes.size)
-            .put("point_count", p.strokes.sumOf { it.size })
-            .put("candidates", JSONArray().also { arr ->
-                for (c in p.raw) {
-                    arr.put(JSONObject().put("c", c.char).put("s", c.score.toDouble()))
-                }
-            })
-        enqueue(EVENT_HANDWRITING_PICK, obj.toString())
-        hwPending = null
-    }
+    /** 手写等待态定稿（采纳首选）。 */
+    fun handwritingAccepted(text: String) = HandwritingSessionTracker.onAccepted(text)
 
-    private fun enqueue(name: String, payloadJson: String) {
+    /** 手写等待态被退格删除。 */
+    fun handwritingDeleted(text: String) = HandwritingSessionTracker.onDeleted(text)
+
+    internal fun enqueueEvent(name: String, payloadJson: String, record: Boolean = true) {
         synchronized(lock) {
             if (pendingEvents.size >= MAX_PENDING_EVENTS) pendingEvents.removeFirst()
-            pendingEvents.addLast(name to payloadJson)
+            pendingEvents.addLast(Triple(name, payloadJson, record))
         }
         postFlush(0L)
     }
@@ -214,7 +155,7 @@ object ImeEventBridge {
             droppedKeys = 0
             Triple(events, keys, dropped)
         }
-        for ((name, payload) in snapshot.first) deliver(name, payload)
+        for ((name, payload, record) in snapshot.first) deliver(name, payload, record)
         val keys = snapshot.second
         if (keys.isNotEmpty()) {
             val items = JSONArray()
