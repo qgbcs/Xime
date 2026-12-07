@@ -1792,6 +1792,9 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
         super.onStartInputView(info, restarting)
         recordImeUiTrace("onStartInputView", "restarting=$restarting")
         com.kingzcheung.xime.task.SystemEventMonitor.notifyKeyboard(true, "onStartInputView")
+        com.kingzcheung.xime.task.SystemEventMonitor.notifyImeContext(
+            info, "onStartInputView", restarting
+        )
         info?.let { updateEnterKeyText(it) }
         hasHardwareKeyboard = resources.configuration.keyboard != android.content.res.Configuration.KEYBOARD_NOKEYS
         applyCompactMode()
