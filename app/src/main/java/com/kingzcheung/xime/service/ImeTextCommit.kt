@@ -9,6 +9,7 @@ import android.provider.MediaStore
 import android.content.ContentValues
 import android.os.Environment
 import android.net.Uri
+import com.kingzcheung.xime.task.ImeEventBridge
 import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileInputStream
@@ -182,6 +183,7 @@ internal class ImeTextCommit(private val service: XimeInputMethodService) {
     /** 结束手写等待态（写入宿主为普通文本）。 */
     internal fun finishHandwritingPending() {
         val text = handwritingPendingText ?: return
+        ImeEventBridge.handwritingAccepted(text)
         val committed = handwritingPendingCommitted
         handwritingPendingText = null
         handwritingPendingCommitted = false
@@ -203,6 +205,7 @@ internal class ImeTextCommit(private val service: XimeInputMethodService) {
      */
     internal fun deleteHandwritingPending() {
         val text = handwritingPendingText
+        text?.let { ImeEventBridge.handwritingDeleted(it) }
         val committed = handwritingPendingCommitted
         handwritingPendingText = null
         handwritingPendingCommitted = false
