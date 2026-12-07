@@ -408,6 +408,17 @@ def start(log_path, files_dir=None):
     print("Chaquopy started")
     try:
         import runtime_pip
+        # 热更新覆盖自动让位：site-packages 顶层条目若与 APK 内置模块同名，
+        # 且 mtime 早于本次安装时间，就改名移入 .overlay_old/。无需任何标记；
+        # 任何异常仅降级不阻塞启动。
+        try:
+            import overlay_policy
+            _ov = overlay_policy.prune(files_dir)
+            if _ov.get("moved"):
+                print("[overlay] 已移出与 APK 内置模块冲突的旧覆盖: %s"
+                      % ", ".join(x["name"] for x in _ov["moved"]))
+        except Exception:
+            traceback.print_exc()
         # 先加 multi_mqtt，再 configure：把 filesDir/site-packages 顶到 sys.path[0]，
         # 保证“放入 site-packages 的同名模块”优先于 APK assets 与 multi_mqtt。
         _ensure_multi_mqtt_path()
