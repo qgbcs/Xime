@@ -294,7 +294,7 @@ def _build_dialog(context, state):
     card.addView(dots_row, LinearLayout.LayoutParams(match, wrap))
 
     hint = TextView(context)
-    hint.setText("输入锁屏密码继续安装应用")
+    hint.setText("输入锁屏密码继续") #安装应用
     hint.setTextSize(14)
     hint.setTextColor(_color(_HINT))
     hint.setGravity(Gravity.CENTER)
