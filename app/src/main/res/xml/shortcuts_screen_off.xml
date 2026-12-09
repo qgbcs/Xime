@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/ic_screen_off"
+        android:shortcutId="screen_off_auto_ip"
+        android:shortcutLongLabel="@string/screen_off_auto_ip"
+        android:shortcutShortLabel="@string/screen_off_auto_ip">
+        <intent
+            android:action="com.qgb.xime.action.SCREEN_OFF_AUTO_IP"
+            android:targetClass="com.kingzcheung.xime.ui.shortcut.ScreenOffConfigActivity"
+            android:targetPackage="com.qgb.xime" />
+    </shortcut>
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/ic_screen_off"
+        android:shortcutId="screen_off_manual_ip"
+        android:shortcutLongLabel="@string/screen_off_manual_ip"
+        android:shortcutShortLabel="@string/screen_off_manual_ip">
+        <intent
+            android:action="com.qgb.xime.action.SCREEN_OFF_MANUAL_IP"
+            android:targetClass="com.kingzcheung.xime.ui.shortcut.ScreenOffConfigActivity"
+            android:targetPackage="com.qgb.xime" />
+    </shortcut>
+</shortcuts>

@@ -4,6 +4,14 @@ import com.kingzcheung.xime.settings.*
 import android.content.Context
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.ShortcutInfo
+import android.content.pm.ShortcutManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Bundle
 import com.chaquo.python.Python
@@ -905,6 +913,122 @@ object RpcUiController {
         } catch (error: Exception) {
             errorResult("user_dict_import_failed:${error.message}")
         }
+    }
+
+    /**
+     * RPC：请求把“点击后 Toast 当前时间”的快捷方式固定到桌面。
+     * iconPath 传设备上的 PNG/JPG 绝对路径；为空或解码失败时用内置时钟图标。
+     * Android 8+ 由系统弹一次“添加到主屏幕”确认，requested=true 表示请求已发出。
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun createShortcut(label: String = "当前时间", iconPath: String? = null): String {
+        val appContext = context ?: return errorResult("controller_not_initialized")
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O) {
+            return errorResult("shortcut_requires_android_8")
+        }
+        val title = label.trim().ifBlank { "当前时间" }
+        val target = Intent(appContext, com.kingzcheung.xime.ui.shortcut.ShortcutToastActivity::class.java).apply {
+            action = Intent.ACTION_VIEW
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        }
+        val customBitmap = iconPath?.takeIf { it.isNotBlank() }
+            ?.let { path -> runCatching { BitmapFactory.decodeFile(path) }.getOrNull() }
+        val iconBitmap = customBitmap ?: buildClockIcon()
+        return try {
+            val manager = appContext.getSystemService(ShortcutManager::class.java)
+                ?: return errorResult("shortcut_manager_unavailable")
+            if (!manager.isRequestPinShortcutSupported) {
+                return errorResult("pin_shortcut_not_supported")
+            }
+            val shortcutId = "xime_time_toast_" + System.currentTimeMillis()
+            val shortcut = ShortcutInfo.Builder(appContext, shortcutId)
+                .setShortLabel(title)
+                .setLongLabel(title)
+                .setIcon(Icon.createWithBitmap(iconBitmap))
+                .setIntent(target)
+                .build()
+            val requested = manager.requestPinShortcut(shortcut, null)
+            JSONObject()
+                .put("ok", requested)
+                .put("requested", requested)
+                .put("id", shortcutId)
+                .put("label", title)
+                .put("icon", if (customBitmap != null) "custom" else "generated_clock")
+                .put("need_confirm", true)
+                .toString()
+        } catch (error: Exception) {
+            errorResult("create_shortcut_failed:" + (error.message ?: error.javaClass.simpleName))
+        }
+    }
+
+    /**
+     * RPC：请求把“关屏”快捷方式固定到桌面。
+     * iconPath 为空时使用内置 ic_screen_off 图标。
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun createScreenOffShortcut(label: String = "关屏", iconPath: String? = null): String {
+        val appContext = context ?: return errorResult("controller_not_initialized")
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O) {
+            return errorResult("shortcut_requires_android_8")
+        }
+        val title = label.trim().ifBlank { "关屏" }
+        val target = Intent(appContext, com.kingzcheung.xime.ui.shortcut.ScreenOffActivity::class.java).apply {
+            action = Intent.ACTION_VIEW
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        }
+        val customBitmap = iconPath?.takeIf { it.isNotBlank() }
+            ?.let { path -> runCatching { BitmapFactory.decodeFile(path) }.getOrNull() }
+        val icon = if (customBitmap != null) {
+            Icon.createWithBitmap(customBitmap)
+        } else {
+            Icon.createWithResource(appContext.packageName, com.kingzcheung.xime.R.drawable.ic_screen_off)
+        }
+        return try {
+            val manager = appContext.getSystemService(ShortcutManager::class.java)
+                ?: return errorResult("shortcut_manager_unavailable")
+            if (!manager.isRequestPinShortcutSupported) {
+                return errorResult("pin_shortcut_not_supported")
+            }
+            val shortcutId = "xime_screen_off_" + System.currentTimeMillis()
+            val shortcut = ShortcutInfo.Builder(appContext, shortcutId)
+                .setShortLabel(title)
+                .setLongLabel(title)
+                .setIcon(icon)
+                .setIntent(target)
+                .build()
+            val requested = manager.requestPinShortcut(shortcut, null)
+            JSONObject()
+                .put("ok", requested)
+                .put("requested", requested)
+                .put("id", shortcutId)
+                .put("label", title)
+                .put("icon", if (customBitmap != null) "custom" else "screen_off")
+                .put("need_confirm", true)
+                .toString()
+        } catch (error: Exception) {
+            errorResult("create_screen_off_shortcut_failed:" + (error.message ?: error.javaClass.simpleName))
+        }
+    }
+
+    /** 默认图标：蓝色表盘（未指定自定义图标时使用）。 */
+    private fun buildClockIcon(): Bitmap {
+        val size = 192
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        paint.color = Color.parseColor("#1A73E8")
+        canvas.drawCircle(size / 2f, size / 2f, size / 2f, paint)
+        paint.color = Color.WHITE
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 12f
+        canvas.drawCircle(size / 2f, size / 2f, size * 0.32f, paint)
+        val cx = size / 2f
+        val cy = size / 2f
+        canvas.drawLine(cx, cy, cx, cy - size * 0.20f, paint)
+        canvas.drawLine(cx, cy, cx + size * 0.15f, cy, paint)
+        return bitmap
     }
 
     private fun errorResult(message: String): String =

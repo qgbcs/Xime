@@ -306,7 +306,8 @@ def set_rpc_config(*, path=None, force_write=False, **updates):
             raise
         primary = _primary_server(servers)
         return primary.rpc_config_get() if primary else _json_rpc_config(candidates[-1])
-rpc_config=set_config=set_rpc=rpc_conf_set=rpc_set_config=rpc_config_set=set_rpc_config
+config_set=set_config=set_rpc=rpc_conf_set=rpc_set_config=rpc_config_set=set_rpc_config
+rpc_config=set_rpc_config
 
 def get_rpc_config():
     """返回实际生效的设置，只读、无副作用。
@@ -318,7 +319,7 @@ def get_rpc_config():
         if primary is not None:
             return primary.rpc_config_get()
         return _json_rpc_config(load_rpc_config())
-get_config=get_rpc=rpc_conf_get=rpc_get_config=rpc_config_get=get_rpc_config
+config_get=get_config=get_rpc=rpc_conf_get=rpc_get_config=rpc_config_get=get_rpc_config
 
 
 
@@ -592,8 +593,9 @@ class MQTTServer:
             return self.rpc_config_get()
 
     # get 只保留一个实现，其余名字统一指向它（set 同理）
-    get_config=get_rpc=rpc_conf_get=rpc_get_config=rpc_config_get=get_rpc_config
-    rpc_config=set_config=set_rpc=rpc_conf_set=rpc_set_config=rpc_config_set=set_rpc_config
+    config_get=get_config=get_rpc=rpc_conf_get=rpc_get_config=rpc_config_get=get_rpc_config
+    config_set=set_config=set_rpc=rpc_conf_set=rpc_set_config=rpc_config_set=set_rpc_config
+    rpc_config=set_rpc_config
 
     def _apply_network_public_key(self, pub_key):
         """热更新验签公钥，不碰任何 MQTT 连接。

@@ -510,6 +510,44 @@
             android:noHistory="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
+        <!-- 桌面快捷方式点击宿主：只弹当前时间 Toast，无界面 -->
+        <activity
+            android:name=".ui.shortcut.ShortcutToastActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- 关屏：普通点击执行；长按应用图标走 App Shortcuts 菜单 -->
+        <activity
+            android:name=".ui.shortcut.ScreenOffActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <activity
+            android:name=".ui.shortcut.ScreenOffConfigActivity"
+            android:exported="true"
+            android:label="@string/screen_off_settings"
+            android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity-alias
+            android:name=".ui.shortcut.ScreenOffAlias"
+            android:exported="true"
+            android:icon="@drawable/ic_screen_off"
+            android:label="@string/screen_off_label"
+            android:targetActivity=".ui.shortcut.ScreenOffActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts_screen_off" />
+        </activity-alias>
+
     </application>
 
 </manifest>
