@@ -1,0 +1,390 @@
+"""关屏桌面图标：HTTP 调用 x230 的 1122 端口，自动 IP 复用现有 server_mqtt 连接。
+
+约束：
+- 不新建 client_mqtt 连接；回复监听挂在 MQTTServer.mqtt_net 上。
+- 回复 topic 上的消息只做 RPC 匹配，绝不转给 server.handle_message，避免回包风暴。
+- 所有异常只记日志/Toast，不影响主流程。
+"""
+import ast
+import json
+import os
+import re
+import threading
+import time
+import urllib.request
+
+DEFAULT_TOPIC = "x230"
+DEFAULT_PORT = 1122
+CONFIG_NAME = "screen_off.json"
+REPLY_TOPIC_FALLBACK = "sys/device/response"
+SCREEN_OFF_PATH = "/r=Win.user32.SendMessageW(0xFFFF,0x0112,0xF170,2)"
+TEST_PATH = "/r=1+1"
+
+AUTO_IP_CODE = (
+    "import socket\n"
+    "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+    "try:\n"
+    "    s.connect(('8.8.8.8', 80))\n"
+    "    r = s.getsockname()[0]\n"
+    "finally:\n"
+    "    s.close()\n"
+)
+
+_SHARED_LOCK = threading.RLock()
+
+
+def _log(where, error):
+    detail = "%s failed: %s: %s" % (where, type(error).__name__, error)
+    try:
+        from android.util import Log
+        Log.e("xime-screen-off", detail[:500])
+    except Exception:
+        print(detail[:500])
+
+
+def _appctx():
+    from com.chaquo.python import Python
+    return Python.getPlatform().getApplication()
+
+
+def _config_path(appctx=None):
+    ctx = appctx or _appctx()
+    return os.path.join(str(ctx.getFilesDir().getAbsolutePath()), CONFIG_NAME)
+
+
+def _load_config(appctx=None):
+    path = _config_path(appctx)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_config(appctx, data):
+    path = _config_path(appctx)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def _valid_ipv4(text):
+    parts = str(text).split(".")
+    if len(parts) != 4:
+        return False
+    for part in parts:
+        if not part.isdigit() or not 0 <= int(part) <= 255:
+            return False
+    return True
+
+
+def normalize_host(value):
+    host = str(value or "").strip()
+    # 中文输入法可能给出全角数字/点，统一转半角后再校验
+    host = host.translate(str.maketrans("０１２３４５６７８９．", "0123456789.")).replace("\u3000", "").strip()
+    if "://" in host:
+        host = host.split("://", 1)[1]
+    host = host.split("/", 1)[0].split(":", 1)[0].strip()
+    if not host or any(ch in host for ch in " \t\r\n"):
+        return ""
+    if _valid_ipv4(host):
+        return host
+    if re.match(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$", host):
+        return host
+    return ""
+
+
+def get_ip(appctx=None):
+    return normalize_host(_load_config(appctx).get("ip"))
+
+
+def set_ip(appctx, ip):
+    host = normalize_host(ip)
+    if not host:
+        return ""
+    data = _load_config(appctx)
+    data["ip"] = host
+    data["updated_at"] = int(time.time())
+    _save_config(appctx, data)
+    return host
+
+
+def normalize_topic(value):
+    topic = str(value or "").strip()
+    if not topic or any(ch in topic for ch in " \t\r\n"):
+        return ""
+    return topic
+
+
+def get_topic(appctx=None):
+    return normalize_topic(_load_config(appctx).get("topic")) or DEFAULT_TOPIC
+
+
+def set_topic(appctx, topic):
+    value = normalize_topic(topic) or DEFAULT_TOPIC
+    data = _load_config(appctx)
+    data["topic"] = value
+    data["updated_at"] = int(time.time())
+    _save_config(appctx, data)
+    return value
+
+
+def _toast(appctx, text):
+    try:
+        from android.os import Handler, Looper
+        from android.widget import Toast
+        from java import dynamic_proxy
+        from java.lang import Runnable
+
+        class _ToastRunnable(dynamic_proxy(Runnable)):
+            def __init__(self, ctx, message):
+                super().__init__()
+                self.ctx = ctx
+                self.message = message
+
+            def run(self):
+                Toast.makeText(self.ctx, self.message, Toast.LENGTH_SHORT).show()
+
+        Handler(Looper.getMainLooper()).post(_ToastRunnable(appctx, text))
+    except Exception as error:
+        _log("_toast", error)
+
+
+def _record(result, detail=""):
+    try:
+        from java import jclass
+        controller = jclass("com.kingzcheung.xime.util.RpcUiController")
+        payload = json.dumps({"result": result, "detail": str(detail)[:500],
+                              "ts": int(time.time())}, ensure_ascii=False)
+        controller.setState("screen_off.last_result", payload)
+    except Exception:
+        pass
+
+
+def _url(host, path):
+    return "http://%s:%d%s" % (host, DEFAULT_PORT, path)
+
+
+def _http_get(host, path, timeout=6):
+    with urllib.request.urlopen(_url(host, path), timeout=timeout) as response:
+        body = response.read(300).decode("utf-8", "replace")
+        return int(response.status), body
+
+
+def run_screen_off(appctx):
+    """桌面图标点击入口：后台发一次关屏 HTTP 请求，立即返回。"""
+    host = get_ip(appctx)
+    if not host:
+        _toast(appctx, "请先长按“关屏”图标设置 IP")
+        return "no_ip"
+    threading.Thread(target=_screen_off_worker, args=(appctx, host),
+                     daemon=True).start()
+    return "started"
+
+
+def _screen_off_worker(appctx, host):
+    try:
+        status, body = _http_get(host, SCREEN_OFF_PATH)
+        _record("ok", "%s %s" % (status, body))
+        _toast(appctx, "已发送关屏指令")
+    except Exception as error:
+        _record("error", error)
+        _toast(appctx, "关屏失败：%s" % error)
+
+
+def _server():
+    try:
+        import app as app_module
+        server = getattr(app_module, "gms", None)
+        if server is not None:
+            return server
+    except Exception:
+        pass
+    try:
+        import server_mqtt as server_module
+        return getattr(server_module, "gms", None)
+    except Exception:
+        return None
+
+
+def _client_private_key():
+    try:
+        import server_mqtt as server_module
+        raw = server_module._read_rpc_config_document()
+    except Exception:
+        raw = {}
+    if not isinstance(raw, dict):
+        return None
+    for key in ("client_private_key", "client_key", "private_key"):
+        value = raw.get(key)
+        if value:
+            return value
+    return None
+
+
+def _shared_state(server):
+    net = server.mqtt_net
+    with _SHARED_LOCK:
+        state = getattr(net, "_xime_shared_rpc", None)
+        if state is not None:
+            return state
+        original = net.message_callback
+        state = {"original": original, "pending": {}, "reply_topics": set()}
+
+        def _dispatch(topic, data, rx_broker):
+            if topic in state["reply_topics"]:
+                if not isinstance(data, dict):
+                    return
+                req_id = data.get("req_id")
+                base = req_id.split("|", 1)[0] if isinstance(req_id, str) else req_id
+                with _SHARED_LOCK:
+                    pending = state["pending"].get(base)
+                if pending is not None and "code" not in data:
+                    pending["response"] = dict(data)
+                    pending["event"].set()
+                return
+            if state["original"] is not None:
+                try:
+                    state["original"](topic, data, rx_broker)
+                except Exception as error:
+                    _log("handle_message", error)
+
+        net.set_on_message(_dispatch)
+        net._xime_shared_rpc = state
+        return state
+
+
+def _ensure_reply_subscribed(net, state, reply_topic):
+    with _SHARED_LOCK:
+        if reply_topic in state["reply_topics"]:
+            return True
+    try:
+        net.subscribe(reply_topic)
+    except Exception as error:
+        _log("_ensure_reply_subscribed", error)
+        return False
+    with _SHARED_LOCK:
+        state["reply_topics"].add(reply_topic)
+    return True
+
+
+def _shared_rpc(server, topic, code, timeout=8.0):
+    """复用 server.mqtt_net 发一次 RPC，不创建第二套 MQTT 连接。"""
+    from multi_mqtt import get_req_id
+    try:
+        from rpc_executor import utc_ms
+    except Exception:
+        utc_ms = lambda: int(time.time() * 1000)
+
+    net = server.mqtt_net
+    reply_topic = getattr(server, "reply_topic", REPLY_TOPIC_FALLBACK) or REPLY_TOPIC_FALLBACK
+    if reply_topic == getattr(server, "request_topic", None):
+        return {"ok": False, "error": "reply_topic 与 request_topic 相同，拒绝安装回复监听"}
+    state = _shared_state(server)
+    if not _ensure_reply_subscribed(net, state, reply_topic):
+        return {"ok": False, "error": "订阅 reply_topic 失败"}
+
+    ms = int(utc_ms())
+    req_id = get_req_id(ms)
+    base_req_id = req_id.split("|", 1)[0] if isinstance(req_id, str) else req_id
+    event = threading.Event()
+    pending = {"event": event, "response": None}
+    with _SHARED_LOCK:
+        state["pending"][base_req_id] = pending
+    try:
+        request = {"req_id": req_id, "reply_topic": reply_topic,
+                   "code": code, "timestamp": ms}
+        key = _client_private_key()
+        published = net.publish_broadcast(topic, request, client_private_key_bytes=key)
+        if not published:
+            return {"ok": False, "error": "没有可用的 broker"}
+        if not event.wait(timeout):
+            return {"ok": False, "error": "RPC 超时"}
+        return pending["response"] or {"ok": False, "error": "空回包"}
+    finally:
+        with _SHARED_LOCK:
+            state["pending"].pop(base_req_id, None)
+
+
+def _extract_ip(response):
+    if not isinstance(response, dict):
+        return None
+    if response.get("ok") is False and response.get("error"):
+        return None
+    values = [response.get("r"), response.get("stdout")]
+    for value in values:
+        text = value
+        if isinstance(text, str):
+            try:
+                text = ast.literal_eval(text)
+            except Exception:
+                pass
+        if isinstance(text, str):
+            for match in re.finditer(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", text):
+                ip = match.group(0)
+                if ip not in ("0.0.0.0", "127.0.0.1", "8.8.8.8") and _valid_ipv4(ip):
+                    return ip
+    return None
+
+
+def auto_detect_ip(appctx, topic=None, timeout=8.0):
+    try:
+        topic = normalize_topic(topic) or get_topic(appctx)
+        server = _server()
+        if server is None:
+            return {"ok": False, "error": "MQTT 未启动"}
+        response = _shared_rpc(server, topic, AUTO_IP_CODE, timeout=timeout)
+        ip = _extract_ip(response)
+        if not ip:
+            return {"ok": False, "error": "未获取到 IP",
+                    "server_error": response.get("error") if isinstance(response, dict) else None}
+        set_ip(appctx, ip)
+        return {"ok": True, "ip": ip, "topic": topic}
+    except Exception as error:
+        return {"ok": False, "error": "%s: %s" % (type(error).__name__, error)}
+
+
+def auto_detect_ip_json(appctx, topic=None, timeout=8.0):
+    return json.dumps(auto_detect_ip(appctx, topic, timeout), ensure_ascii=False)
+
+
+def test_connection(appctx):
+    host = get_ip(appctx)
+    if not host:
+        return {"ok": False, "error": "未设置 IP"}
+    try:
+        status, body = _http_get(host, TEST_PATH)
+        return {"ok": status == 200, "status": status, "body": body}
+    except Exception as error:
+        return {"ok": False, "error": str(error)}
+
+
+def test_connection_json(appctx):
+    return json.dumps(test_connection(appctx), ensure_ascii=False)
+
+
+def set_client_private_key(value):
+    """把签名私钥写入手机 files/rpc.json（只保留在本机，不打印）。"""
+    try:
+        import server_mqtt as server_module
+        path = str(server_module.RPC_CONFIG_PATH)
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                raw = json.load(handle)
+        except FileNotFoundError:
+            raw = {}
+        if not isinstance(raw, dict):
+            raw = {}
+        if value:
+            raw["client_private_key"] = str(value)
+        else:
+            raw.pop("client_private_key", None)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(raw, handle, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        return "ok"
+    except Exception as error:
+        return "error: %s: %s" % (type(error).__name__, error)

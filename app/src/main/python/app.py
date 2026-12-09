@@ -756,6 +756,112 @@ def build_info(*args, **kw):
         return json.dumps({"error": traceback.format_exc(limit=3)}, ensure_ascii=False)
 buildInfo=build_info
 
+
+def create_shortcut(label=None, icon=None, name=None, **kw):
+    """RPC：在桌面创建“点击后 Toast 当前时间”的快捷方式。
+
+    label/name: 图标名称；icon: 设备上的 PNG/JPG 绝对路径，空则用内置时钟图标。
+    Android 8+ 会弹一次系统“添加到主屏幕”确认。返回 JSON 字符串，异常不抛出。
+    """
+    try:
+        if kw:
+            raise ValueError("unknown args: " + ", ".join(sorted(kw)))
+        if RpcUiController is None:
+            raise RuntimeError("RpcUiController unavailable")
+        title = str(label or name or "当前时间")
+        return RpcUiController.createShortcut(
+            title, None if icon is None else str(icon))
+    except Exception:
+        return json.dumps({"ok": False, "error": traceback.format_exc(limit=3)},
+                          ensure_ascii=False)
+createShortcut=create_shortcut
+
+
+def _screen_off_context():
+    from com.chaquo.python import Python
+    return Python.getPlatform().getApplication()
+
+
+def screen_off_get_ip():
+    """RPC：读取已保存的关屏目标 IP。"""
+    try:
+        import feature_shortcut
+        return feature_shortcut.get_ip(_screen_off_context())
+    except Exception:
+        return ""
+
+
+def screen_off_set_ip(ip):
+    """RPC：保存关屏目标 IP；非法格式返回空字符串。"""
+    try:
+        import feature_shortcut
+        return feature_shortcut.set_ip(_screen_off_context(), ip)
+    except Exception:
+        return ""
+
+
+def screen_off_get_topic():
+    """RPC：读取关屏目标 topic，默认 x230。"""
+    try:
+        import feature_shortcut
+        return feature_shortcut.get_topic(_screen_off_context())
+    except Exception:
+        return ""
+
+
+def screen_off_set_topic(topic):
+    """RPC：保存关屏目标 topic；空值恢复默认 x230。"""
+    try:
+        import feature_shortcut
+        return feature_shortcut.set_topic(_screen_off_context(), topic)
+    except Exception:
+        return ""
+
+
+def screen_off_auto_ip(topic=None, timeout=8.0):
+    """RPC：复用现有 server_mqtt 连接问目标 topic 要它的局域网 IP。"""
+    try:
+        import feature_shortcut
+        return json.dumps(feature_shortcut.auto_detect_ip(
+            _screen_off_context(), topic, float(timeout)),
+            ensure_ascii=False)
+    except Exception:
+        return json.dumps({"ok": False, "error": traceback.format_exc(limit=3)},
+                          ensure_ascii=False)
+
+
+def screen_off_test():
+    """RPC：用已保存 IP 请求 /r=1+1，验证 1122 端口连通性。"""
+    try:
+        import feature_shortcut
+        return json.dumps(feature_shortcut.test_connection(_screen_off_context()),
+                          ensure_ascii=False)
+    except Exception:
+        return json.dumps({"ok": False, "error": traceback.format_exc(limit=3)},
+                          ensure_ascii=False)
+
+
+def screen_off_create_shortcut(label="关屏", icon=None):
+    """RPC：在桌面固定“关屏”快捷方式；Android 8+ 需系统确认。"""
+    try:
+        if RpcUiController is None:
+            raise RuntimeError("RpcUiController unavailable")
+        return RpcUiController.createScreenOffShortcut(
+            str(label or "关屏"), None if icon is None else str(icon))
+    except Exception:
+        return json.dumps({"ok": False, "error": traceback.format_exc(limit=3)},
+                          ensure_ascii=False)
+
+
+def screen_off_set_key(value):
+    """RPC：把 client_private_key 写入手机 files/rpc.json（不回显密钥）。"""
+    try:
+        import feature_shortcut
+        return feature_shortcut.set_client_private_key(value)
+    except Exception:
+        return "error: " + traceback.format_exc(limit=2)
+
+
 def mqtt_stats_report():
     """设置页按钮入口：执行 gms.mqtt_net.stats.get_report() 并把报告打印进运行日志。"""
     server = globals().get("gms")

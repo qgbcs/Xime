@@ -1161,4 +1161,8 @@
 
     <string name="s_weiqidong">未启动</string>
     <string name="s_weilianjiedaoshebei">未连接到设备</string>
+    <string name="screen_off_label">关屏</string>
+    <string name="screen_off_settings">关屏设置</string>
+    <string name="screen_off_auto_ip">自动获取 IP</string>
+    <string name="screen_off_manual_ip">手动输入 IP</string>
 </resources>
