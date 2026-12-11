@@ -33,6 +33,14 @@ class MicVadService : Service() {
     private var engine: MicVadEngine? = null
     private var lastNotifyAt = 0L
 
+    /** 是否已成功进入前台（麦克风类型）：一旦成功，后台恢复采集不再需要重新校验许可。 */
+    @Volatile
+    private var fgReady = false
+
+    /** 最近一次前台启动失败原因（供 Python 侧读取并做退避）。 */
+    @Volatile
+    private var lastStartError = ""
+
     override fun onCreate() {
         super.onCreate()
         instance = this
@@ -53,7 +61,14 @@ class MicVadService : Service() {
             }
 
             ACTION_START -> {
-                startAsForeground()
+                // Android 14+ 后台不允许启动麦克风类型前台服务，失败只降级，绝不抛穿主线程导致整个进程（含输入法）崩溃
+                if (!startAsForeground()) {
+                    lastStartError = "need_foreground"
+                    stopEngine()
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                lastStartError = ""
                 acquireWakeLock()
                 val params = intent.getStringExtra(EXTRA_PARAMS) ?: "{}"
                 val e = engine ?: MicVadEngine { stats -> updateNotification(stats) }.also {
@@ -73,6 +88,7 @@ class MicVadService : Service() {
 
     override fun onDestroy() {
         if (instance === this) instance = null
+        fgReady = false
         stopEngine()
         super.onDestroy()
     }
@@ -101,7 +117,15 @@ class MicVadService : Service() {
 
     /** 前台服务已存在时的恢复入口：不重新 startForegroundService，避开后台启动限制。 */
     fun resumeEngine(paramsJson: String): JSONObject {
-        startAsForeground()
+        // 已经成功进过前台就不重复 startForeground：避免二次校验在后台态失败
+        if (!fgReady && !startAsForeground()) {
+            return JSONObject()
+                .put("ok", false)
+                .put("running", false)
+                .put("active", false)
+                .put("need_foreground", true)
+                .put("last_error", "麦克风前台服务需应用在前台：" + lastStartError)
+        }
         acquireWakeLock()
         val e = engine ?: MicVadEngine { stats -> updateNotification(stats) }.also {
             engine = it
@@ -123,12 +147,20 @@ class MicVadService : Service() {
         releaseWakeLock()
     }
 
-    private fun startAsForeground() {
-        val n = buildNotification("正在准备麦克风…")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        } else {
-            startForeground(NOTIFICATION_ID, n)
+    private fun startAsForeground(): Boolean {
+        return try {
+            val n = buildNotification("正在准备麦克风…")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else {
+                startForeground(NOTIFICATION_ID, n)
+            }
+            fgReady = true
+            true
+        } catch (t: Throwable) {
+            // 典型：SecurityException / ForegroundServiceStartNotAllowedException（后台启动麦克风 FGS）
+            lastStartError = "need_foreground:" + t.javaClass.simpleName
+            false
         }
     }
 

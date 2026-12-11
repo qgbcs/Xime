@@ -73,6 +73,8 @@ _ST = {
     "last_file": "",
     "started_at": 0.0,
     "last_error": "",
+    "last_start_try": 0.0,
+    "last_fg_log": 0.0,
 }
 
 _KEEP = re.compile(u"[^0-9A-Za-z\u4e00-\u9fff]+")
@@ -289,16 +291,25 @@ def _start_recording(why):
         return False
     if not st.get("running"):
         msg = str(st.get("last_error") or "vad_start_failed")
+        need_fg = bool(st.get("need_foreground")) or not str(st.get("last_error") or "")
+        now = time.time()
         with _LOCK:
             _ST["last_error"] = msg
-        hint = ""
-        if st.get("need_foreground") or not str(st.get("last_error") or ""):
-            hint = "（需应用在前台，否则系统不允许启动麦克风前台服务）"
-        _log("启动失败：%s%s" % (msg, hint), "E")
+            if need_fg:
+                _ST["paused"] = "need_foreground"
+            quiet = need_fg and (now - float(_ST.get("last_fg_log") or 0.0) < 300.0)
+            if need_fg and not quiet:
+                _ST["last_fg_log"] = now
+        if need_fg:
+            if not quiet:
+                _log("启动失败：%s（需应用回到前台一次；之后后台插电可自动恢复）" % msg, "W")
+        else:
+            _log("启动失败：%s" % msg, "E")
         return False
     with _LOCK:
         _ST["recording"] = True
         _ST["paused"] = ""
+        _ST["last_error"] = ""
         _ST["started_at"] = time.time()
         gen = _ST["gen"]
     _log("开始录音（%s）预算剩余 %.2fGB" % (why, max(0.0, left) / 1024.0 ** 3))
@@ -396,9 +407,15 @@ def _watchdog(gen):
                 _log("拔电急停", "W")
                 _stop_recording("unplug", keep_service=True)
         elif not recording:
-            if _budget_left() > 0:
+            now2 = time.time()
+            with _LOCK:
+                paused_now = _ST["paused"]
+                last_try = float(_ST.get("last_start_try") or 0.0)
+            backoff = 30.0 if paused_now == "need_foreground" else 0.0
+            if now2 - last_try >= backoff and _budget_left() > 0:
                 with _LOCK:
-                    if _ST["paused"] == "budget_exceeded":
+                    _ST["last_start_try"] = now2
+                    if paused_now == "budget_exceeded":
                         _ST["paused"] = ""   # 用户清理了文件，预算重新够用
                 _start_recording("plug")
         now = time.time()
