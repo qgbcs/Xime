@@ -1085,6 +1085,10 @@ class RPCRequestHandler(BaseHTTPRequestHandler):
     # 可选非阻塞日志出口 callable(str)；pty_client_mqtt 把它接到异步写
     # 线程上，避免控制台堵塞时 BaseHTTPRequestHandler 的 print 拖死请求线程
     log_sink = None
+    # 单条 RPC 的最长等待秒数（透传给 PythonExecutor.execute 的 timeout）。
+    # 默认 999 保持旧行为；设小值可让“事件循环被冻住/代码卡死”的请求尽早
+    # 返回 500，而不是让请求线程一直等到执行结束。None = 无限等待（旧同步）。
+    rpc_timeout = 999
 
     @classmethod
     def set_basic_auth(cls, user='', pw=''):
@@ -1213,7 +1217,17 @@ class RPCRequestHandler(BaseHTTPRequestHandler):
         except (ConnectionError, BrokenPipeError, socket.error):
             pass
         except Exception:
-            traceback.print_exc()
+            # 异常栈走 log_sink（若有）而不是同步 print：控制台被选中/暂停时 print 会
+            # 一直阻塞，卡住的 WS 线程会在下一轮 _notify_chart 的 sendall 里反压事件循环。
+            text = traceback.format_exc()
+            sink = _conf(self, 'log_sink')
+            if sink is not None:
+                try:
+                    sink(text)
+                except Exception:
+                    print(text)
+            else:
+                print(text)
         finally:
             websocket.close()
             # 升级后连接已脱离 HTTP keep-alive 循环：主动关底层 socket，
@@ -1384,17 +1398,32 @@ class RPCRequestHandler(BaseHTTPRequestHandler):
                     query_params, bool(_conf(self, 'alias_json')))
 
             try:
-                # stdout 捕获由 PythonExecutor 内部的 _redirect_stdout 完成
-                # （execution['stdout'] 即输出），外层不再包 _stdout_lock +
-                # 二次重定向——那会把整个执行串成全局临界区，一条慢请求
-                # （长任务/死循环）就冻结全部 HTTP RPC（含日志台/诊断口）。
-                # 执行的串行化与超时守卫由执行器自身的锁与 timeout 保证。
-                execution = executor.execute(
-                    code, globals=context, alias_params=alias_params,
-                    # HTTP 返回约定（docs/rpc_executor_http_求值返回.md）：
-                    # 禁用尾表达式自动求值；无全局 r 时请求内临时定义的 r
-                    # 随 request / response 一起在请求结束后移除。
-                    eval_last_expr=False, transient_r=True)
+                # [#interrupt] 软中断（等价 Ctrl+C）：绕过执行队列与执行器自锁，
+                # 直接对正在运行的 worker 线程注入 KeyboardInterrupt。
+                if isinstance(code, str) and code.strip().lower() == '#interrupt':
+                    info = executor.interrupt()
+                    execution = {
+                        'r': info,
+                        'stdout': '',
+                        'ok': bool(info.get('ok')),
+                        'error': info.get('error'),
+                    }
+                else:
+                    # stdout 捕获由 PythonExecutor 内部的 _redirect_stdout 完成
+                    # （execution['stdout'] 即输出），外层不再包 _stdout_lock +
+                    # 二次重定向——那会把整个执行串成全局临界区，一条慢请求
+                    # （长任务/死循环）就冻结全部 HTTP RPC（含日志台/诊断口）。
+                    # 执行的串行化与超时守卫由执行器自身的锁与 timeout 保证。
+                    execution = executor.execute(
+                        code, globals=context, alias_params=alias_params,
+                        # HTTP 返回约定（docs/rpc_executor_http_求值返回.md）：
+                        # 禁用尾表达式自动求值；无全局 r 时请求内临时定义的 r
+                        # 随 request / response 一起在请求结束后移除。
+                        eval_last_expr=False, transient_r=True,
+                        # 单条 RPC 等待上限：由 start_rpc_server(rpc_timeout=...)
+                        # 配置，默认 999s。超时立即返回错误（带 still_running），
+                        # 不再把执行器永久置为 busy；可用 #interrupt 中断。
+                        timeout=_conf(self, 'rpc_timeout'))
                 # 别名定义 / 更新 / 删除写回 rpc.json（默认持久化）。执行
                 # 失败（例如 body 运行报错）时别名可能已注册，因此放在
                 # execute 之后立即同步；持久化本身出错不能打挂请求。
@@ -1469,7 +1498,8 @@ def start_rpc_server(port=1133, key='', ip='0.0.0.0', globals=None, locals=None,
                      favicon_rgb=None, favicon_size=16, websocket_handler=None,
                      websocket_path='/ws', redirect_root=None, websocket_handlers=None,
                      main_loop=None, listen=True, log_sink=None, basic_auth='',
-                     alias_url=ALIAS_URL_DASH, root_alias=ROOT_ALIAS, persist_aliases=True):
+                     alias_url=ALIAS_URL_DASH, root_alias=ROOT_ALIAS, persist_aliases=True,
+                     rpc_timeout=999):
     if not key:
         key = ''
     else:
@@ -1486,6 +1516,16 @@ def start_rpc_server(port=1133, key='', ip='0.0.0.0', globals=None, locals=None,
     # 别名持久化默认开启：注册 / 更新 / 删除都同步进 rpc.json 的
     # http_aliases 段，进程重启（含 pythonanywhere SIGHUP）后自动恢复。
     persist_aliases = bool(persist_aliases)
+    # 单条 RPC 的等待上限（`PythonExecutor.execute` 的 timeout）：主循环被冻住或
+    # 代码卡死时，请求线程最多等这么久就拿到 500，而不是永久挂死。
+    # None = 无限等待（旧同步行为，仅供库内调用/兼容）；非法值退回默认 999。
+    if rpc_timeout is not None:
+        try:
+            rpc_timeout = float(rpc_timeout)
+        except (TypeError, ValueError):
+            rpc_timeout = 999
+        if rpc_timeout <= 0:
+            rpc_timeout = 999
     # basic_auth 接受 'user:password' 或 (user, password)，统一成前者；空则不启用认证。
     # 参数未显式传入（'' / None）时自动读 rpc.json 的 basic_auth 键：调用方
     # 不必再逐一透传配置，pty_client_mqtt / server_mqtt / ASGI/WSGI 垫片都生效。
@@ -1529,6 +1569,7 @@ def start_rpc_server(port=1133, key='', ip='0.0.0.0', globals=None, locals=None,
         'alias_json': alias_json,
         'root_alias': root_alias,
         'persist_aliases': persist_aliases,
+        'rpc_timeout': rpc_timeout,
         'basic_auth': basic_auth or '',
         'executor': executor,
         'favicon_bytes': get_bmp_bytes(rgb=favicon_rgb, size=favicon_size),

@@ -14,6 +14,10 @@ rpc.json 读写逻辑，行为与抽离前逐条保持一致：
 - broker 直读通道（``load_broker_list`` / ``filter_broker_list``）：server_mqtt
   与 client 启动经同一份合成实现读到同样的 broker；``broker_list_no``
   （可选顶层键，如 ``{"192.168.1.20:1883": ["pty"]}``）支持按模块屏蔽条目；
+- ``request_topic_map``（可选顶层键，多机共用一份 rpc.json 时按设备 id 区分
+  topic）的唯一生效点是 :func:`_mapped_request_topic`；``load_rpc_config``、
+  ``_resolve_request_topic``、``resolve_client_request_topic`` 都只引用它，
+  不再各自实现 map 查找，避免"启动查 map、热加载却读到文件原值"的分歧；
 - broker 条目两种写法等价：数组 ``[host, port(, [user, pass])]`` 与单字符串
   ``[user:pass@]host[:port]``（可选 ``mqtt://``、``token@host``、缺端口默认
   1883），rpc.json 的 broker_list / broker_list_add / broker_list_del 与
@@ -166,6 +170,8 @@ RPC_CONFIG_ALIASES = {
     "stats_print_interval": ("print_interval", "stats_print", "spi"),
     "stats_ping_interval": ("ping_interval", "stats_ping", "sgi"),
     "client_stats_print_interval": ("client_print_interval", "cspi"),
+    # [RPC 执行超时] 单条 MQTT/HTTP RPC 最长等待秒数；0 = 不超时。
+    "rpc_exec_timeout": ("exec_timeout", "rpc_timeout"),
 }
 
 
@@ -191,6 +197,9 @@ def _default_rpc_config():
         # [客户端专属] 仅 client_*.py 读取；服务端不应用。null/缺省时客户端
         # 依次回退 stats_print_interval，再回退 Python 原有默认行为（3600s）。
         "client_stats_print_interval": None,
+        # [RPC 执行超时] 单条 RPC 最长等待秒数（0=不超时，与 HTTP 的
+        # rpc_timeout 对齐为 999s）。超时只回错误，不锁死执行器。
+        "rpc_exec_timeout": 999,
     }
 
 
@@ -487,6 +496,9 @@ def _validate_rpc_config(config):
         result["stats_print_interval"], "stats_print_interval")
     result["stats_ping_interval"] = _normalize_non_negative_seconds(
         result["stats_ping_interval"], "stats_ping_interval")
+    # [RPC 执行超时] 0 = 不超时（纯 REPL 行为），因此用非负校验
+    result["rpc_exec_timeout"] = _normalize_non_negative_seconds(
+        result["rpc_exec_timeout"], "rpc_exec_timeout")
 
     # [客户端专属] null/空字符串表示「未设置」，由客户端继续回退；
     # 设置后必须是 >=0 的秒数（0=客户端关闭周期报告）。
@@ -545,6 +557,7 @@ def _json_rpc_config(config, broker_as_dsn=False):
         "stats_print_interval": config["stats_print_interval"],
         "stats_ping_interval": config["stats_ping_interval"],
         "client_stats_print_interval": config["client_stats_print_interval"],
+        "rpc_exec_timeout": config["rpc_exec_timeout"],
     }
 
 
@@ -854,7 +867,10 @@ def load_rpc_config(path=None):
     except (ValueError, TypeError, OSError) as error:
         logger.warning("rpc.json 无法解析，全部回落代码默认值：%s", error)
         stored = {}
-    return _normalize_rpc_config(stored)
+    # request_topic_map 在这里统一生效：启动、rpc_config(path=...) 热加载、
+    # rpc_config_source 全部拿到 map 生效后的 topic，不再出现某个入口只读到
+    # 文件原值（例如 "="）而把本机 topic 覆盖掉的分歧。
+    return apply_request_topic_map(_normalize_rpc_config(stored), stored)
 
 
 def load_broker_list(path=None, module=None, broker_add=None):
@@ -1121,24 +1137,6 @@ def _sanitize_rpc_document(document, source="rpc.json"):
     return config
 
 
-def _valid_stored_request_topic(raw_document, sanitized_document):
-    """只把文件里合法生效的 request_topic/request_topic_map 交给 _resolve_request_topic。
-
-    request_topic 缺键或值非法（已被 sanitize 回落默认值）时不返回该键，让
-    _resolve_request_topic 继续走机器 ID 兜底，保持原有"首启生成设备 topic
-    并持久化"的行为。request_topic_map 原样携带（解析校验在
-    _read_request_topic_map），让 map 在服务端解析链同样生效。
-    """
-    result = {}
-    if "request_topic" in raw_document:
-        value = raw_document["request_topic"]
-        if value == sanitized_document["request_topic"]:
-            result["request_topic"] = value
-    if "request_topic_map" in raw_document:
-        result["request_topic_map"] = raw_document["request_topic_map"]
-    return result
-
-
 def _validate_explicit_updates(updates):
     """只严格校验用户显式传入的键；文件/默认值的脏数据不在此报错。"""
     defaults = _safe_default_rpc_config()
@@ -1243,17 +1241,34 @@ def _read_request_topic_map(stored):
     return topic_map
 
 
+# 设备 id 缓存：key 是 U 模块对象本身（测试用 mock 模块各算一份，天然隔离）
+_MACHINE_ID_CACHE = globals().setdefault("_MACHINE_ID_CACHE", {})
+
+
 def _machine_id_or_none():
-    """本机设备 id（request_topic_map 的键）；拿不到返回 None，绝不抛异常。"""
+    """本机设备 id（request_topic_map 的键）；拿不到返回 None，绝不抛异常。
+
+    成功结果按 U 模块对象缓存：Windows 上 get_machine_id() 要起两次 PowerShell
+    读 WMI（1~2 秒），而 load_rpc_config 会被频繁调用，不缓存等于每次读配置都
+    等 WMI。失败不缓存，避免一次超时把 map 永久废掉。
+    """
     try:
         import U
-        machine_id = U.get_machine_id()
-        if not isinstance(machine_id, str) or not machine_id.strip():
-            return None
-        return machine_id.strip()
     except Exception as error:
         logger.warning("获取设备 id 失败（request_topic_map 按未命中处理）：%s", error)
         return None
+    if U in _MACHINE_ID_CACHE:
+        return _MACHINE_ID_CACHE[U]
+    try:
+        machine_id = U.get_machine_id()
+        if not isinstance(machine_id, str) or not machine_id.strip():
+            return None
+        machine_id = machine_id.strip()
+    except Exception as error:
+        logger.warning("获取设备 id 失败（request_topic_map 按未命中处理）：%s", error)
+        return None
+    _MACHINE_ID_CACHE[U] = machine_id
+    return machine_id
 
 
 _TOPIC_ESCAPE_RE = re.compile(r"\\(x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4})")
@@ -1297,12 +1312,42 @@ def request_topic_error(topic):
 
 
 def _mapped_request_topic(stored):
-    """request_topic_map[设备id]：命中返回 topic，否则 None（不写回文件）。"""
+    """request_topic_map 的唯一生效点：命中且合法返回 topic，否则 None。
+
+    所有入口（load_rpc_config / _resolve_request_topic /
+    resolve_client_request_topic）都只调这里，不得各自再实现一遍 map 逻辑；
+    命中只读不写回文件，避免多机共用的 rpc.json 被本机 topic 污染。
+    """
     topic_map = _read_request_topic_map(stored)
     if not topic_map:
         return None                      # 空表不调 U.get_machine_id()，零回归
     machine_id = _machine_id_or_none()
-    return topic_map.get(machine_id) if machine_id else None
+    if not machine_id:
+        return None
+    mapped = topic_map.get(machine_id)
+    if mapped is None:
+        return None
+    error = request_topic_error(mapped)
+    if error is not None:
+        logger.warning("rpc.json request_topic_map 命中但非法（%s），忽略：%r",
+                       error, mapped)
+        return None
+    return mapped
+
+
+def apply_request_topic_map(config, stored):
+    """把 request_topic_map[本机设备 id] 生效到 config["request_topic"]。
+
+    启动、rpc_config(path=...) 热加载、rpc_config_source 都经 load_rpc_config
+    或本函数，保证 map 优先级处处一致（map > 文件 request_topic），不会再出现
+    "某个入口读到文件原值" 的分歧。
+    """
+    mapped = _mapped_request_topic(stored)
+    if mapped is None:
+        return config
+    config = dict(config)
+    config["request_topic"] = mapped
+    return config
 
 
 def _resolve_request_topic(request_topic=None, stored=None, path=None):
@@ -1316,15 +1361,10 @@ def _resolve_request_topic(request_topic=None, stored=None, path=None):
             logger.warning("rpc.json 无法解析，按未配置 request_topic 处理：%s", error)
             stored = {}
 
-    # request_topic_map 优先级高于 request_topic（多机共用 rpc.json 区别机器），
-    # 命中只读不写回，避免共用配置被本机 topic 污染。
+    # request_topic_map 优先级高于 request_topic（多机共用 rpc.json 区别机器）。
     mapped = _mapped_request_topic(stored)
     if mapped is not None:
-        error = request_topic_error(mapped)
-        if error is None:
-            return mapped
-        logger.warning("rpc.json request_topic_map 命中但非法（%s），忽略：%r",
-                       error, mapped)
+        return mapped
 
     if "request_topic" in stored:
         stored_topic = stored["request_topic"]
@@ -1334,17 +1374,11 @@ def _resolve_request_topic(request_topic=None, stored=None, path=None):
         logger.warning("rpc.json request_topic 非法（%s），回退到默认：%r",
                        error, stored_topic)
 
-    try:
-        import U
-        machine_topic = U.get_machine_id()
-        if not isinstance(machine_topic, str) or not machine_topic.strip():
-            raise ValueError("get_machine_id() 未返回有效 topic")
-        machine_topic = machine_topic.strip()
-    except Exception as error:
+    machine_topic = _machine_id_or_none()
+    if machine_topic is None:
         logger.warning(
-            "获取设备 request_topic 失败，回退到内置默认值 %s: %s",
+            "获取设备 request_topic 失败，回退到内置默认值 %s",
             REQUEST_TOPIC,
-            error,
         )
         return REQUEST_TOPIC
 
@@ -1372,11 +1406,7 @@ def resolve_client_request_topic(request_topic=None, path=None):
         stored = {}
     mapped = _mapped_request_topic(stored)
     if mapped is not None:
-        error = request_topic_error(mapped)
-        if error is None:
-            return mapped
-        logger.warning("rpc.json request_topic_map 命中但非法（%s），忽略：%r",
-                       error, mapped)
+        return mapped
     if "request_topic" in stored:
         stored_topic = stored["request_topic"]
         error = request_topic_error(stored_topic)
