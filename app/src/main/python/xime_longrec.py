@@ -34,6 +34,7 @@ STATE_PATH = os.path.join(LOGDIR, "longrec_state.json")
 BUDGET_GB = 1.0
 WATCH_S = 1.0
 SIZE_REFRESH_S = 60.0
+FULL_SCAN_S = 1800.0
 STATE_WRITE_S = 60.0
 
 VAD_OPTS = {
@@ -60,6 +61,7 @@ _ST = {
     "budget_bytes": int(BUDGET_GB * 1024 ** 3),
     "used_bytes": 0,
     "used_at": 0.0,
+    "full_scan_at": 0.0,
     "segments": 0,
     "finalized": 0,
     "speech": 0,
@@ -128,16 +130,34 @@ def _du(path):
 
 
 def _used_bytes(force=False):
+    """默认只返回增量记账值（O(1)）；force=True 才真的走一遍全盘。"""
+    if force:
+        return _maybe_rescan(interval=0.0)
+    with _LOCK:
+        return _ST["used_bytes"]
+
+
+def _add_used(delta):
+    """增量记账：归档/删除单个文件时加减，不重复扫盘。"""
+    with _LOCK:
+        _ST["used_bytes"] = max(0, int(_ST["used_bytes"]) + int(delta))
+        _ST["used_at"] = time.time()
+
+
+def _maybe_rescan(interval=None):
+    """全量核对：默认每 30 分钟一次，纠正增量记账的漂移。"""
+    if interval is None:
+        interval = FULL_SCAN_S
     now = time.time()
     with _LOCK:
-        cached = _ST["used_bytes"]
-        at = _ST["used_at"]
-    if not force and now - at < SIZE_REFRESH_S:
-        return cached
+        last = float(_ST.get("full_scan_at") or 0.0)
+        if now - last < interval:
+            return _ST["used_bytes"]
     size = _du(BASE)
     with _LOCK:
         _ST["used_bytes"] = size
         _ST["used_at"] = now
+        _ST["full_scan_at"] = now
     return size
 
 
@@ -146,28 +166,39 @@ def _budget_left():
         return _ST["budget_bytes"] - _used_bytes()
 
 
-def charging():
-    """当前是否在充电（插电）。返回 (bool, 信息dict)。"""
-    try:
+_BC = {}
+
+
+def _battery_cache():
+    """缓存 IntentFilter / BatteryManager / Context：避免每秒重复构造对象做 Python↔Java 转换。"""
+    if not _BC:
         from java import jclass
-        ctx = _app()
-        intent = ctx.registerReceiver(
-            None, jclass("android.content.IntentFilter")(jclass("android.content.Intent").ACTION_BATTERY_CHANGED)
+        _BC["filter"] = jclass("android.content.IntentFilter")(
+            jclass("android.content.Intent").ACTION_BATTERY_CHANGED
         )
+        _BC["bm"] = jclass("android.os.BatteryManager")
+        _BC["ctx"] = _app()
+    return _BC
+
+
+def charging():
+    """当前是否在充电（插电）。返回 (bool, 信息dict)。只读 EXTRA_PLUGGED。"""
+    try:
+        c = _battery_cache()
+        intent = c["ctx"].registerReceiver(None, c["filter"])
         if intent is None:
             return False, {"error": "no_sticky_broadcast"}
-        bm = jclass("android.os.BatteryManager")
+        bm = c["bm"]
         plugged = int(intent.getIntExtra(bm.EXTRA_PLUGGED, 0))
-        status = int(intent.getIntExtra(bm.EXTRA_STATUS, 0))
-        info = {
+        # 只以 plugged 为准（status 在拔电后会滞后，不能当判据）
+        # plugged: 0=未插 1=AC 2=USB 4=WIRELESS
+        if not plugged:
+            return False, {"plugged": 0}
+        return True, {
             "plugged": plugged,
-            "status": status,
             "level": int(intent.getIntExtra(bm.EXTRA_LEVEL, -1)),
             "temp": int(intent.getIntExtra(bm.EXTRA_TEMPERATURE, 0)) / 10.0,
         }
-        # 只以 plugged 为准（status 在拔电后会滞后，不能当判据）
-        # plugged: 0=未插 1=AC 2=USB 4=WIRELESS
-        return (plugged != 0), info
     except Exception as exc:
         return False, {"error": "%s: %s" % (type(exc).__name__, str(exc)[:100])}
 
@@ -218,6 +249,10 @@ def _finalize(stage_path, text, when):
         _ST[category] += 1
         _ST["last_file"] = dst
         _ST["last_text"] = text
+    try:
+        _add_used(os.path.getsize(dst))
+    except Exception:
+        pass
     return dst
 
 
@@ -367,7 +402,7 @@ def _watchdog(gen):
         now = time.time()
         if now - last_state_write >= STATE_WRITE_S:
             last_state_write = now
-            _used_bytes(force=True)
+            _maybe_rescan()
             _write_state()
         time.sleep(WATCH_S)
 
@@ -437,7 +472,7 @@ def tick():
         _log("tick：看门狗已死 → 重启", "W")
         start()
         return {"ok": True, "action": "restart"}
-    used = _used_bytes(force=True)
+    used = _maybe_rescan()
     with _LOCK:
         rec = _ST["recording"]
         paused = _ST["paused"]
@@ -488,16 +523,24 @@ def set_budget(gb):
 def purge_staging():
     """清空 _staging 下未归档的残留（异常退出后的碎文件）。"""
     removed = 0
+    freed = 0
     try:
         for name in os.listdir(STAGE):
             if name.endswith(".pcm"):
+                fp = os.path.join(STAGE, name)
                 try:
-                    os.remove(os.path.join(STAGE, name))
+                    sz = os.path.getsize(fp)
+                except Exception:
+                    sz = 0
+                try:
+                    os.remove(fp)
+                    freed += sz
                     removed += 1
                 except Exception:
                     pass
     except Exception:
         pass
     if removed:
-        _log("清理残留 %d 个" % removed)
+        _add_used(-freed)
+        _log("清理残留 %d 个（%.1fMB）" % (removed, freed / 1048576.0))
     return {"ok": True, "removed": removed}
