@@ -725,19 +725,58 @@ class ConnectionQualityStats:
         )
         lines.append("-" * 90)
 
+        # ------------------------------------------------------------------
+        # [事实层 ∪ 历史层]
+        # 行集合以 manager 的 clients（clients_ref 与 manager.clients 为同一个
+        # dict，实时有效）为准，再并上历史表里已有的 host：
+        #   - 热更新新增的 broker 在首次 CONNACK 之前就已进入 clients，报告不再
+        #     整行缺失（历史缺失时按空白历史渲染）；
+        #   - client 会被热更新/恢复看门狗重建，掉线次数、可靠性、延迟样本等
+        #     历史仍以 host 为键独立保存，跨 client 生命周期续命；
+        #   - 连接状态取 client.is_connected()（paho 实时真值），不使用历史字段。
+        # 锁内只做快照，排序/格式化放到锁外：on_connect/on_disconnect 也要这把
+        # 锁，不能让一次报告把 paho 回调堵在后面。
+        # ------------------------------------------------------------------
         with self.lock:
+            now = time.time()
             display_stats = []
-            # 1. 数据预处理
+            rows = {}
+            for host, client in list(self.clients_ref.items()):
+                try:
+                    online = bool(client.is_connected())
+                except Exception:
+                    online = False
+                rows[host] = (self.stats.get(host), online)
+            # 历史表里有、当前已无 client 的 host（例如刚删除/重建中）仍按最后
+            # 记录展示，避免历史行凭空消失
             for host, stat in self.stats.items():
-                is_conn = stat.is_connected
+                if host not in rows:
+                    rows[host] = (stat, bool(stat.is_connected))
+
+            # 1. 数据预处理（只读快照；单点异常只降级该行）
+            for host, (stat, is_conn) in rows.items():
+                if stat is None:
+                    # client 已建但还没有任何历史（首次 CONNACK 之前）
+                    display_stats.append({
+                        "broker":    host,
+                        "rel":       0.0,
+                        "avg":       -1.0,
+                        "min":       -1.0,
+                        "max":       -1.0,
+                        "drops":     0,
+                        "max_off":   0.0,
+                        "last_drop": 0.0,
+                        "is_conn":   is_conn,
+                    })
+                    continue
                 rel = stat.reliability  # [统一口径] 复用 BrokerStat 的属性
                 max_off = stat.max_offline_time
-                
+
                 # [修复Bug 4]: 安全获取 last_disconnect_time，防御 None 值
                 last_drop = getattr(stat, 'last_disconnect_time', 0.0) or 0.0
 
                 if not is_conn and last_drop > 0:
-                    max_off = max(max_off, time.time() - last_drop)
+                    max_off = max(max_off, now - last_drop)
 
                 display_stats.append({
                     "broker":    host,
@@ -751,59 +790,59 @@ class ConnectionQualityStats:
                     "is_conn":   is_conn,
                 })
 
-            # 2. [修复Bug 2]: 修复二级排序逻辑与外层 reverse 抵消的问题
-            def sort_key(item):
-                k = sort.lower()
-                if k not in columns:
-                    k = "rel"
-                val = item[k]
+        # 2. [修复Bug 2]: 修复二级排序逻辑与外层 reverse 抵消的问题
+        def sort_key(item):
+            k = sort.lower()
+            if k not in columns:
+                k = "rel"
+            val = item[k]
 
-                # 主指标无数据处理：无论正序反序，无数据项均沉底
-                if k in ("avg", "min", "max") and val < 0:
-                    primary_val = float("-inf") if reverse else float("inf")
-                elif k == "broker":
-                    primary_val = str(val)
-                else:
-                    primary_val = val
+            # 主指标无数据处理：无论正序反序，无数据项均沉底
+            if k in ("avg", "min", "max") and val < 0:
+                primary_val = float("-inf") if reverse else float("inf")
+            elif k == "broker":
+                primary_val = str(val)
+            else:
+                primary_val = val
 
-                # 二级指标 avg 延迟处理（无数据时始终沉底）
-                avg_val = item["avg"]
-                if avg_val < 0:
-                    secondary_val = float("-inf") if reverse else float("inf")
-                else:
-                    secondary_val = avg_val  # 直接保持原值，由外层 reverse 统一决定方向
+            # 二级指标 avg 延迟处理（无数据时始终沉底）
+            avg_val = item["avg"]
+            if avg_val < 0:
+                secondary_val = float("-inf") if reverse else float("inf")
+            else:
+                secondary_val = avg_val  # 直接保持原值，由外层 reverse 统一决定方向
 
-                # 末级：已连接优先（根据 reverse 翻转权重）
-                conn_rank = (1 if item["is_conn"] else 0) if reverse else (0 if item["is_conn"] else 1)
+            # 末级：已连接优先（根据 reverse 翻转权重）
+            conn_rank = (1 if item["is_conn"] else 0) if reverse else (0 if item["is_conn"] else 1)
 
-                return (primary_val, secondary_val, conn_rank, item["broker"])
+            return (primary_val, secondary_val, conn_rank, item["broker"])
 
-            sorted_stats = sorted(display_stats, key=sort_key, reverse=reverse)
+        sorted_stats = sorted(display_stats, key=sort_key, reverse=reverse)
 
-            # 3. 渲染输出
-            for item in sorted_stats:
-                rel_str = f"{item['rel']:.1f}"
-                avg_str = f"{item['avg']:.1f}" if item["avg"] >= 0 else "-"
-                min_str = f"{item['min']:.1f}" if item["min"] >= 0 else "-"
-                max_str = f"{item['max']:.1f}" if item["max"] >= 0 else "-"
-                drops_str = str(item["drops"])
-                max_off_str = f"{item['max_off']:.1f}"
+        # 3. 渲染输出（锁外）
+        for item in sorted_stats:
+            rel_str = f"{item['rel']:.1f}"
+            avg_str = f"{item['avg']:.1f}" if item["avg"] >= 0 else "-"
+            min_str = f"{item['min']:.1f}" if item["min"] >= 0 else "-"
+            max_str = f"{item['max']:.1f}" if item["max"] >= 0 else "-"
+            drops_str = str(item["drops"])
+            max_off_str = f"{item['max_off']:.1f}"
 
-                # [修复Bug 4]: 安全格式化时间，规避空值和非正值
-                if item["last_drop"] and item["last_drop"] > 0:
-                    last_drop_str = time.strftime("%H:%M:%S", time.localtime(item["last_drop"]))
-                else:
-                    last_drop_str = "-"
+            # [修复Bug 4]: 安全格式化时间，规避空值和非正值
+            if item["last_drop"] and item["last_drop"] > 0:
+                last_drop_str = time.strftime("%H:%M:%S", time.localtime(item["last_drop"]))
+            else:
+                last_drop_str = "-"
 
-                status_marker = conn_marker if item["is_conn"] else disc_marker
-                bs = _dfit(item['broker'], BROKER_W)
+            status_marker = conn_marker if item["is_conn"] else disc_marker
+            bs = _dfit(item['broker'], BROKER_W)
 
-                row = (
-                    f"{status_marker} {bs}| "
-                    f"{rel_str:>5} | {avg_str:>6} | {min_str:>5} | {max_str:>6} | "
-                    f"{drops_str:>5} | {max_off_str:>9} | {last_drop_str:>10}"
-                )
-                lines.append(row)
+            row = (
+                f"{status_marker} {bs}| "
+                f"{rel_str:>5} | {avg_str:>6} | {min_str:>5} | {max_str:>6} | "
+                f"{drops_str:>5} | {max_off_str:>9} | {last_drop_str:>10}"
+            )
+            lines.append(row)
 
         lines.append("=" * 90)
         return "\n".join(lines)+'\n'
@@ -1313,6 +1352,16 @@ class MultiMQTTManager:
                 except Exception:
                     pass
                 logger.error("broker 热更新连接失败 [%s]: %s", host, error)
+
+        # 历史表以 host 原始字符串为键，而 broker 身份按 casefold 比较：host 仅
+        # 大小写变化时旧键会残留成幽灵历史行，这里按当前 clients 清掉同名旧键。
+        with self.lock:
+            live_hosts = set(self.clients)
+        live_fold = {host.casefold() for host in live_hosts}
+        with self.stats.lock:
+            for stale in [key for key in self.stats.stats if key not in live_hosts]:
+                if stale.casefold() in live_fold:
+                    self.stats.stats.pop(stale, None)
 
         summary = {
             "added": [new_info[key][0][0] for key in added],

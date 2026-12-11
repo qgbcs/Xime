@@ -4,11 +4,14 @@ import ast
 import asyncio
 import builtins
 import collections
+import contextlib
+import ctypes
 import io
 import queue
 import sys
 import threading
 import textwrap
+import time
 import traceback
 
 
@@ -53,6 +56,12 @@ _BUILTIN_NAMES = frozenset(dir(builtins))
 # - 队列满时拒绝新请求（明确 busy 错误），不再无界堆线程。
 EXEC_POOL_WORKERS = 4
 EXEC_POOL_MAX_PENDING = 128
+
+# RPC 执行期 stdout 捕获上限（字符数）。``io.StringIO`` 本身无上限，
+# 一句 ``while True: print(...)`` 就能在 #interrupt / 超时生效之前把进程
+# 内存打爆；超过上限后只保留前 RPC_STDOUT_MAX_CHARS 个字符，后续输出丢弃
+# 并在结尾标注截断（print 本身不报错，用户代码行为不变）。
+RPC_STDOUT_MAX_CHARS = 1_000_000
 
 
 class _BoundedDaemonPool:
@@ -696,7 +705,8 @@ class PythonExecutor:
     alias_keywords = ALIAS_KEYWORDS
     unalias_keywords = UNALIAS_KEYWORDS
 
-    def __init__(self, globals=None, main_loop=None, copy_globals=False, alias=True):
+    def __init__(self, globals=None, main_loop=None, copy_globals=False, alias=True,
+                 trace_interrupt=False):
         # 默认零拷贝：直接持有调用方字典，外部对它的修改实时可见
         # （server_mqtt 通道依赖此行为，启动后才创建的 gms 等名字必须可见）。
         # 仅在 copy_globals=True 时浅拷贝一次，与调用方字典脱钩形成快照。
@@ -726,10 +736,31 @@ class PythonExecutor:
         # 写进返回 dict 的 warnings。默认取模块级 ALIAS_PARAMS_LENIENT。
         self.params_lenient = ALIAS_PARAMS_LENIENT
 
-        # [timeout 守卫] 上一次 execute 已超时但后台代码仍在运行时为 True：
-        # 此期间新 execute 一律快速失败，避免把调用线程（MQTT 分发线程 /
-        # HTTP worker）再次挂住；后台线程结束后自动回 False（见 _run_bounded）。
-        self._stuck = False
+        # [interrupt] 当前正在执行的工作线程信息（tid / 开始时间 / 代码首行 /
+        # kind=async|sync），供 interrupt() 选择中断通道；执行结束即清空。
+        self._active_lock = threading.Lock()
+        self._active = None
+
+        # --- 事件循环生命周期 ---------------------------------------- #
+        # 所有 await 都投递到同一个常驻 loop（懒创建，专用 daemon 线程
+        # run_forever）。不能每次 await 新建 loop：run_until_complete 返回后
+        # close() 会直接丢弃未完成的任务（fire-and-forget 的 create_task
+        # 静默消失），set_event_loop(None) 还会让同线程后续第三方库的
+        # get_event_loop() 抛 RuntimeError。
+        self._loop = None
+        self._loop_thread = None
+        self._loop_lock = threading.Lock()
+        # asyncio 对任务只持弱引用：fire-and-forget 任务必须有强引用，否则
+        # 可能在执行中途被 GC 回收（"Task was destroyed but it is pending"）。
+        self._tasks = set()
+        # 本轮执行的用户任务（root + 本次代码 create_task 出来的子任务），
+        # #interrupt 只取消这一批，不碰历史遗留的后台任务。
+        self._run_tasks = None
+        # [interrupt] 同步代码的检查点中断开关：安装 sys.settrace，在用户
+        # 代码的每条 line 事件上查中断标志。纯 Python 实现、跨解释器可用，
+        # 但有性能代价，默认关闭，由构造参数显式打开。
+        self.trace_interrupt = bool(trace_interrupt)
+        self._abort = threading.Event()
 
     # ------------------------------------------------------------------ #
     # 公开 API
@@ -786,14 +817,13 @@ class PythonExecutor:
 
         timeout
         -------
-        最长等待秒数（默认 999，兼容长任务；``None`` 表示无限等待的
-        旧同步行为）。执行始终发生在 daemon 工作线程上：
+        最长等待秒数（默认 999，兼容长任务；``None`` 或 ``0`` 表示不超时）。
+        执行始终发生在 daemon 工作线程上：
 
         - 正常结束：返回执行结果 dict，语义与之前完全一致；
-        - 超时且代码已在运行：立即返回 ok=False 超时错误，执行器进入
-          busy——后续 execute 快速失败并给出明确错误，后台线程结束后
-          自动恢复。调用线程（MQTT 分发线程 / HTTP worker）不再被
-          死循环或超长任务永久挂死；
+        - 超时且代码已在运行：立即返回 ``ok=False`` 且带 ``still_running``
+          的超时错误；代码继续在后台运行，执行器**不会**被永久标记 busy
+          （后续请求照常排队），需要停下代码请发 ``#interrupt``；
         - 超时仍在排队等锁：本请求作废（后台取到锁后即退出），不会
           晚到执行造成重复副作用。
         """
@@ -806,27 +836,285 @@ class PythonExecutor:
 
         def _job():
             with self.lock:
-                return self._execute_inner(
-                    code, globals, format_result, alias,
-                    alias_prefix=alias_prefix, alias_params=alias_params,
-                    eval_last_expr=eval_last_expr, transient_r=transient_r)
+                self._mark_active(threading.get_ident(), code)
+                try:
+                    return self._execute_inner(
+                        code, globals, format_result, alias,
+                        alias_prefix=alias_prefix, alias_params=alias_params,
+                        eval_last_expr=eval_last_expr, transient_r=transient_r)
+                finally:
+                    self._clear_active()
 
         return self._run_bounded(_job, timeout)
+
+    # ------------------------------------------------------------------ #
+    # 异步执行 / 软中断（Ctrl+C 等价）
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _safe_callback(callback, payload):
+        try:
+            callback(payload)
+        except Exception:
+            traceback.print_exc()
+
+    def _mark_active(self, tid, code=None):
+        head = ""
+        if isinstance(code, str) and code.strip():
+            head = code.strip().splitlines()[0][:120]
+        with self._active_lock:
+            self._active = {
+                "tid": tid,
+                "started_at": time.monotonic(),
+                "code_head": head,
+                "kind": "sync",
+            }
+
+    def _clear_active(self):
+        with self._active_lock:
+            self._active = None
+        self._abort.clear()
+
+    def _bind_async_interrupt(self, loop, tasks, holder):
+        """登记本轮异步执行的中断句柄（loop / 用户任务集合 / root task 槽位）。
+
+        必须在协程真正开跑之前调用，否则 interrupt() 会把异步任务当成
+        同步代码去注入 ctypes 异常（打在阻塞在 future.result() 的 worker
+        线程上，对用户协程毫无作用）。
+        """
+        with self._active_lock:
+            if self._active is not None:
+                self._active.update(kind="async", loop=loop,
+                                    tasks=tasks, holder=holder)
+
+    def _unbind_async_interrupt(self):
+        with self._active_lock:
+            if self._active is not None:
+                self._active.update(kind="sync", loop=None, tasks=None, holder=None)
+
+    def interrupt(self):
+        """中断正在执行的任务（等价于终端里的 Ctrl+C）。
+
+        按执行类型分流：
+
+        - 异步代码（``await``）：向常驻 loop 投递 ``Task.cancel()``，
+          ``CancelledError`` 在下一个 await 点抛出。这是首选手段，不会
+          撕裂事件循环内部状态；若用户代码吞掉 ``CancelledError``，
+          则无法强制停止（不会再升级成 ctypes 去炸 loop 线程）。
+        - 同步代码：``trace_interrupt=True`` 时先置检查点标志，由
+          ``sys.settrace`` 在用户代码的下一条 line 事件处抛
+          ``KeyboardInterrupt``（纯 Python、跨解释器）；同一任务上再发
+          一次 ``#interrupt`` 视为"检查点没命中"（多半阻塞在 C 调用里），
+          升级为 ``PyThreadState_SetAsyncExc``。开关关闭时直接用 ctypes。
+        - 阻塞在 ``time.sleep`` / socket / 子进程等 C 调用时，以上三种方式
+          都不会立即生效，只能靠调用方自带超时或进程级隔离。
+
+        注意：本方法绕过执行队列与自锁，因此在 worker 线程里同步调用也可
+        对**另一个**正在执行的任务生效；本任务自己持锁时调用会中断自己。
+        """
+        with self._active_lock:
+            active = dict(self._active) if self._active else None
+        if not active or active.get("tid") is None:
+            return {"ok": False, "interrupted": 0, "error": "no running execution"}
+
+        if active.get("kind") == "async":
+            return self._interrupt_async(active)
+
+        if self.trace_interrupt:
+            if not self._abort.is_set():
+                self._abort.set()
+                return {
+                    "ok": True, "interrupted": 1, "mode": "trace",
+                    "tid": active.get("tid"),
+                    "code_head": active.get("code_head", ""),
+                    "running_for": round(
+                        time.monotonic() - active.get("started_at", 0.0), 2),
+                    "note": "已置检查点标志，用户代码下一条 line 事件处抛出"
+                            " KeyboardInterrupt；阻塞在 C 调用时不会立即生效，"
+                            "再发一次 #interrupt 升级为 ctypes 注入",
+                }
+            # 上一发检查点未命中（多半卡在 C 调用里）：升级为 ctypes
+        return self._interrupt_ctypes(active)
+
+    def _interrupt_async(self, active):
+        loop = active.get("loop")
+        holder = active.get("holder") or {}
+        tasks = active.get("tasks") or ()
+        if loop is None or loop.is_closed():
+            return {"ok": False, "interrupted": 0, "tid": active.get("tid"),
+                    "error": "event loop 已关闭，无法取消任务"}
+
+        def _cancel():
+            # root 由 _run_coroutine 的 _managed 协程登记；子任务由本执行器
+            # 的 task factory 收集。取消顺序无关，Task.cancel() 幂等。
+            targets = []
+            root = holder.get("task")
+            if root is not None:
+                targets.append(root)
+            for task in list(tasks):
+                if task not in targets:
+                    targets.append(task)
+            for task in targets:
+                if not task.done():
+                    task.cancel()
+
+        try:
+            loop.call_soon_threadsafe(_cancel)
+        except RuntimeError as error:
+            return {"ok": False, "interrupted": 0, "tid": active.get("tid"),
+                    "error": f"无法投递取消请求：{error}"}
+        future = active.get("future")
+        if future is not None:
+            # 协程还在 loop 队列里没开跑时 concurrent future 可直接取消；
+            # 已在运行则返回 False，交由 Task.cancel() 处理。
+            future.cancel()
+        return {
+            "ok": True, "interrupted": 1, "mode": "asyncio",
+            "tid": active.get("tid"),
+            "code_head": active.get("code_head", ""),
+            "running_for": round(
+                time.monotonic() - active.get("started_at", 0.0), 2),
+            "note": "已向事件循环投递 Task.cancel()；CancelledError 在下一个"
+                    " await 点生效，被用户代码吞掉时无法强制停止",
+        }
+
+    def _interrupt_ctypes(self, active):
+        """兜底通道：``PyThreadState_SetAsyncExc`` 注入 KeyboardInterrupt。
+
+        CPython 私有 API（文档明确写 "To prevent naive misuse, you must
+        write your own C extension to call this"）：只在字节码边界生效，
+        可能在 with/锁的清理路径中间抛出。仅作为 trace 检查点不可用时的
+        最后手段，且只支持 CPython。
+        """
+        tid = int(active["tid"])
+        if sys.implementation.name != "cpython":
+            return {"ok": False, "interrupted": 0, "tid": tid, "mode": "ctypes",
+                    "error": "ctypes 中断依赖 CPython 私有 API，当前解释器 "
+                             f"{sys.implementation.name} 不支持；请开启 "
+                             "trace_interrupt 或改用进程级隔离"}
+        try:
+            # 该 API 只做"给目标线程挂一个待抛异常"，具体抛出发生在目标线程
+            # 下一次回到字节码循环时；返回值是被修改的 thread state 数。
+            api = ctypes.pythonapi.PyThreadState_SetAsyncExc
+            api.argtypes = [ctypes.c_ulong, ctypes.py_object]
+            api.restype = ctypes.c_int
+            count = api(ctypes.c_ulong(tid), ctypes.py_object(KeyboardInterrupt))
+        except Exception as error:
+            return {"ok": False, "interrupted": 0, "tid": tid, "mode": "ctypes",
+                    "error": f"interrupt failed: {error}"}
+        if count and count > 1:
+            # 只应有 1 个；数量 >1 说明 tid 冲突，按 CPython 建议回滚
+            api(ctypes.c_ulong(tid), None)
+        return {
+            "ok": bool(count),
+            "interrupted": int(count or 0),
+            "mode": "ctypes",
+            "tid": tid,
+            "code_head": active.get("code_head", ""),
+            "running_for": round(time.monotonic() - active.get("started_at", 0.0), 2),
+            "note": "KeyboardInterrupt 已注入；阻塞在 C 调用"
+                    "（sleep/socket/子进程）时不会立即生效",
+        }
+
+    def execute_async(self, code, on_done, timeout=999, format_result=False,
+                      alias=None, alias_params=None, alias_prefix=True,
+                      eval_last_expr=True, transient_r=False):
+        """异步执行 ``code``，立刻返回，结果经 ``on_done`` 回调一次。
+
+        设计目的：MQTT 分发线程只做"收包 → 入队 → 立刻返回"，执行与回包
+        都发生在线程池里，paho 的网络线程（心跳/keepalive/其他 topic）永不
+        被用户代码阻塞。
+
+        ``on_done(payload)`` 保证**恰好调用一次**：
+        - 正常结束：真实结果 dict（结构同 :meth:`execute`）；
+        - 超过 ``timeout``（>0 秒）：``ok=False, still_running=True`` 的超时
+          结果，代码继续在后台运行（可用 :meth:`interrupt` 中断），迟到的
+          真实结果不再回调；
+        - ``timeout`` 为 ``None`` 或 ``0``：不设超时，只等真实结果。
+
+        返回 ``True`` 表示已受理（结果一定回调），``False`` 表示队列已满
+        （此时 on_done 已收到 busy 错误）。
+        """
+        if not isinstance(code, str) or not code.strip():
+            self._safe_callback(on_done, {
+                "r": "", "stdout": "", "ok": False, "error": "code is required"})
+            return False
+        if alias is None:
+            alias = self.alias
+
+        state = {"fired": False}
+        state_lock = threading.Lock()
+        timer = {"t": None}
+
+        def _fire(payload):
+            with state_lock:
+                if state["fired"]:
+                    return False
+                state["fired"] = True
+                timer_ref = timer["t"]
+            if timer_ref is not None:
+                try:
+                    timer_ref.cancel()
+                except Exception:
+                    pass
+            self._safe_callback(on_done, payload)
+            return True
+
+        try:
+            if timeout is not None and float(timeout) > 0:
+                limit = float(timeout)
+                t = threading.Timer(limit, lambda: _fire({
+                    "r": None, "stdout": "", "ok": False,
+                    "error": f"execution timed out after {timeout}s；"
+                             f"代码仍在后台运行，可发送 #interrupt 中断"
+                             f"（阻塞在 C 调用/子进程时可能无法中断）",
+                    "still_running": True, "timeout": timeout}))
+                t.daemon = True
+                timer["t"] = t
+                t.start()
+        except (TypeError, ValueError):
+            self._safe_callback(on_done, {
+                "r": None, "stdout": "", "ok": False,
+                "error": f"invalid timeout: {timeout!r}"})
+            return False
+
+        def _job():
+            with self.lock:
+                self._mark_active(threading.get_ident(), code)
+                try:
+                    with self._checkpoint_guard():
+                        result = self._execute_inner(
+                            code, None, format_result, alias,
+                            alias_prefix=alias_prefix, alias_params=alias_params,
+                            eval_last_expr=eval_last_expr, transient_r=transient_r)
+                except BaseException:
+                    result = {"r": None, "stdout": "", "ok": False,
+                              "error": traceback.format_exc()}
+                finally:
+                    self._clear_active()
+            _fire(result)
+
+        if not _get_exec_pool().submit(_job):
+            _fire({"r": None, "stdout": "", "ok": False,
+                   "error": f"executor busy: 后台执行队列已满"
+                            f"（{EXEC_POOL_MAX_PENDING} 个待办），本请求已拒绝"})
+            return False
+        return True
 
     def _run_bounded(self, job, timeout):
         """在 daemon 工作线程里执行 job，最多等 ``timeout`` 秒。
 
-        ``timeout=None`` 时同步直跑（旧行为，供库内调用兼容）。job 自身
-        持 self.lock，串行语义与旧版完全一致；锁由工作线程持有，调用
-        线程超时先行返回不会破坏命名空间串行性——仍在运行的后台代码
-        独占锁，新请求要么排队要么被 busy 拒绝，绝不与之交错执行。
+        ``timeout`` 为 ``None`` 或 ``<=0`` 时同步直跑（不超时，旧行为）。
+        job 自身持 self.lock，串行语义与旧版完全一致；锁由工作线程持有，
+        调用线程超时先行返回不会破坏命名空间串行性——仍在运行的后台代码
+        独占锁，新请求继续排队（不再被永久拒绝），绝不与之交错执行。
+
+        超时只返回 ``still_running=True`` 的错误，执行器不会进入永久 busy；
+        需要真正停下代码请用 :meth:`interrupt`。
         """
-        if timeout is None:
-            return job()
-        if self._stuck:
-            return {"r": None, "stdout": "", "ok": False,
-                    "error": "executor busy: 上一次执行已超时且仍在后台运行，"
-                             "其结束后自动恢复接收新请求"}
+        if timeout is None or (isinstance(timeout, (int, float)) and timeout <= 0):
+            with self._checkpoint_guard():
+                return job()
 
         result = {}
         done = threading.Event()
@@ -844,15 +1132,13 @@ class PythonExecutor:
                     started.set()
                     if abandoned.is_set():
                         return          # 等锁期间调用方已超时作废本请求
-                    result["v"] = job()
+                    with self._checkpoint_guard():
+                        result["v"] = job()
             except BaseException:       # job 自带兜底返回 dict，这里再保险一层
                 result["v"] = {"r": None, "stdout": "", "ok": False,
                                "error": traceback.format_exc()}
             finally:
-                # 顺序必须是先 done 再清 busy：调用方只在 done 未置位时才
-                # 会置 _stuck，此序保证后台的清除必然晚于那次置位。
                 done.set()
-                self._stuck = False
 
         if not _get_exec_pool().submit(_work):
             return {"r": None, "stdout": "", "ok": False,
@@ -873,15 +1159,16 @@ class PythonExecutor:
         # 先标作废再判断是否已开始（与 worker 的次序配对，见 _work 注释）
         abandoned.set()
         if started.is_set():
-            # 代码已在运行且超时：标记 busy，本调用立即返回超时错误
-            self._stuck = True
+            # 代码已在运行且超时：立即返回明确错误，但不锁死执行器。
+            # 后台代码继续持锁运行，结束后自动恢复；调用方可再发 #interrupt。
             if done.is_set():
-                # 最后瞬间跑完：收回 busy 标记并正常取结果
-                self._stuck = False
+                # 最后瞬间跑完：正常取结果
                 return _result_or_internal_error(result.get("v"))
             return {"r": None, "stdout": "", "ok": False,
                     "error": f"execution timed out after {timeout}s；"
-                             f"代码仍在后台运行，执行器将拒绝新请求直至其结束"}
+                             f"代码仍在后台运行，可发送 #interrupt 中断"
+                             f"（阻塞在 C 调用/子进程时可能无法中断）",
+                    "still_running": True, "timeout": timeout}
         # 尚未开始：作废生效，worker 必然在 started 后查到作废并退出
         return {"r": None, "stdout": "", "ok": False,
                 "error": f"executor busy: 等待上一个执行释放锁超过 {timeout}s，"
@@ -918,7 +1205,18 @@ class PythonExecutor:
         数据都走既有的“保存旧值 → 注入 → finally 还原”管线，所以参数值
         永不残留在持久命名空间里（规范 4.3 / 4.5）。
         """
-        output = io.StringIO()
+        output = _BoundedStdout()
+
+        def stdout_text():
+            # 截断标注放在保留内容末尾，调用方一眼能看出 stdout 不完整
+            text = output.getvalue()
+            if output.truncated:
+                text += (
+                    f"\n...[stdout truncated: kept first {output.max_chars} chars,"
+                    f" {output.dropped_chars} chars dropped]"
+                )
+            return text
+
         merged_globals = dict(globals) if isinstance(globals, dict) else {}
         warnings = []
         if alias:
@@ -955,7 +1253,7 @@ class PythonExecutor:
                     result = sys.modules[__name__].format_result(result)
                 execution = {
                     "r": result,
-                    "stdout": output.getvalue(),
+                    "stdout": stdout_text(),
                     "ok": True,
                 }
                 if warnings:
@@ -964,7 +1262,7 @@ class PythonExecutor:
             except (Exception, SystemExit): # 修复点：增加捕获 SystemExit，防止直接 kill server
                 return {
                     "r": None,
-                    "stdout": output.getvalue(),
+                    "stdout": stdout_text(),
                     "ok": False,
                     "error": traceback.format_exc(),
                 }
@@ -1359,7 +1657,14 @@ class PythonExecutor:
             is_single_expr = False
 
         if is_single_expr:
-            async_code = f"async def __rpc_async__():\n    return ({code})"
+            # 用 AST 重新生成表达式源码，而不是把原始 code 直接拼进
+            # ``return ({code})``：code 里的行内注释（如 ``await foo()  # hi``）
+            # 会把右括号吃到注释里，拼出 SyntaxError。ast.unparse 丢掉注释、
+            # 保留语义，等价于源码的表达式求值。
+            async_code = (
+                "async def __rpc_async__():\n"
+                f"    return ({ast.unparse(body[0].value)})"
+            )
         else:
             async_code = (
                 f"async def __rpc_async__():\n{indented_code}\n"
@@ -1370,9 +1675,12 @@ class PythonExecutor:
         coroutine_function = self.locals_dict.pop("__rpc_async__")
         result = self._run_coroutine(coroutine_function())
 
-        if isinstance(result, dict):
-            # 多语句函数体：把异步函数内部的局部变量合并回共享命名空间，
-            # 然后取出 ``r``。
+        if not is_single_expr:
+            # 多语句函数体返回的是函数体内的 locals()（dict）：合并回共享
+            # 命名空间后再取 ``r``。这里必须用 is_single_expr 区分，不能
+            # 用 isinstance(result, dict)——单表达式返回 dict（如
+            # ``await resp.json()``）会被误当成 locals() 合并，既污染
+            # 命名空间又把返回值丢掉（r 变成 None）。
             self.locals_dict.update(result)
             return self.locals_dict.get("r", self.globals_dict.get("r"))
         if result is not None:
@@ -1383,29 +1691,189 @@ class PythonExecutor:
     # 事件循环相关
     # ------------------------------------------------------------------ #
 
-    def _run_coroutine(self, coroutine):
-        # 若提供的主事件循环正在运行，就把协程调度到那里执行。
-        # 警告：如果调用线程正是该循环所在的线程，这里会死锁。这种
-        # 情况下，调用方应改为直接 await 该协程，或从其他线程调用本
-        # 执行器。
-        if self.main_loop is not None and self.main_loop.is_running():
-            future = asyncio.run_coroutine_threadsafe(coroutine, self.main_loop)
-            return future.result()
+    # 用户代码的编译产物统一使用这些文件名（``_execute`` 用 ``<rpc>``，
+    # ``_execute_awaitable`` 的 ``exec(str)`` 用 ``<string>``）。检查点中断
+    # 只在这些帧里抛异常，绝不打断执行器自身或 asyncio 内部帧。
+    _USER_CODE_FILENAMES = frozenset(("<rpc>", "<string>"))
 
-        # 新建 loop 时同步设置为当前线程的事件循环，否则协程内部若调用
-        # asyncio.get_event_loop()（不少第三方库会这么做）会拿到别的
-        # loop，甚至抛出 "no running event loop"。
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
+    def _trace_hook(self, frame, event, arg):
+        if event == "call":
+            if frame.f_code.co_filename in self._USER_CODE_FILENAMES:
+                return self._trace_hook
+            return None
+        if event == "line" and self._abort.is_set():
+            self._abort.clear()
+            raise KeyboardInterrupt(
+                "interrupted by RPC #interrupt (trace checkpoint)")
+        return self._trace_hook
+
+    @contextlib.contextmanager
+    def _checkpoint_guard(self):
+        """同步执行线程的检查点中断（``trace_interrupt=True`` 时生效）。
+
+        ``sys.settrace`` 是按线程生效的，外部线程无法给别的线程装 trace，
+        所以必须在真正跑用户代码的那个线程入口安装；退出时恢复原 trace。
+        """
+        self._abort.clear()
+        if not self.trace_interrupt:
+            yield
+            return
+        previous = sys.gettrace()
+        sys.settrace(self._trace_hook)
         try:
-            return loop.run_until_complete(coroutine)
+            yield
         finally:
-            try:
-                loop.close()
-            finally:
-                # 还原为“当前线程没有事件循环”，避免把已关闭的 loop
-                # 留在 threading.local 里被后续代码误用。
-                asyncio.set_event_loop(None)
+            if sys.gettrace() is self._trace_hook:
+                sys.settrace(previous)
+            self._abort.clear()
+
+    def _target_loop(self):
+        """主 loop 可用则优先；否则用本执行器的常驻 loop（懒创建）。"""
+        if self.main_loop is not None and self.main_loop.is_running():
+            return self.main_loop
+        return self._ensure_loop()
+
+    def _task_factory(self, loop, coro, **kwargs):
+        """登记所有由本执行器 loop 创建的任务。
+
+        asyncio 只持有任务的弱引用，fire-and-forget（``create_task`` 后不再
+        await）的任务可能被 GC 提前回收；这里保留强引用直到任务结束，同时
+        把本轮执行创建的任务登记到 ``_run_tasks``，供 #interrupt 精确取消。
+        """
+        kwargs.pop("loop", None)
+        task = asyncio.Task(coro, **kwargs)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        run_tasks = self._run_tasks
+        if run_tasks is not None:
+            # 只有"本轮 root 任务（创建时不在任何任务里）或本轮任务派生
+            # 出来的子任务"才算本轮；历史遗留的后台任务再派生子任务时
+            # 不会被下一次 #interrupt 误伤。
+            creator = asyncio.current_task()
+            if creator is None or creator in run_tasks:
+                run_tasks.add(task)
+        return task
+
+    def _ensure_loop(self):
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            return loop
+        with self._loop_lock:
+            if self._loop is not None and self._loop.is_running():
+                return self._loop
+            loop = asyncio.new_event_loop()
+            loop.set_task_factory(self._task_factory)
+            ready = threading.Event()
+
+            def _serve():
+                # event loop 只在这个专用线程上绑定一次，线程内后续所有
+                # get_event_loop() 都能稳定拿到它。
+                asyncio.set_event_loop(loop)
+                ready.set()
+                try:
+                    loop.run_forever()
+                finally:
+                    self._finalize_loop(loop)
+
+            thread = threading.Thread(target=_serve, name="rpc-loop", daemon=True)
+            thread.start()
+            ready.wait(5)
+            self._loop, self._loop_thread = loop, thread
+            return loop
+
+    def _finalize_loop(self, loop):
+        """loop 退出前收尾：取消并等待残留任务，关闭异步生成器。
+
+        这是唯一允许"丢任务"的地方（进程/执行器关停），正常请求结束后
+        用户的后台任务必须继续存活。
+        """
+        try:
+            pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                loop.run_until_complete(
+                    asyncio.gather(*pending, return_exceptions=True))
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        except Exception:
+            traceback.print_exc()
+        finally:
+            loop.close()
+            self._tasks.clear()
+
+    def _run_coroutine(self, coroutine):
+        loop = self._target_loop()
+
+        # 死锁防护：调用线程正在运行目标 loop（例如从该 loop 的回调里再
+        # 触发 execute）。此时 ``run_coroutine_threadsafe(...).result()``
+        # 永远等不到结果，会静默占死一个执行线程。
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            coroutine.close()
+            raise RuntimeError(
+                "rpc executor would deadlock: 当前线程正在运行目标事件循环，"
+                "不能同步等待投递到该 loop 的协程")
+
+        holder = {}
+
+        async def _managed():
+            # 先暴露 root task 再进入用户协程：#interrupt 可以直接
+            # Task.cancel() 它（main_loop 场景没有我们的 task factory，
+            # 只能靠这个句柄）。
+            holder["task"] = asyncio.current_task()
+            return await coroutine
+
+        run_tasks = set()
+        self._run_tasks = run_tasks
+        # 先 bind 再投递：否则在这两步之间收到的 #interrupt 会把异步任务
+        # 当成同步代码，往阻塞在 future.result() 的 worker 线程注入 ctypes
+        # 异常（对用户协程毫无作用）。这样即便协程还没开跑，取消请求也会
+        # 在 loop 线程里按 holder["task"] 生效。
+        self._bind_async_interrupt(loop, run_tasks, holder)
+        try:
+            future = asyncio.run_coroutine_threadsafe(_managed(), loop)
+            with self._active_lock:
+                if self._active is not None:
+                    self._active["future"] = future
+            return future.result()
+        finally:
+            self._unbind_async_interrupt()
+            self._run_tasks = None
+
+
+class _BoundedStdout(io.StringIO):
+    """带上限的 stdout 缓冲：超过 ``max_chars`` 后丢弃后续输出。
+
+    ``io.StringIO`` 没有上限，``while True: print(...)`` 会在 #interrupt /
+    超时生效之前把进程内存打爆。这里 ``write`` 仍返回完整写入长度（print
+    不报错，用户代码行为不变），但只保留前 ``max_chars`` 个字符，并把丢弃
+    字符数记录下来，供调用方在 stdout 末尾标注截断。
+
+    上限按 ``tell()``（已写到的最远位置）计算，即使代码对 sys.stdout
+    ``seek`` 回写也不会突破内存上限。
+    """
+
+    def __init__(self, max_chars=RPC_STDOUT_MAX_CHARS):
+        super().__init__()
+        self.max_chars = max_chars
+        self.truncated = False
+        self.dropped_chars = 0
+
+    def write(self, s):
+        room = self.max_chars - super().tell()
+        if room <= 0:
+            self.truncated = True
+            self.dropped_chars += len(s)
+            return len(s)
+        if len(s) <= room:
+            return super().write(s)
+        super().write(s[:room])
+        self.truncated = True
+        self.dropped_chars += len(s) - room
+        return len(s)
 
 
 class _redirect_stdout:

@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import sys
+import traceback
 import types
 import weakref
 from pathlib import Path
@@ -52,7 +53,6 @@ from rpc_config import (
     _safe_default_rpc_config,
     _safe_global_topic_url_list,
     _sanitize_rpc_document,
-    _valid_stored_request_topic,
     _validate_explicit_updates,
     _validate_rpc_config,
     decode_request_topic_escapes,
@@ -339,9 +339,7 @@ def _rpc_config_with_cli_overrides(
     stored = _sanitize_rpc_document(raw_stored, RPC_CONFIG_PATH)
     config = _normalize_rpc_config(stored)
     config["broker_list"] = config["_broker_list_base"]
-    config["request_topic"] = _resolve_request_topic(
-        request_topic, _valid_stored_request_topic(raw_stored, stored)
-    )
+    config["request_topic"] = _resolve_request_topic(request_topic, raw_stored)
     if pub is not None:
         config["pub_key"] = " ".join(pub) if isinstance(pub, (list, tuple)) else pub
     if brokers is not None:
@@ -402,6 +400,7 @@ class MQTTServer:
         global_topic_url_list=None,
         stats_print_interval=None,
         stats_ping_interval=None,
+        rpc_exec_timeout=None,
         rpc_config_source=None,
         rpc_config_path=None,
     ):
@@ -417,8 +416,12 @@ class MQTTServer:
         _RPC_SERVERS.add(self)
         # 实例化网络层管理器（enable_crypto 默认为 False）
         if request_topic is None:
-            if rpc_config_source is not None and "request_topic" in rpc_config_source:
-                request_topic = rpc_config_source["request_topic"]
+            # rpc_config_source 里的 request_topic 只是"文件/调用方原值"，仍要
+            # 让 request_topic_map 优先（与启动、热加载同一条解析链）；没有该键
+            # 时退回读 rpc.json + 机器 ID 兜底。
+            if (rpc_config_source is not None
+                    and "request_topic" in rpc_config_source):
+                request_topic = _resolve_request_topic(None, rpc_config_source)
             else:
                 request_topic = _resolve_request_topic()
         self.request_topic = request_topic
@@ -468,6 +471,20 @@ class MQTTServer:
         
         self.mqtt_net.set_on_message(self.handle_message)
         self.executor = PythonExecutor(globals=globals)
+        # [RPC 执行超时] 单条请求最长等待秒数；0 = 不超时（纯 REPL 行为：
+        # 由客户端自己的超时决定何时放弃，服务端不主动回 timeout）。
+        # 默认与 HTTP 通道的 rpc_timeout 一致（999s），可在 rpc.json 用
+        # rpc_exec_timeout 覆盖。超时只回错误，不锁死执行器（见 rpc_executor）。
+        self.rpc_exec_timeout = (
+            self._rpc_config.get("rpc_exec_timeout")
+            if rpc_exec_timeout is None else rpc_exec_timeout
+        )
+        if self.rpc_exec_timeout is None:
+            self.rpc_exec_timeout = 999
+        else:
+            self.rpc_exec_timeout = float(self.rpc_exec_timeout)
+        if self.rpc_exec_timeout < 0:
+            self.rpc_exec_timeout = 0
 
         # --- [global_topic_list 定期报告] 状态（tick 由 _dispatch_loop 周期驱动，不另开线程） ---
         # 生效优先级：显式构造参数 > rpc.json（rpc_config_source）> 模块默认值；
@@ -683,6 +700,9 @@ class MQTTServer:
                 if self.global_topic_list_check_interval != gtl_old_check_interval:
                     self._register_global_topic_list_tick()   # set_periodic_task 覆盖式注册
             self._apply_stats_settings(candidate)
+            # [RPC 执行超时] 热更新（0=不超时）；旧配置没有该键时保持原值
+            if "rpc_exec_timeout" in candidate:
+                self.rpc_exec_timeout = float(candidate["rpc_exec_timeout"])
             gms = self
 
     def _apply_stats_settings(self, candidate):
@@ -798,7 +818,7 @@ class MQTTServer:
 
             verify_enabled, _ = _is_verify_enabled(self.mqtt_net)
 
-            logger.info(f"⚡req_id={req_id} 首发:{rx_broker}),code={bool(code)},verify={verify_enabled}"    )
+            logger.info(f"⚡req_id={req_id} 首发:{rx_broker},code={bool(code)},verify={verify_enabled}"    )
 
             if code is None:
                 response_data = {
@@ -830,38 +850,73 @@ class MQTTServer:
                     self._reply_publish(net, reply_topic, response_data)
                 return
 
-            execution = self.executor.execute(code, format_result=True)
-            server_time = utc_ms()
+            # [#interrupt] 软中断（等价终端 Ctrl+C）：必须绕过执行队列与
+            # executor 自锁——正在运行的代码就持着那把锁，走 execute() 排队
+            # 永远轮不到。因此这里直接对当前 worker 线程注入 KeyboardInterrupt。
+            if isinstance(code, str) and code.strip().lower() == "#interrupt":
+                info = self.executor.interrupt()
+                response_data = {
+                    "req_id": req_id,
+                    "r": info,
+                    "stdout": "",
+                    "ok": bool(info.get("ok")),
+                    "error": info.get("error"),
+                    "interrupted": info.get("interrupted", 0),
+                    "still_running": bool(info.get("interrupted")),
+                    "server_time": utc_ms(),
+                    "server_from": rx_broker,
+                }
+                if reply_topic:
+                    self._reply_publish(net, reply_topic, response_data)
+                return
 
-            # MultiMQTTManager 在收到签名消息并验签通过后，会在回调里把 req_id
-            # 恢复成真正的原始 req_id（去掉 "|<sig>" 部分）；如果仍带 "|"，
-            # 说明是未验签路径下的原始消息，此处只做兼容性剥离。
-            if (
-                verify_enabled
-                and isinstance(req_id, str)
-                and "|" in req_id
-            ):
-                req_id = req_id.split("|", 1)[0]
-
-            # ok = bool(execution.get("ok"))
-            execution.update({
-                "req_id": req_id,
-                "server_time": server_time,
-                "server_from": rx_broker,})
-                # "r": format_result(execution.get("r")),
-                # "stdout": execution.get("stdout", ""),
-                # "ok": ok,
-                # "latency_send": server_time - data.get("timestamp")
-                # client/server 时间不同步，测量值不是真实延迟
-            # }
-            # if not ok:
-                # response_data["error"] = execution.get("error", "unknown error")
-
-            if reply_topic:
-                self._reply_publish(net, reply_topic, execution)
+            # [L1 分发/执行解耦] 本函数运行在 MultiMQTTManager 的单条分发
+            # 线程上；用户代码执行 + 回包全部交给 executor 的线程池完成，
+            # 这里立刻返回。paho 网络线程的心跳/keepalive/其他 topic 不再
+            # 被长任务（甚至死循环）拖住。
+            self._submit_execution(
+                net, reply_topic, rx_broker, req_id, code, verify_enabled)
 
         except Exception as handle_message_error:# 兜底：绝不让异常冒到 MultiMQTTManager 的分发线程 logger.exception(自动追加完整 traceback
             logger.exception(f"处理MQTT请求失败:topic={topic} rx_broker={rx_broker} {handle_message_error}")
+
+    def _submit_execution(self, net, reply_topic, rx_broker, req_id, code,
+                          verify_enabled):
+        """把一次执行投递给线程池，并在完成/超时时按原协议回包。
+
+        回包必须经"收到本请求的 manager"快照 ``net`` 发出（执行期间
+        rpc_config 可能换掉 self.mqtt_net）。
+        """
+        def _reply(result):
+            if not isinstance(result, dict):
+                result = {"r": None, "stdout": "", "ok": False,
+                          "error": "executor internal: no result produced"}
+            rid = req_id
+            # MultiMQTTManager 在收到签名消息并验签通过后，会在回调里把
+            # req_id 恢复成真正的原始 req_id（去掉 "|<sig>" 部分）；如果仍
+            # 带 "|"，说明是未验签路径下的原始消息，此处只做兼容性剥离。
+            if verify_enabled and isinstance(rid, str) and "|" in rid:
+                rid = rid.split("|", 1)[0]
+            result.update({
+                "req_id": rid,
+                "server_time": utc_ms(),
+                "server_from": rx_broker,
+            })
+            if reply_topic:
+                self._reply_publish(net, reply_topic, result)
+            else:
+                logger.debug("执行完成但请求无 reply_topic，跳过回包: req_id=%s", rid)
+
+        try:
+            self.executor.execute_async(
+                code, _reply,
+                timeout=self.rpc_exec_timeout,
+                format_result=True,
+            )
+        except Exception:
+            logger.exception("投递 RPC 执行失败: req_id=%s", req_id)
+            _reply({"r": None, "stdout": "", "ok": False,
+                    "error": "submit failed: %s" % traceback.format_exc()})
 
     # ------------------------------------------------------------------
     # global_topic_list 定期报告（可配置：rpc.json / rpc_config() / start(config)）
