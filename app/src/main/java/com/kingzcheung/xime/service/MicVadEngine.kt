@@ -9,6 +9,7 @@ import android.media.MediaMuxer
 import android.media.MediaRecorder
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -41,6 +42,7 @@ internal class MicVadEngine(private val onStats: ((JSONObject) -> Unit)? = null)
     private var maxLenMs = 300_000L
     private var bitrate = 32000
     private var prefix = "msc"
+    private var raw = false
 
     private val lock = Any()
     private val stopFlag = AtomicBoolean(false)
@@ -58,6 +60,9 @@ internal class MicVadEngine(private val onStats: ((JSONObject) -> Unit)? = null)
 
     @Volatile
     private var file = ""
+
+    @Volatile
+    private var lastFile = ""
 
     @Volatile
     private var files = 0
@@ -95,7 +100,7 @@ internal class MicVadEngine(private val onStats: ((JSONObject) -> Unit)? = null)
     private var notifyAtMs = 0L
     private var stateAtMs = 0L
 
-    private var writer: AacM4aWriter? = null
+    private var writer: SegmentWriter? = null
 
     // pre-roll 环形缓冲：预分配，稳态零分配，避免长时监听时的 GC 抖动
     private var ring = ByteArray(0)
@@ -180,6 +185,7 @@ internal class MicVadEngine(private val onStats: ((JSONObject) -> Unit)? = null)
             .put("running", running)
             .put("active", active)
             .put("file", file)
+            .put("last_file", lastFile)
             .put("files", files)
             .put("dropped_short", dropped)
             .put("bytes", bytes)
@@ -202,6 +208,7 @@ internal class MicVadEngine(private val onStats: ((JSONObject) -> Unit)? = null)
                     .put("max_len_s", maxLenMs / 1000.0)
                     .put("bitrate", bitrate)
                     .put("prefix", prefix)
+                    .put("raw", raw)
             )
     }
 
@@ -225,6 +232,7 @@ internal class MicVadEngine(private val onStats: ((JSONObject) -> Unit)? = null)
         maxLenMs = (o.optDouble("max_len_s", maxLenMs / 1000.0) * 1000).toLong().coerceAtLeast(5_000L)
         bitrate = o.optInt("bitrate", bitrate).coerceIn(8000, 192_000)
         prefix = o.optString("prefix", prefix).ifBlank { "msc" }
+        raw = o.optBoolean("raw", raw)
     }
 
     private fun runLoop() {
@@ -340,10 +348,11 @@ internal class MicVadEngine(private val onStats: ((JSONObject) -> Unit)? = null)
     private fun beginSegment(now: Long) {
         val outDir = File(dir)
         if (!outDir.isDirectory) outDir.mkdirs()
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(now))
-        val path = File(outDir, prefix + "_" + stamp + ".m4a").absolutePath
+        // 毫秒级时间戳：同一秒内多段时不会互相覆盖（VAD 段长可短至 0.5s）
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(now))
+        val path = File(outDir, prefix + "_" + stamp + if (raw) ".pcm" else ".m4a").absolutePath
         try {
-            val w = AacM4aWriter(path, rate, bitrate)
+            val w: SegmentWriter = if (raw) RawPcmWriter(path) else AacM4aWriter(path, rate, bitrate)
             // 先把 pre-roll（含触发帧）按时间顺序补进去
             val total = ringCount
             val start = if (ringCount < ringSlots) 0 else ringW
@@ -378,6 +387,7 @@ internal class MicVadEngine(private val onStats: ((JSONObject) -> Unit)? = null)
                 dropped += 1
             } else {
                 bytes += w.close()
+                if (file.isNotEmpty()) lastFile = file
             }
         } catch (_: Throwable) {
             dropped += 1
@@ -407,8 +417,57 @@ internal class MicVadEngine(private val onStats: ((JSONObject) -> Unit)? = null)
     private fun round1(v: Double): Double = Math.round(v * 10.0) / 10.0
 }
 
+/** 段落写盘抽象：AAC(.m4a) 与裸 PCM(.pcm) 共用同一套 VAD 门控逻辑。 */
+private interface SegmentWriter {
+    fun write(pcm: ByteArray, offset: Int, size: Int): Boolean
+    fun close(): Long
+    fun abort()
+}
+
+/**
+ * raw=true 时使用：16k/mono/s16le 裸 PCM 直写盘，供 ASR 直接喂数据。
+ * 无编码器、无 muxer，CPU 占用比 AAC 更低（每帧一次 write 系统调用）。
+ */
+private class RawPcmWriter(path: String) : SegmentWriter {
+
+    private val file = File(path)
+    private val out = FileOutputStream(file)
+    private var bytes = 0L
+
+    override fun write(pcm: ByteArray, offset: Int, size: Int): Boolean {
+        if (size <= 0) return false
+        return try {
+            out.write(pcm, offset, size)
+            bytes += size
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    override fun close(): Long {
+        try {
+            out.flush()
+            out.close()
+        } catch (_: Throwable) {
+        }
+        return bytes
+    }
+
+    override fun abort() {
+        try {
+            out.close()
+        } catch (_: Throwable) {
+        }
+        try {
+            file.delete()
+        } catch (_: Throwable) {
+        }
+    }
+}
+
 /** 把 16bit PCM 增量编码成 AAC-LC 的 .m4a。 */
-private class AacM4aWriter(path: String, private val rate: Int, bitrate: Int) {
+private class AacM4aWriter(path: String, private val rate: Int, bitrate: Int) : SegmentWriter {
 
     private val info = MediaCodec.BufferInfo()
     private val codec: MediaCodec
@@ -434,7 +493,7 @@ private class AacM4aWriter(path: String, private val rate: Int, bitrate: Int) {
         codec.start()
     }
 
-    fun write(pcm: ByteArray, offset: Int, size: Int): Boolean {
+    override fun write(pcm: ByteArray, offset: Int, size: Int): Boolean {
         if (closed || size <= 0) return false
         val idx = codec.dequeueInputBuffer(10_000)
         if (idx < 0) return false
@@ -475,7 +534,7 @@ private class AacM4aWriter(path: String, private val rate: Int, bitrate: Int) {
         }
     }
 
-    fun close(): Long {
+    override fun close(): Long {
         if (closed) return bytes
         closed = true
         try {
@@ -505,7 +564,7 @@ private class AacM4aWriter(path: String, private val rate: Int, bitrate: Int) {
         return bytes
     }
 
-    fun abort() {
+    override fun abort() {
         if (closed) return
         closed = true
         try {
