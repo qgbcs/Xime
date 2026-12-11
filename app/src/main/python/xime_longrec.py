@@ -35,7 +35,9 @@ BUDGET_GB = 1.0
 WATCH_S = 1.0
 SIZE_REFRESH_S = 60.0
 FULL_SCAN_S = 1800.0
-STATE_WRITE_S = 60.0
+STATE_WRITE_S = 600.0
+WATCH_S = 1.0
+IDLE_WATCH_S = 5.0
 
 VAD_OPTS = {
     "rate": 16000,
@@ -404,7 +406,10 @@ def _watchdog(gen):
             last_state_write = now
             _maybe_rescan()
             _write_state()
-        time.sleep(WATCH_S)
+        with _LOCK:
+            alive_rec = _ST["recording"]
+        # 录音中 1s 一看（拔电急停快）；未录音时 5s 一看，降低常驻开销
+        time.sleep(WATCH_S if alive_rec else IDLE_WATCH_S)
 
 
 # ============================ RPC 入口 ============================
@@ -477,7 +482,6 @@ def tick():
         rec = _ST["recording"]
         paused = _ST["paused"]
         seg = _ST["segments"]
-    _write_state()
     return {"ok": True, "action": "none", "recording": rec, "paused": paused,
             "used_gb": round(used / 1024.0 ** 3, 3), "segments": seg}
 
