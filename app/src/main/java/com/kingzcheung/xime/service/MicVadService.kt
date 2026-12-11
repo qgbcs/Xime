@@ -35,11 +35,17 @@ class MicVadService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         createNotificationChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_PAUSE -> {
+                pauseEngine()
+                return START_NOT_STICKY
+            }
+
             ACTION_STOP -> {
                 stopEngine()
                 stopSelf()
@@ -66,11 +72,45 @@ class MicVadService : Service() {
     }
 
     override fun onDestroy() {
+        if (instance === this) instance = null
         stopEngine()
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    /** 暂停采集但保留前台服务：拔电时用，重启恢复不需新的前台启动许可。 */
+    fun pauseEngine(): JSONObject {
+        val e = engine
+        engine = null
+        if (engineRef === e) engineRef = null
+        try {
+            e?.stop()
+        } catch (_: Throwable) {
+        }
+        releaseWakeLock()
+        try {
+            getSystemService(NotificationManager::class.java).notify(
+                NOTIFICATION_ID,
+                buildNotification("已暂停（未插电）· 不采集")
+            )
+        } catch (_: Throwable) {
+        }
+        return JSONObject().put("ok", true).put("running", false).put("paused", true)
+    }
+
+    /** 前台服务已存在时的恢复入口：不重新 startForegroundService，避开后台启动限制。 */
+    fun resumeEngine(paramsJson: String): JSONObject {
+        startAsForeground()
+        acquireWakeLock()
+        val e = engine ?: MicVadEngine { stats -> updateNotification(stats) }.also {
+            engine = it
+            engineRef = it
+        }
+        val snap = e.start(paramsJson)
+        updateNotification(snap)
+        return snap
+    }
 
     private fun stopEngine() {
         val e = engine
@@ -169,10 +209,52 @@ class MicVadService : Service() {
         private const val NOTIFICATION_ID = 1145
         private const val ACTION_START = "com.kingzcheung.xime.action.MIC_VAD_START"
         private const val ACTION_STOP = "com.kingzcheung.xime.action.MIC_VAD_STOP"
+        private const val ACTION_PAUSE = "com.kingzcheung.xime.action.MIC_VAD_PAUSE"
         private const val EXTRA_PARAMS = "params"
 
         @Volatile
         private var engineRef: MicVadEngine? = null
+
+        @Volatile
+        private var instance: MicVadService? = null
+
+        /** RPC 入口：暂停采集（保留前台服务），用于拔电急停。 */
+        @JvmStatic
+        fun pause(context: Context): String {
+            val s = instance
+            if (s == null) {
+                val snap = engineRef?.stop()
+                return (snap ?: idleSnapshot()).toString()
+            }
+            return try {
+                s.pauseEngine().toString()
+            } catch (t: Throwable) {
+                failure(t)
+            }
+        }
+
+        /** RPC 入口：恢复采集；服务不在时回退为前台启动。 */
+        @JvmStatic
+        fun resume(context: Context, paramsJson: String): String {
+            val s = instance
+            if (s == null) return start(context, paramsJson)
+            return try {
+                s.resumeEngine(paramsJson.ifBlank { "{}" }).toString()
+            } catch (t: Throwable) {
+                failure(t)
+            }
+        }
+
+        private fun failure(t: Throwable): String = JSONObject()
+            .put("ok", false)
+            .put("running", false)
+            .put("active", false)
+            .put("need_foreground", true)
+            .put(
+                "last_error",
+                "麦克风前台服务不可用：" + t.javaClass.simpleName + ": " + (t.message ?: "").take(160)
+            )
+            .toString()
 
         /** RPC 入口：启动服务并等 AudioRecord 初始化结果（最多 2s）。 */
         @JvmStatic

@@ -56,3 +56,14 @@ def status():
 def stop():
     """停止录音并结束前台服务。"""
     return _loads(_jclass(SERVICE_CLASS).stop(_app()))
+
+
+def pause():
+    """暂停采集但保留前台服务（拔电急停用，恢复不需新的前台启动许可）。"""
+    return _loads(_jclass(SERVICE_CLASS).pause(_app()))
+
+
+def resume(**params):
+    """在已存在的前台服务上恢复采集；服务不在时自动降级为前台启动。"""
+    params.setdefault("dir", DIR_DEFAULT)
+    return _loads(_jclass(SERVICE_CLASS).resume(_app(), json.dumps(params)))
