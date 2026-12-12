@@ -272,11 +272,11 @@ if [[ "$BUILD_VARIANT" == "release" ]]; then
 
     for apk in "${release_apks[@]}"; do
         if [[ -n "${SECEXP_VALUE:-}" ]]; then
-            python3 "$PWD/apk_sign.py" "$apk" --mode secexp --secexp "$SECEXP_VALUE" $( [[ -n "$SDK_PATH" ]] && printf '%s' "--sdk $SDK_PATH" )
+            python3 "$PWD/scripts/apk/apk_sign.py" "$apk" --mode secexp --secexp "$SECEXP_VALUE" $( [[ -n "$SDK_PATH" ]] && printf '%s' "--sdk $SDK_PATH" )
         elif [[ -n "$PEM_PATH" ]]; then
-            python3 "$PWD/apk_sign.py" "$apk" --pem "$PEM_PATH" $( [[ -n "$SDK_PATH" ]] && printf '%s' "--sdk $SDK_PATH" )
+            python3 "$PWD/scripts/apk/apk_sign.py" "$apk" --pem "$PEM_PATH" $( [[ -n "$SDK_PATH" ]] && printf '%s' "--sdk $SDK_PATH" )
         else
-            python3 "$PWD/apk_sign.py" "$apk" $( [[ -n "$SDK_PATH" ]] && printf '%s' "--sdk $SDK_PATH" )
+            python3 "$PWD/scripts/apk/apk_sign.py" "$apk" $( [[ -n "$SDK_PATH" ]] && printf '%s' "--sdk $SDK_PATH" )
         fi
     done
 else

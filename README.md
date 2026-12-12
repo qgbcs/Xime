@@ -144,7 +144,7 @@ python3 scripts/qgb_device_test.py --skip-install --serial <序列号> --expect-
 
 - 迁移记录与剩余计划：[docs/qgb-code-migration.md](docs/qgb-code-migration.md)
 - 构建：`debug_build_secexp.sh`、`scripts/install-python313.sh`
-- 复现/签名：`repro_env_baseline.json`、`pip-lock.json`、`apk_sign.py`
+- 复现/签名：`repro_env_baseline.json`、`scripts/apk/`（pip-lock.json、requirements.in、apk_sign.py、apk_pack.py、verify_apk_cert_hash.py、extract_apk_icon.py）
 - 真机回归：`scripts/qgb_device_test.py`
 - 发布/同步：`scripts/upgit.py`、`scripts/publish_apk.py`、`scripts/unpublish_apk.py` 等
 - 插件示例：`plugins/*`（webdav-clipboard-sync、volc-asr、ximed-clipboard-sync、meme-bunny 等）

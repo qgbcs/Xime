@@ -1,0 +1,2160 @@
+"""文件浏览器：全部界面元素由 Python 调用 Android 原生控件绘制。
+
+界面参照 Material Files：顶部标题栏 + 面包屑 + 紧凑文件列表 + 底部操作栏。
+约束沿用 feature_feedback.py：
+- build_view 在主线程执行，只建 View；目录扫描、复制、删除等耗时操作全部放后台线程；
+- 所有 JVM->Python 回调都包 try/except，异常只记日志，绝不穿透杀进程；
+- 同一种接口的 dynamic_proxy 类全进程只建一次并缓存，避免二次建类导致回调崩溃。
+
+不联网、不上传任何内容，只读写本机文件系统。
+"""
+import json
+import os
+import shutil
+import threading
+import time
+
+_ROOT = "/storage/emulated/0"
+_MAX_RENDER = 300          # 单次最多渲染条目，超出给“加载更多”
+_RENDER_CHUNK = 40         # 每块建行数：单行几十毫秒，分块建避免长时间占住主线程
+_SEARCH_LIMIT = 300        # 搜索结果上限
+_SEARCH_VISIT = 30000      # 搜索最多访问的目录项，避免卡死
+
+_PAGE_BG = "#F7F8FA"
+_BAR_BG = "#FFFFFF"
+_INK = "#1F2937"
+_MUTED = "#6B7280"
+_ACCENT = "#1A73E8"
+_LINE = "#ECEFF3"
+_SOFT = "#F1F3F5"
+_SELECT_BG = "#E8F0FE"
+
+_DIR_COLOR = "#F0B429"
+_BADGE_GROUPS = (
+    ("#43A047", "jpg jpeg png gif webp bmp heic svg ico"),
+    ("#E53935", "mp4 mkv avi mov 3gp webm flv"),
+    ("#8E24AA", "mp3 flac wav ogg m4a aac amr"),
+    ("#FB8C00", "zip rar 7z tar gz xz bz2"),
+    ("#3949AB", "apk xapk"),
+    ("#607D8B", "txt md json py js ts kt java xml html css yml yaml sh log ini conf toml"),
+    ("#1E88E5", "doc docx pdf ppt pptx xls xlsx csv"),
+)
+_EXT_COLOR = {}
+for _color_value, _names in _BADGE_GROUPS:
+    for _each in _names.split():
+        _EXT_COLOR[_each] = _color_value
+
+_PROXIES = {}
+_ACTIVE = {}
+_CLIP = {"mode": None, "paths": []}   # 跨页面共享的复制/移动剪贴板
+_CLIP_LOCK = threading.RLock()
+_MAIN_HANDLER = [None]
+_DENSITY = {}
+_COLOR_CACHE = {}
+
+
+# ---------------------------------------------------------------- 基础工具
+
+def _dp(context, value):
+    density = _DENSITY.get(id(context))
+    if density is None:
+        density = context.getResources().getDisplayMetrics().density
+        _DENSITY[id(context)] = density
+    return int(value * density + 0.5)
+
+
+def _color(value):
+    cached = _COLOR_CACHE.get(value)
+    if cached is not None:
+        return cached
+    from android.graphics import Color
+    cached = Color.parseColor(value)
+    _COLOR_CACHE[value] = cached
+    return cached
+
+
+def _log(where, error):
+    detail = "%s failed: %s: %s" % (where, type(error).__name__, error)
+    try:
+        from android.util import Log
+        Log.e("xime-filebrowser", detail[:500])
+    except Exception:
+        print(detail[:500])
+
+
+def _trace(message):
+    try:
+        from android.util import Log
+        Log.i("xime-filebrowser", message)
+    except Exception:
+        print(message)
+
+
+def _handler():
+    if _MAIN_HANDLER[0] is None:
+        from android.os import Handler, Looper
+        _MAIN_HANDLER[0] = Handler(Looper.getMainLooper())
+    return _MAIN_HANDLER[0]
+
+
+def _post(fn):
+    """投递到主线程：RPC/后台线程直接改 View 会崩，必须走 Handler。"""
+    _handler().post(_runnable_class()(fn))
+
+
+def _toast(context, text):
+    try:
+        from android.widget import Toast
+        Toast.makeText(context, str(text), Toast.LENGTH_SHORT).show()
+    except Exception as error:
+        _log("toast", error)
+
+
+def _rounded(context, fill, radius_dp, stroke=None, stroke_dp=0):
+    from android.graphics.drawable import GradientDrawable
+    drawable = GradientDrawable()
+    drawable.setShape(GradientDrawable.RECTANGLE)
+    drawable.setColor(_color(fill))
+    drawable.setCornerRadius(float(_dp(context, radius_dp)))
+    if stroke is not None and stroke_dp:
+        drawable.setStroke(_dp(context, stroke_dp), _color(stroke))
+    return drawable
+
+
+def _fmt_size(size):
+    value = float(size or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024.0 or unit == "TB":
+            if unit == "B":
+                return "%d B" % int(value)
+            return "%.1f %s" % (value, unit)
+        value /= 1024.0
+    return "%d B" % int(size or 0)
+
+
+def _fmt_time(mtime_ms):
+    if not mtime_ms:
+        return ""
+    try:
+        stamp = time.localtime(int(mtime_ms) / 1000.0)
+        if stamp.tm_year == time.localtime().tm_year:
+            return time.strftime("%m-%d %H:%M", stamp)
+        return time.strftime("%Y-%m-%d", stamp)
+    except Exception:
+        return ""
+
+
+def _ext_of(name):
+    ext = os.path.splitext(str(name))[1].lower().lstrip(".")
+    return ext
+
+
+def _badge_text(item):
+    if item.get("dir"):
+        return "DIR"
+    ext = _ext_of(item.get("name") or "")
+    if not ext:
+        return "·"
+    return ext[:4].upper()
+
+
+def _badge_color(item):
+    if item.get("dir"):
+        return _DIR_COLOR
+    return _EXT_COLOR.get(_ext_of(item.get("name") or ""), "#90A4AE")
+
+
+def _norm(path):
+    text = str(path or "").strip()
+    if not text:
+        return ""
+    return os.path.normpath(text)
+
+
+def _parent(path):
+    path = _norm(path)
+    if not path or path == "/":
+        return "/"
+    return os.path.dirname(path) or "/"
+
+
+def _friendly(path):
+    path = _norm(path)
+    if path == _ROOT:
+        return "内部存储"
+    if path == "/":
+        return "根目录"
+    return os.path.basename(path) or path
+
+
+def _crumbs(path):
+    """面包屑：[(显示名, 完整路径)]；过深时折叠中间层级。"""
+    path = _norm(path)
+    crumbs = []
+    if path == _ROOT or path.startswith(_ROOT + os.sep):
+        crumbs.append(("内部存储", _ROOT))
+        rest = path[len(_ROOT):].strip("/")
+        base = _ROOT
+        if rest:
+            for part in rest.split("/"):
+                if not part:
+                    continue
+                base = base + "/" + part
+                crumbs.append((part, base))
+    elif path == "/":
+        crumbs = [("根目录", "/")]
+    else:
+        crumbs = [("根目录", "/")]
+        base = ""
+        for part in path.strip("/").split("/"):
+            if not part:
+                continue
+            base = base + "/" + part
+            crumbs.append((part, base))
+    if len(crumbs) > 5:
+        crumbs = crumbs[:1] + [("…", None)] + crumbs[-3:]
+    return crumbs
+
+
+def _scan(path, show_hidden=False):
+    items = []
+    with os.scandir(path) as entries:
+        for entry in entries:
+            name = entry.name
+            if not show_hidden and name.startswith("."):
+                continue
+            try:
+                is_dir = bool(entry.is_dir(follow_symlinks=False))
+                info = entry.stat(follow_symlinks=False)
+                size = int(info.st_size)
+                mtime = int(info.st_mtime * 1000)
+            except OSError:
+                is_dir = False
+                size = 0
+                mtime = 0
+            items.append({"name": name, "path": entry.path, "dir": is_dir,
+                          "size": size, "mtime": mtime})
+    return items
+
+
+def _sorted(items, key, asc):
+    def sort_key(item):
+        if key == "size":
+            return item.get("size") or 0
+        if key == "time":
+            return item.get("mtime") or 0
+        if key == "type":
+            return _ext_of(item.get("name") or "")
+        return str(item.get("name") or "").lower()
+
+    dirs = [item for item in items if item.get("dir")]
+    files = [item for item in items if not item.get("dir")]
+    dirs.sort(key=sort_key, reverse=not asc)
+    files.sort(key=sort_key, reverse=not asc)
+    return dirs + files
+
+
+def _unique_dest(target):
+    """目标已存在时追加 (1)(2)…，避免覆盖。"""
+    if not os.path.exists(target):
+        return target
+    folder, name = os.path.split(target)
+    stem, ext = os.path.splitext(name)
+    index = 1
+    while True:
+        candidate = os.path.join(folder, "%s (%d)%s" % (stem, index, ext))
+        if not os.path.exists(candidate):
+            return candidate
+        index += 1
+
+
+def _remove_any(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    else:
+        os.remove(path)
+
+
+def _copy_any(src, dest):
+    if os.path.isdir(src) and not os.path.islink(src):
+        shutil.copytree(src, dest)
+    else:
+        shutil.copy2(src, dest)
+
+
+def _mime_of(path):
+    try:
+        from android.webkit import MimeTypeMap
+        ext = _ext_of(path)
+        if ext:
+            mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            if mime:
+                return str(mime)
+    except Exception as error:
+        _log("mime", error)
+    return "application/octet-stream"
+
+
+def _relax_file_uri():
+    """targetSdk>=24 后 file:// 分享会被 StrictMode 拦截；本页只做本机浏览，放宽即可。"""
+    try:
+        from android.os import StrictMode
+        StrictMode.setVmPolicy(StrictMode.VmPolicy.Builder().build())
+    except Exception as error:
+        _log("relax file uri", error)
+
+
+_BOOKMARK_FILE = "filebrowser_bookmarks.json"
+
+
+def _bookmarks_path(context):
+    try:
+        return os.path.join(str(context.getFilesDir().getAbsolutePath()), _BOOKMARK_FILE)
+    except Exception:
+        return None
+
+
+def _default_bookmarks():
+    return [{"name": "内部存储", "path": _ROOT},
+            {"name": "Download", "path": os.path.join(_ROOT, "Download")},
+            {"name": "DCIM", "path": os.path.join(_ROOT, "DCIM")},
+            {"name": "Pictures", "path": os.path.join(_ROOT, "Pictures")},
+            {"name": "Documents", "path": os.path.join(_ROOT, "Documents")}]
+
+
+def _load_bookmarks(context):
+    path = _bookmarks_path(context)
+    if path and os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if isinstance(data, list):
+                return [item for item in data if isinstance(item, dict) and item.get("path")]
+        except Exception as error:
+            _log("load bookmarks", error)
+    return _default_bookmarks()
+
+
+def _save_bookmarks(context, bookmarks):
+    path = _bookmarks_path(context)
+    if not path:
+        return
+    temp = path + ".tmp"
+    try:
+        with open(temp, "w", encoding="utf-8") as handle:
+            json.dump(bookmarks, handle, ensure_ascii=False)
+        os.replace(temp, path)
+    except Exception as error:
+        _log("save bookmarks", error)
+
+
+def _install_back_handler(context, page):
+    """把返回键挂到内容根视图：根视图持有焦点，按键先经过它，Kotlin 宿主无需改动。"""
+    try:
+        root = page.root
+        listener = _key_class()(page._on_key)
+        root.setFocusable(True)
+        root.setFocusableInTouchMode(True)
+        root.setOnKeyListener(listener)
+        root.requestFocus()
+        # 搜索框会抢焦点，也必须挂监听，否则返回键会落到 Activity 默认行为直接退出
+        search_edit = getattr(page, "search_edit", None)
+        if search_edit is not None:
+            search_edit.setOnKeyListener(listener)
+    except Exception as error:
+        _log("install back handler", error)
+
+
+def _install_back_invoked(page, context):
+    """API 33+ 手势返回：注册系统 Back 回调，避免 Activity 直接 finish。"""
+    try:
+        from android.os import Build
+        if int(Build.VERSION.SDK_INT) < 33:
+            return
+        from java import dynamic_proxy, jclass
+        callback_cls = jclass("android.window.OnBackInvokedCallback")
+        dispatcher_cls = jclass("android.window.OnBackInvokedDispatcher")
+
+        class BackInvokedProxy(dynamic_proxy(callback_cls)):
+            def __init__(self, fn=None):
+                super().__init__()
+                self.fn = fn
+
+            def onBackInvoked(self):
+                if self.fn is not None:
+                    try:
+                        self.fn()
+                    except BaseException as error:
+                        _log("back invoked", error)
+
+        proxy = BackInvokedProxy(page.handle_back)
+        dispatcher = context.getOnBackInvokedDispatcher()
+        dispatcher.registerOnBackInvokedCallback(int(dispatcher_cls.PRIORITY_DEFAULT), proxy)
+        page._back_dispatcher = dispatcher
+        page._back_callback = proxy
+    except Exception as error:
+        _log("install back invoked", error)
+
+
+def _apply_fullscreen(context):
+    """沉浸式全屏：隐藏状态栏/导航栏，滑动边缘时才临时显示。"""
+    try:
+        from android.os import Build
+        from android.view import View
+
+        window = context.getWindow()
+        decor = window.getDecorView()
+        if int(Build.VERSION.SDK_INT) >= 30:
+            try:
+                window.setDecorFitsSystemWindows(False)
+            except Exception as error:
+                _log("decor fits", error)
+            try:
+                from java import jclass
+                controller = window.getInsetsController()
+                if controller is not None:
+                    types = jclass("android.view.WindowInsets$Type")
+                    controller.hide(int(types.statusBars()) | int(types.navigationBars()))
+                    behavior = jclass("android.view.WindowInsetsController").BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    controller.setSystemBarsBehavior(int(behavior))
+            except Exception as error:
+                _log("insets controller", error)
+        flags = (int(View.SYSTEM_UI_FLAG_LAYOUT_STABLE)
+                 | int(View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN)
+                 | int(View.SYSTEM_UI_FLAG_FULLSCREEN)
+                 | int(View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION)
+                 | int(View.SYSTEM_UI_FLAG_HIDE_NAVIGATION)
+                 | int(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY))
+        decor.setSystemUiVisibility(flags)
+        try:
+            window.addFlags(0x00000400)  # FLAG_FULLSCREEN
+        except Exception as error:
+            _log("fullscreen flag", error)
+    except Exception as error:
+        _log("apply fullscreen", error)
+
+
+def _install_fullscreen(page, context):
+    """内容画到 y=0（被系统状态栏盖住，如 Android 15 强制 edge-to-edge）时才真正全屏。"""
+    try:
+        root = page.root
+        holder = {"listener": None, "done": False}
+
+        def check():
+            try:
+                if holder.get("done"):
+                    return
+                holder["done"] = True
+                listener = holder.get("listener")
+                if listener is not None:
+                    try:
+                        root.getViewTreeObserver().removeOnGlobalLayoutListener(listener)
+                    except Exception:
+                        pass
+                    holder["listener"] = None
+                location = [0, 0]
+                root.getLocationOnScreen(location)
+                if int(location[1]) <= 0:
+                    _apply_fullscreen(context)
+            except Exception as error:
+                _log("fullscreen layout", error)
+
+        listener = _global_layout_class()(check)
+        holder["listener"] = listener
+        root.getViewTreeObserver().addOnGlobalLayoutListener(listener)
+    except Exception as error:
+        _log("install fullscreen", error)
+
+
+# ---------------------------------------------------------------- 回调代理
+
+def _click_class():
+    cls = _PROXIES.get("click")
+    if cls is None:
+        from android.view import View
+        from java import dynamic_proxy
+
+        class OnClickProxy(dynamic_proxy(View.OnClickListener)):
+            def __init__(self, fn=None):
+                super().__init__()
+                self.fn = fn
+
+            def onClick(self, _view):
+                if self.fn is not None:
+                    try:
+                        self.fn()
+                    except BaseException as error:
+                        _log("click", error)
+
+        cls = _PROXIES["click"] = OnClickProxy
+    return cls
+
+
+def _long_click_class():
+    cls = _PROXIES.get("long_click")
+    if cls is None:
+        from android.view import View
+        from java import dynamic_proxy
+
+        class OnLongClickProxy(dynamic_proxy(View.OnLongClickListener)):
+            def __init__(self, fn=None):
+                super().__init__()
+                self.fn = fn
+
+            def onLongClick(self, _view):
+                if self.fn is not None:
+                    try:
+                        return bool(self.fn())
+                    except BaseException as error:
+                        _log("long click", error)
+                return False
+
+        cls = _PROXIES["long_click"] = OnLongClickProxy
+    return cls
+
+
+def _key_class():
+    cls = _PROXIES.get("key")
+    if cls is None:
+        from android.view import View
+        from java import dynamic_proxy
+
+        class OnKeyProxy(dynamic_proxy(View.OnKeyListener)):
+            def __init__(self, fn=None):
+                super().__init__()
+                self.fn = fn
+
+            def onKey(self, view, key_code, event):
+                if self.fn is not None:
+                    try:
+                        return bool(self.fn(view, key_code, event))
+                    except BaseException as error:
+                        _log("key", error)
+                return False
+
+        cls = _PROXIES["key"] = OnKeyProxy
+    return cls
+
+
+def _global_layout_class():
+    cls = _PROXIES.get("layout")
+    if cls is None:
+        from android.view import ViewTreeObserver
+        from java import dynamic_proxy
+
+        class LayoutProxy(dynamic_proxy(ViewTreeObserver.OnGlobalLayoutListener)):
+            def __init__(self, fn=None):
+                super().__init__()
+                self.fn = fn
+
+            def onGlobalLayout(self):
+                if self.fn is not None:
+                    try:
+                        self.fn()
+                    except BaseException as error:
+                        _log("global layout", error)
+
+        cls = _PROXIES["layout"] = LayoutProxy
+    return cls
+
+
+def _runnable_class():
+    cls = _PROXIES.get("runnable")
+    if cls is None:
+        from java import dynamic_proxy
+        from java.lang import Runnable
+
+        class RunnableProxy(dynamic_proxy(Runnable)):
+            def __init__(self, fn=None):
+                super().__init__()
+                self.fn = fn
+
+            def run(self):
+                if self.fn is not None:
+                    try:
+                        self.fn()
+                    except BaseException as error:
+                        _log("runnable", error)
+
+        cls = _PROXIES["runnable"] = RunnableProxy
+    return cls
+
+
+def _watcher_class():
+    cls = _PROXIES.get("watcher")
+    if cls is None:
+        from android.text import TextWatcher
+        from java import dynamic_proxy
+
+        class WatcherProxy(dynamic_proxy(TextWatcher)):
+            def __init__(self, fn=None):
+                super().__init__()
+                self.fn = fn
+
+            def beforeTextChanged(self, _text, _start, _count, _after):
+                return None
+
+            def onTextChanged(self, _text, _start, _before, _count):
+                return None
+
+            def afterTextChanged(self, text):
+                if self.fn is not None:
+                    try:
+                        self.fn(str(text or ""))
+                    except BaseException as error:
+                        _log("text watcher", error)
+
+        cls = _PROXIES["watcher"] = WatcherProxy
+    return cls
+
+
+def _dialog_click_class():
+    cls = _PROXIES.get("dialog_click")
+    if cls is None:
+        from android.content import DialogInterface
+        from java import dynamic_proxy
+
+        class DialogClickProxy(dynamic_proxy(DialogInterface.OnClickListener)):
+            def __init__(self, fn=None):
+                super().__init__()
+                self.fn = fn
+
+            def onClick(self, dialog, which):
+                if self.fn is not None:
+                    try:
+                        self.fn(dialog, int(which))
+                    except BaseException as error:
+                        _log("dialog click", error)
+
+        cls = _PROXIES["dialog_click"] = DialogClickProxy
+    return cls
+
+
+# ---------------------------------------------------------------- 对话框
+
+def _dialog_confirm(context, title, message, on_ok, ok_text="确定"):
+    try:
+        from android.app import AlertDialog
+
+        builder = AlertDialog.Builder(context)
+        builder.setTitle(title)
+        builder.setMessage(message)
+        builder.setPositiveButton(ok_text, _dialog_click_class()(lambda _d, _w: on_ok()))
+        builder.setNegativeButton("取消", None)
+        builder.show()
+    except Exception as error:
+        _log("dialog confirm", error)
+
+
+def _dialog_input(context, title, initial, on_ok):
+    try:
+        from android.app import AlertDialog
+        from android.text import InputType
+        from android.view import ViewGroup
+        from android.widget import EditText, LinearLayout
+        from android.graphics import Typeface
+
+        edit = EditText(context)
+        edit.setText(str(initial or ""))
+        edit.setSingleLine(True)
+        edit.setTextSize(15)
+        edit.setInputType(InputType.TYPE_CLASS_TEXT)
+        edit.setBackground(_rounded(context, _SOFT, 10))
+        edit.setPadding(_dp(context, 12), _dp(context, 8), _dp(context, 12), _dp(context, 8))
+        try:
+            edit.setTypeface(Typeface.DEFAULT)
+            edit.setSelection(len(str(initial or "")))
+        except Exception:
+            pass
+
+        box = LinearLayout(context)
+        box.setOrientation(LinearLayout.VERTICAL)
+        box.setPadding(_dp(context, 20), _dp(context, 8), _dp(context, 20), 0)
+        box.addView(edit, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        holder = {"dialog": None}
+
+        def submit(_dialog, _which):
+            value = str(edit.getText().toString()).strip()
+            
+            on_ok(value)
+
+        builder = AlertDialog.Builder(context)
+        builder.setTitle(title)
+        builder.setView(box)
+        builder.setPositiveButton("确定", _dialog_click_class()(submit))
+        builder.setNegativeButton("取消", None)
+        holder["dialog"] = builder.show()
+        edit.requestFocus()
+    except Exception as error:
+        _log("dialog input", error)
+
+
+def _dialog_choice(context, title, options, current, on_pick):
+    """options: [(显示名, key)]；点一行后关闭并回调。"""
+    try:
+        from android.app import AlertDialog
+        from android.graphics import Typeface
+        from android.view import Gravity, ViewGroup
+        from android.widget import LinearLayout, TextView
+
+        box = LinearLayout(context)
+        box.setOrientation(LinearLayout.VERTICAL)
+        box.setPadding(0, _dp(context, 6), 0, _dp(context, 6))
+        holder = {"dialog": None}
+
+        def make_handler(key):
+            def handle():
+                dialog = holder.get("dialog")
+                if dialog is not None:
+                    try:
+                        dialog.dismiss()
+                    except Exception:
+                        pass
+                on_pick(key)
+            return handle
+
+        for label, key in options:
+            row = TextView(context)
+            row.setText(label)
+            row.setTextSize(15)
+            row.setTextColor(_color(_ACCENT if key == current else _INK))
+            row.setTypeface(Typeface.DEFAULT, Typeface.BOLD if key == current else Typeface.NORMAL)
+            row.setGravity(Gravity.CENTER_VERTICAL)
+            row.setPadding(_dp(context, 22), _dp(context, 11), _dp(context, 22), _dp(context, 11))
+            row.setOnClickListener(_click_class()(make_handler(key)))
+            box.addView(row, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        builder = AlertDialog.Builder(context)
+        builder.setTitle(title)
+        builder.setView(box)
+        holder["dialog"] = builder.show()
+    except Exception as error:
+        _log("dialog choice", error)
+
+
+# ---------------------------------------------------------------- 页面
+
+class _Page:
+    def __init__(self, context):
+        self.context = context
+        self.path = _ROOT if os.path.isdir(_ROOT) else "/"
+        self.entries = []
+        self.selected = []
+        self.mode = "browse"
+        self.search_query = ""
+        self.sort_key = "name"
+        self.sort_asc = True
+        self.show_hidden = False
+        self.loading = False
+        self.searching = False
+        self.truncated = 0
+        self._closed = False
+        self._global_layout_listener = None
+        self._render_items = []
+        self._rendered_total = 0
+        self._render_token = 0
+        self._footer = None
+        self._gen = 0
+        self._rows = {}
+        self._last_back = 0.0
+        self._back_stamp = 0.0
+        self._back_dispatcher = None
+        self._back_callback = None
+        self._search_runnable = _runnable_class()(self._run_search)
+        self._clear_status_runnable = None
+        self._trace_init = True
+        self._build()
+        self.navigate(self.path, keep_scroll=False)
+
+    # ---------------- 视图搭建
+    def _build(self):
+        from android.view import Gravity, View, ViewGroup
+        from android.widget import EditText, HorizontalScrollView, LinearLayout, ScrollView, TextView
+
+        context = self.context
+        match = ViewGroup.LayoutParams.MATCH_PARENT
+        wrap = ViewGroup.LayoutParams.WRAP_CONTENT
+        self._match = match
+        self._wrap = wrap
+
+        root = LinearLayout(context)
+        root.setOrientation(LinearLayout.VERTICAL)
+        root.setBackgroundColor(_color(_PAGE_BG))
+        root.setLayoutParams(ViewGroup.LayoutParams(match, match))
+        self.root = root
+
+        # 顶部标题栏
+        bar = LinearLayout(context)
+        bar.setOrientation(LinearLayout.HORIZONTAL)
+        bar.setGravity(Gravity.CENTER_VERTICAL)
+        bar.setBackgroundColor(_color(_BAR_BG))
+        bar.setPadding(_dp(context, 8), 0, _dp(context, 6), 0)
+        root.addView(bar, LinearLayout.LayoutParams(match, _dp(context, 48)))
+
+        self.back = self._icon_button("←", 20)
+        self.back.setOnClickListener(_click_class()(self.go_back))
+        bar.addView(self.back, LinearLayout.LayoutParams(_dp(context, 34), _dp(context, 34)))
+
+        self.title = TextView(context)
+        self.title.setTextSize(15)
+        self.title.setTextColor(_color(_INK))
+        self.title.setSingleLine(True)
+        self.title.setEllipsize(_ellipsize_middle())
+        self.title.setPadding(_dp(context, 10), 0, 0, 0)
+        bar.addView(self.title, LinearLayout.LayoutParams(0, wrap, 1.0))
+
+        self.bookmark_btn = self._icon_button("★", 17)
+        self.bookmark_btn.setOnClickListener(_click_class()(self.bookmarks_dialog))
+        self.bookmark_btn.setOnLongClickListener(_long_click_class()(self._add_current_bookmark_click))
+        bar.addView(self.bookmark_btn, LinearLayout.LayoutParams(_dp(context, 34), _dp(context, 34)))
+
+        self.home = self._icon_button("⌂", 18)
+        self.home.setOnClickListener(_click_class()(
+            lambda: self.navigate(_ROOT if os.path.isdir(_ROOT) else "/")))
+        bar.addView(self.home, LinearLayout.LayoutParams(_dp(context, 34), _dp(context, 34)))
+
+        self.search_btn = self._icon_button("⌕", 19)
+        self.search_btn.setOnClickListener(_click_class()(self.enter_search))
+        bar.addView(self.search_btn, LinearLayout.LayoutParams(_dp(context, 34), _dp(context, 34)))
+
+        self.sort_btn = self._icon_button("⇅", 17)
+        self.sort_btn.setOnClickListener(_click_class()(self.sort_dialog))
+        bar.addView(self.sort_btn, LinearLayout.LayoutParams(_dp(context, 34), _dp(context, 34)))
+
+        # 面包屑
+        self.crumb_scroll = HorizontalScrollView(context)
+        self.crumb_scroll.setHorizontalScrollBarEnabled(False)
+        self.crumb_scroll.setBackgroundColor(_color(_BAR_BG))
+        self.crumbs = LinearLayout(context)
+        self.crumbs.setOrientation(LinearLayout.HORIZONTAL)
+        self.crumbs.setGravity(Gravity.CENTER_VERTICAL)
+        self.crumbs.setPadding(_dp(context, 12), 0, _dp(context, 12), 0)
+        self.crumb_scroll.addView(self.crumbs, ViewGroup.LayoutParams(wrap, match))
+        root.addView(self.crumb_scroll, LinearLayout.LayoutParams(match, _dp(context, 28)))
+
+        # 搜索栏
+        self.search_bar = LinearLayout(context)
+        self.search_bar.setOrientation(LinearLayout.HORIZONTAL)
+        self.search_bar.setGravity(Gravity.CENTER_VERTICAL)
+        self.search_bar.setBackgroundColor(_color(_BAR_BG))
+        self.search_bar.setPadding(_dp(context, 12), _dp(context, 4), _dp(context, 8), _dp(context, 4))
+        self.search_bar.setVisibility(View.GONE)
+        self.search_edit = EditText(context)
+        self.search_edit.setHint("搜索当前目录（含子目录）…")
+        self.search_edit.setTextSize(14)
+        self.search_edit.setTextColor(_color(_INK))
+        self.search_edit.setSingleLine(True)
+        self.search_edit.setBackground(_rounded(context, _SOFT, 9))
+        self.search_edit.setPadding(_dp(context, 12), _dp(context, 6), _dp(context, 12), _dp(context, 6))
+        self.search_edit.addTextChangedListener(_watcher_class()(self._on_search_text))
+        self.search_bar.addView(self.search_edit, LinearLayout.LayoutParams(0, _dp(context, 36), 1.0))
+        self.search_close = self._icon_button("✕", 15)
+        self.search_close.setOnClickListener(_click_class()(self.exit_search))
+        self.search_bar.addView(self.search_close, LinearLayout.LayoutParams(_dp(context, 34), _dp(context, 34)))
+        root.addView(self.search_bar, LinearLayout.LayoutParams(match, _dp(context, 44)))
+
+        divider = View(context)
+        divider.setBackgroundColor(_color(_LINE))
+        root.addView(divider, LinearLayout.LayoutParams(match, 1))
+
+        # 文件列表
+        self.scroll = ScrollView(context)
+        self.scroll.setFillViewport(True)
+        self.list_box = LinearLayout(context)
+        self.list_box.setOrientation(LinearLayout.VERTICAL)
+        self.list_box.setBackgroundColor(_color(_BAR_BG))
+        self.scroll.addView(self.list_box, ViewGroup.LayoutParams(match, wrap))
+        root.addView(self.scroll, LinearLayout.LayoutParams(match, 0, 1.0))
+
+        # 状态栏（操作结果提示）
+        self.status = TextView(context)
+        self.status.setTextSize(11)
+        self.status.setTextColor(_color(_MUTED))
+        self.status.setPadding(_dp(context, 12), _dp(context, 3), _dp(context, 12), _dp(context, 3))
+        self.status.setVisibility(View.GONE)
+        root.addView(self.status, LinearLayout.LayoutParams(match, wrap))
+
+        line = View(context)
+        line.setBackgroundColor(_color(_LINE))
+        root.addView(line, LinearLayout.LayoutParams(match, 1))
+
+        # 底部操作栏
+        bottom = LinearLayout(context)
+        bottom.setOrientation(LinearLayout.HORIZONTAL)
+        bottom.setGravity(Gravity.CENTER_VERTICAL)
+        bottom.setBackgroundColor(_color(_BAR_BG))
+        bottom.setPadding(_dp(context, 6), 0, _dp(context, 6), 0)
+        root.addView(bottom, LinearLayout.LayoutParams(match, _dp(context, 46)))
+        self.bottom = bottom
+
+        self.normal_box = LinearLayout(context)
+        self.normal_box.setOrientation(LinearLayout.HORIZONTAL)
+        self.normal_box.setGravity(Gravity.CENTER_VERTICAL)
+        bottom.addView(self.normal_box, LinearLayout.LayoutParams(0, match, 1.0))
+
+        self.btn_new = self._bar_button("＋ 新建")
+        self.btn_new.setOnClickListener(_click_class()(self.new_folder))
+        self.normal_box.addView(self.btn_new, LinearLayout.LayoutParams(0, match, 1.0))
+
+        self.btn_paste = self._bar_button("粘贴")
+        self.btn_paste.setOnClickListener(_click_class()(self.paste))
+        self.normal_box.addView(self.btn_paste, LinearLayout.LayoutParams(0, match, 1.0))
+
+        self.btn_all = self._bar_button("全选")
+        self.btn_all.setOnClickListener(_click_class()(self.select_all))
+        self.normal_box.addView(self.btn_all, LinearLayout.LayoutParams(0, match, 1.0))
+
+        self.btn_refresh = self._bar_button("刷新")
+        self.btn_refresh.setOnClickListener(_click_class()(lambda: self.navigate(self.path)))
+        self.normal_box.addView(self.btn_refresh, LinearLayout.LayoutParams(0, match, 1.0))
+
+        self.select_box = LinearLayout(context)
+        self.select_box.setOrientation(LinearLayout.HORIZONTAL)
+        self.select_box.setGravity(Gravity.CENTER_VERTICAL)
+        self.select_box.setVisibility(View.GONE)
+        bottom.addView(self.select_box, LinearLayout.LayoutParams(0, match, 1.0))
+
+        self.sel_count = self._bar_button("已选 0")
+        self.sel_count.setTextColor(_color(_ACCENT))
+        self.select_box.addView(self.sel_count, LinearLayout.LayoutParams(0, match, 1.25))
+
+        for label, handler in (("复制", self.do_copy), ("移动", self.do_move),
+                               ("删除", self.do_delete), ("改名", self.do_rename),
+                               ("分享", self.do_share), ("取消", self.clear_selection)):
+            button = self._bar_button(label)
+            button.setOnClickListener(_click_class()(handler))
+            self.select_box.addView(button, LinearLayout.LayoutParams(0, match, 1.0))
+
+    def _icon_button(self, text, size):
+        from android.view import Gravity
+        from android.widget import TextView
+        from android.graphics import Typeface
+
+        button = TextView(self.context)
+        button.setText(text)
+        button.setTextSize(size)
+        button.setTextColor(_color(_INK))
+        button.setTypeface(Typeface.DEFAULT)
+        button.setGravity(Gravity.CENTER)
+        button.setBackground(_rounded(self.context, _SOFT, 16))
+        return button
+
+    def _bar_button(self, text):
+        from android.view import Gravity
+        from android.widget import TextView
+
+        button = TextView(self.context)
+        button.setText(text)
+        button.setTextSize(12)
+        button.setTextColor(_color(_INK))
+        button.setGravity(Gravity.CENTER)
+        button.setSingleLine(True)
+        button.setClickable(True)
+        return button
+
+    # ---------------- 导航与加载
+    def navigate(self, path, keep_scroll=False):
+        if self._closed:
+            return
+        path = _norm(path)
+        if not path:
+            return
+        if not os.path.isdir(path):
+            self.set_status("目录不存在：%s" % path)
+            return
+        self._gen += 1
+        gen = self._gen
+        self.path = path
+        self.mode = "browse"
+        self.selected = []
+        self.searching = False
+        self._last_back = 0.0
+        self._hide_search()
+        self._sync_title()
+        self._sync_breadcrumb()
+        self._apply_bottom()
+        self.loading = True
+        self.entries = []
+        self._render(keep_scroll)
+
+        def work():
+            try:
+                items = _sorted(_scan(path, self.show_hidden), self.sort_key, self.sort_asc)
+                error = None
+            except Exception as exc:
+                items = []
+                error = exc
+            self._apply_load(gen, items, error, keep_scroll)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _apply_load(self, gen, items, error, keep_scroll):
+        def apply():
+            if gen != self._gen or self._closed:
+                return
+            self.loading = False
+            if error is not None:
+                self.set_status("无法读取目录：%s" % error)
+                self.entries = []
+            else:
+                self.entries = items
+            self._render(keep_scroll)
+            self._sync_title()
+        _post(apply)
+
+    def reload(self):
+        self.navigate(self.path, keep_scroll=True)
+
+    def go_back(self):
+        self.handle_back()
+
+    def handle_back(self):
+        """返回：多选先取消多选；搜索态先退出搜索；非顶级目录逐级向上；顶级目录双击才退出。"""
+        now = time.time()
+        if now - self._back_stamp < 0.15:  # 按键回调和系统回调可能同时到达，去重
+            return True
+        self._back_stamp = now
+        if self.selected:
+            self.clear_selection()
+            return True
+        if self.mode == "search":
+            self.exit_search()
+            return True
+        if self.path in ("/", "", _ROOT):
+            now = time.time()
+            if now - self._last_back <= 2.0:
+                self.context.finish()
+            else:
+                self._last_back = now
+                self.set_status("已到顶级目录，再按一次返回退出")
+                _toast(self.context, "再按一次返回退出")
+            return True
+        self.navigate(_parent(self.path))
+        return True
+
+    # ---------------- 渲染
+    def _render(self, keep_scroll=False):
+        if self._closed:
+            return
+        from android.view import ViewGroup
+        from android.widget import LinearLayout
+
+        match = self._match
+        wrap = self._wrap
+        self._rows = {}
+        self._render_token += 1
+        self._rendered_total = 0
+        self._render_items = []
+        self._footer = None
+        self.list_box.removeAllViews()
+
+        if self.loading:
+            self.list_box.addView(self._hint("读取中…"), LinearLayout.LayoutParams(match, wrap))
+            return
+
+        if self.mode == "search" and not self.entries:
+            if self.searching:
+                text = "搜索中…"
+            elif not self.search_query:
+                text = "输入关键词开始搜索"
+            else:
+                text = "没有匹配项"
+            self.list_box.addView(self._hint(text), LinearLayout.LayoutParams(match, wrap))
+            return
+
+        if not self.entries:
+            self.list_box.addView(self._hint("空目录"), LinearLayout.LayoutParams(match, wrap))
+            return
+
+        self._render_items = self.entries[:_MAX_RENDER]
+        self.truncated = max(0, len(self.entries) - len(self._render_items))
+        self._render_chunk(self._render_token)
+
+        if keep_scroll:
+            def restore():
+                try:
+                    self.scroll.scrollTo(0, self._saved_scroll)
+                except Exception:
+                    pass
+            self.scroll.post(_runnable_class()(restore))
+        else:
+            self._saved_scroll = 0
+            self.scroll.post(_runnable_class()(lambda: self.scroll.scrollTo(0, 0)))
+
+    def _render_chunk(self, token):
+        """分块建行：每行几十毫秒的 JNI 开销，一次建 300 行会卡住主线程十几秒。"""
+        if self._closed or token != self._render_token:
+            return
+        from android.widget import LinearLayout
+
+        items = self._render_items
+        start = self._rendered_total
+        end = min(start + _RENDER_CHUNK, len(items))
+        if start >= end:
+            self._sync_footer()
+            return
+        self._remove_footer()
+        for item in items[start:end]:
+            self.list_box.addView(self._row(item), LinearLayout.LayoutParams(self._match, self._wrap))
+        self._rendered_total = end
+        if end < len(items):
+            _post(lambda: self._render_chunk(token))
+        else:
+            self._sync_footer()
+
+    def _remove_footer(self):
+        if self._footer is None:
+            return
+        try:
+            self.list_box.removeView(self._footer)
+        except Exception:
+            pass
+        self._footer = None
+
+    def _sync_footer(self):
+        if self._closed:
+            return
+        self._remove_footer()
+        view = None
+        if self.truncated:
+            view = self._hint("仅显示前 %d 项，点此展开更多（还有 %d 项）" % (self._rendered_total, self.truncated))
+            view.setTextColor(_color(_ACCENT))
+            view.setOnClickListener(_click_class()(self._show_more))
+        elif self.mode == "search" and self.searching:
+            view = self._hint("搜索中… 已找到 %d 项" % len(self.entries))
+            view.setTextColor(_color(_ACCENT))
+        if view is not None:
+            from android.widget import LinearLayout
+            self.list_box.addView(view, LinearLayout.LayoutParams(self._match, self._wrap))
+            self._footer = view
+
+    def _append_search(self):
+        """搜索流式结果只追加新行，避免每次刷新重建整张列表。"""
+        if self._closed:
+            return
+        shown = self.entries[:_MAX_RENDER]
+        self.truncated = max(0, len(self.entries) - len(shown))
+        if not shown or not self._render_items or len(shown) < self._rendered_total:
+            self._render(keep_scroll=True)
+            return
+        self._remove_footer()
+        self._render_items = shown
+        self._render_chunk(self._render_token)
+        if self._rendered_total >= len(shown):
+            self._sync_footer()
+
+    def _show_more(self):
+        global _MAX_RENDER
+        _MAX_RENDER += 300
+        self._render(keep_scroll=True)
+
+    def _hint(self, text):
+        from android.view import Gravity
+        from android.widget import TextView
+
+        hint = TextView(self.context)
+        hint.setText(text)
+        hint.setTextSize(12)
+        hint.setTextColor(_color(_MUTED))
+        hint.setGravity(Gravity.CENTER)
+        hint.setPadding(_dp(self.context, 12), _dp(self.context, 18),
+                        _dp(self.context, 12), _dp(self.context, 18))
+        return hint
+
+    def _row(self, item):
+        from android.graphics import Typeface
+        from android.view import Gravity, View, ViewGroup
+        from android.widget import LinearLayout, TextView
+
+        context = self.context
+        match = self._match
+        wrap = self._wrap
+        selected = item["path"] in self.selected
+
+        row = LinearLayout(context)
+        row.setOrientation(LinearLayout.HORIZONTAL)
+        row.setGravity(Gravity.CENTER_VERTICAL)
+        row.setPadding(_dp(context, 12), 0, _dp(context, 8), 0)
+        row.setBackgroundColor(_color(_SELECT_BG if selected else _BAR_BG))
+        row.setOnClickListener(_click_class()(lambda: self._on_item_click(item)))
+        row.setOnLongClickListener(_long_click_class()(lambda: self._on_item_long(item)))
+
+        badge = TextView(context)
+        badge.setText(_badge_text(item))
+        badge.setTextSize(9)
+        badge.setTextColor(_color("#FFFFFF"))
+        badge.setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+        badge.setGravity(Gravity.CENTER)
+        badge.setBackground(_rounded(context, _badge_color(item), 8))
+        row.addView(badge, LinearLayout.LayoutParams(_dp(context, 34), _dp(context, 34)))
+
+        column = LinearLayout(context)
+        column.setOrientation(LinearLayout.VERTICAL)
+        column.setPadding(_dp(context, 10), 0, 0, 0)
+
+        name = TextView(context)
+        name.setText(item["name"])
+        name.setTextSize(14)
+        name.setTextColor(_color(_INK))
+        name.setSingleLine(True)
+        name.setEllipsize(_ellipsize_middle())
+        column.addView(name, LinearLayout.LayoutParams(match, wrap))
+
+        meta = TextView(context)
+        meta.setText(self._meta_text(item))
+        meta.setTextSize(10)
+        meta.setTextColor(_color(_MUTED))
+        meta.setSingleLine(True)
+        meta.setEllipsize(_ellipsize_end())
+        meta.setPadding(0, _dp(context, 1), 0, 0)
+        column.addView(meta, LinearLayout.LayoutParams(match, wrap))
+
+        row.addView(column, LinearLayout.LayoutParams(0, wrap, 1.0))
+
+        trail = TextView(context)
+        trail.setText("✓" if selected else ("›" if item["dir"] else ""))
+        trail.setTextSize(15)
+        trail.setTextColor(_color(_ACCENT if selected else _MUTED))
+        trail.setGravity(Gravity.CENTER)
+        row.addView(trail, LinearLayout.LayoutParams(_dp(context, 18), wrap))
+
+        wrapper = LinearLayout(context)
+        wrapper.setOrientation(LinearLayout.VERTICAL)
+        wrapper.addView(row, LinearLayout.LayoutParams(match, _dp(context, 46)))
+        line = View(context)
+        line.setBackgroundColor(_color(_LINE))
+        wrapper.addView(line, LinearLayout.LayoutParams(match, 1))
+        self._rows[item["path"]] = (row, trail, item)
+        return wrapper
+
+    def _meta_text(self, item):
+        stamp = _fmt_time(item.get("mtime"))
+        if item.get("dir"):
+            head = "文件夹"
+        else:
+            head = _fmt_size(item.get("size"))
+        if self.mode == "search":
+            parent = _friendly(os.path.dirname(item["path"]))
+            return "%s · %s · %s" % (head, stamp, parent) if stamp else "%s · %s" % (head, parent)
+        return "%s · %s" % (head, stamp) if stamp else head
+
+    # ---------------- 标题 / 面包屑 / 底栏
+    def _sync_title(self):
+        try:
+            if self.mode == "search":
+                suffix = " · 搜索中…" if self.searching else ""
+                self.title.setText("搜索：%s · %d 项%s" % (self.search_query, len(self.entries), suffix))
+            else:
+                self.title.setText("%s · %d 项" % (_friendly(self.path), len(self.entries)))
+        except Exception as error:
+            _log("sync title", error)
+
+    def _sync_breadcrumb(self):
+        from android.view import Gravity
+        from android.widget import LinearLayout, TextView
+
+        self.crumbs.removeAllViews()
+        if self.mode == "search":
+            return
+        for index, (label, target) in enumerate(_crumbs(self.path)):
+            if index:
+                sep = TextView(self.context)
+                sep.setText("/")
+                sep.setTextSize(10)
+                sep.setTextColor(_color(_MUTED))
+                sep.setPadding(_dp(self.context, 3), 0, _dp(self.context, 3), 0)
+                self.crumbs.addView(sep, LinearLayout.LayoutParams(
+                    self._wrap, self._match))
+            chip = TextView(self.context)
+            chip.setText(label)
+            chip.setTextSize(11)
+            chip.setTextColor(_color(_ACCENT if target is not None else _MUTED))
+            chip.setGravity(Gravity.CENTER_VERTICAL)
+            chip.setSingleLine(True)
+            if target is not None:
+                chip.setOnClickListener(_click_class()(
+                    lambda path=target: self.navigate(path)))
+            self.crumbs.addView(chip, LinearLayout.LayoutParams(self._wrap, self._match))
+
+    def _apply_bottom(self):
+        from android.view import View
+
+        selecting = bool(self.selected)
+        self.normal_box.setVisibility(View.GONE if selecting else View.VISIBLE)
+        self.select_box.setVisibility(View.VISIBLE if selecting else View.GONE)
+        if selecting:
+            self.sel_count.setText("已选 %d" % len(self.selected))
+        with _CLIP_LOCK:
+            ready = bool(_CLIP.get("paths"))
+        self.btn_paste.setTextColor(_color(_INK if ready else "#B9C0C8"))
+
+    def set_status(self, text):
+        from android.view import View
+
+        try:
+            self.status.setText(str(text or ""))
+            self.status.setVisibility(View.VISIBLE if text else View.GONE)
+            handler = _handler()
+            if self._clear_status_runnable is not None:
+                handler.removeCallbacks(self._clear_status_runnable)
+            self._clear_status_runnable = _runnable_class()(self._clear_status)
+            handler.postDelayed(self._clear_status_runnable, 3200)
+        except Exception as error:
+            _log("set status", error)
+
+    def _clear_status(self):
+        from android.view import View
+        try:
+            self.status.setVisibility(View.GONE)
+        except Exception:
+            pass
+
+    # ---------------- 条目交互
+    def _on_key(self, _view, key_code, event):
+        """返回键：顶层根视图持有焦点时先收到；消费掉避免 Activity 自行退出。"""
+        from android.view import KeyEvent
+
+        if int(key_code) != int(KeyEvent.KEYCODE_BACK):
+            return False
+        if int(event.getAction()) == int(KeyEvent.ACTION_DOWN):
+            self.handle_back()
+        return True
+
+    def _on_item_click(self, item):
+        if self.selected:
+            self._toggle(item)
+        elif item.get("dir"):
+            self.navigate(item["path"])
+        else:
+            self.open_file(item["path"])
+
+    def _on_item_long(self, item):
+        self._toggle(item)
+        return True
+
+    def _toggle(self, item):
+        path = item["path"]
+        if path in self.selected:
+            self.selected.remove(path)
+        else:
+            self.selected.append(path)
+        ref = self._rows.get(path)
+        if ref is not None:
+            row, trail, _item = ref
+            chosen = path in self.selected
+            row.setBackgroundColor(_color(_SELECT_BG if chosen else _BAR_BG))
+            trail.setText("✓" if chosen else ("›" if item.get("dir") else ""))
+            trail.setTextColor(_color(_ACCENT if chosen else _MUTED))
+        self._apply_bottom()
+
+    def clear_selection(self):
+        self.selected = []
+        self._render(keep_scroll=True)
+        self._apply_bottom()
+
+    def select_all(self):
+        self.selected = [item["path"] for item in self.entries]
+        self._render(keep_scroll=True)
+        self._apply_bottom()
+
+    # ---------------- 打开 / 分享
+    def open_file(self, path):
+        try:
+            from android.content import Intent
+            from android.net import Uri
+            from java.io import File
+
+            if not os.path.isfile(path):
+                self.set_status("文件不存在")
+                return
+            _relax_file_uri()
+            intent = Intent(Intent.ACTION_VIEW)
+            intent.setDataAndType(Uri.fromFile(File(path)), _mime_of(path))
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            intent.addFlags(0x00000001)  # FLAG_GRANT_READ_URI_PERMISSION
+            self.context.startActivity(Intent.createChooser(intent, "打开方式"))
+        except Exception as error:
+            _log("open file", error)
+            self.set_status("没有可打开该文件的应用")
+
+    def do_share(self):
+        paths = [path for path in self.selected if os.path.isfile(path)]
+        if not paths:
+            self.set_status("只支持分享文件")
+            return
+        try:
+            from android.content import Intent
+            from android.net import Uri
+            from java.io import File
+            from java.util import ArrayList
+
+            _relax_file_uri()
+            uris = ArrayList()
+            for path in paths:
+                uris.add(Uri.fromFile(File(path)))
+            if len(paths) == 1:
+                intent = Intent(Intent.ACTION_SEND)
+                intent.putExtra(Intent.EXTRA_STREAM, uris.get(0))
+            else:
+                intent = Intent(Intent.ACTION_SEND_MULTIPLE)
+                intent.putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            intent.setType(_mime_of(paths[0]) if len(paths) == 1 else "*/*")
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            intent.addFlags(0x00000001)
+            self.context.startActivity(Intent.createChooser(intent, "分享"))
+        except Exception as error:
+            _log("share", error)
+            self.set_status("分享失败：%s" % error)
+
+    # ---------------- 复制 / 移动 / 粘贴
+    def do_copy(self):
+        self._set_clip("copy")
+
+    def do_move(self):
+        self._set_clip("move")
+
+    def _set_clip(self, mode):
+        if not self.selected:
+            return
+        with _CLIP_LOCK:
+            _CLIP["mode"] = mode
+            _CLIP["paths"] = list(self.selected)
+        count = len(self.selected)
+        self.selected = []
+        self._render(keep_scroll=True)
+        self._apply_bottom()
+        self.set_status("已%s %d 项，进入目标目录后点“粘贴”" % ("复制" if mode == "copy" else "剪切", count))
+
+    def paste(self):
+        with _CLIP_LOCK:
+            mode = _CLIP.get("mode")
+            paths = list(_CLIP.get("paths") or [])
+        if not paths:
+            self.set_status("剪贴板为空：先长按选择并点复制/移动")
+            return
+        target_dir = self.path
+        self.set_status("处理中…")
+
+        def work():
+            done = 0
+            failed = []
+            for src in paths:
+                try:
+                    if not os.path.exists(src):
+                        failed.append(os.path.basename(src) + "（源已不存在）")
+                        continue
+                    if os.path.isdir(src) and (target_dir == src or target_dir.startswith(src + os.sep)):
+                        failed.append(os.path.basename(src) + "（不能粘贴到自身）")
+                        continue
+                    dest = _unique_dest(os.path.join(target_dir, os.path.basename(src)))
+                    if mode == "move":
+                        shutil.move(src, dest)
+                    else:
+                        _copy_any(src, dest)
+                    done += 1
+                except Exception as error:
+                    failed.append("%s（%s）" % (os.path.basename(src), error))
+            with _CLIP_LOCK:
+                if mode == "move" and not failed:
+                    _CLIP["mode"] = None
+                    _CLIP["paths"] = []
+            def apply():
+                self.set_status("已%s %d 项" % ("移动" if mode == "move" else "复制", done)
+                                + ("，失败 %d 项：%s" % (len(failed), "；".join(failed[:2])) if failed else ""))
+                self.reload()
+            _post(apply)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---------------- 删除 / 改名 / 新建
+    def do_delete(self):
+        if not self.selected:
+            return
+        count = len(self.selected)
+        _dialog_confirm(self.context, "删除", "确定删除 %d 项？删除后不可恢复。" % count,
+                        self._delete_selected, "删除")
+
+    def _delete_selected(self):
+        paths = list(self.selected)
+        self.set_status("正在删除…")
+
+        def work():
+            done = 0
+            failed = []
+            for path in paths:
+                try:
+                    _remove_any(path)
+                    done += 1
+                except Exception as error:
+                    failed.append("%s（%s）" % (os.path.basename(path), error))
+            def apply():
+                self.selected = []
+                self._apply_bottom()
+                self.set_status("已删除 %d 项" % done
+                                + ("，失败 %d 项：%s" % (len(failed), "；".join(failed[:2])) if failed else ""))
+                self.reload()
+            _post(apply)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def do_rename(self):
+        if len(self.selected) != 1:
+            self.set_status("改名需要且只能选择 1 项")
+            return
+        path = self.selected[0]
+        _dialog_input(self.context, "重命名", os.path.basename(path),
+                      lambda name: self._rename(path, name))
+
+    def _rename(self, path, name):
+        if not name:
+            return
+        if "/" in name:
+            self.set_status("名称不能包含 /")
+            return
+        target = os.path.join(os.path.dirname(path), name)
+        if target == path:
+            return
+        try:
+            if os.path.exists(target):
+                self.set_status("同名文件已存在")
+                return
+            os.rename(path, target)
+            self.selected = []
+            self._apply_bottom()
+            self.set_status("已重命名为 %s" % name)
+            self.reload()
+        except Exception as error:
+            _log("rename", error)
+            self.set_status("重命名失败：%s" % error)
+
+    def new_folder(self):
+        _dialog_input(self.context, "新建文件夹",time.strftime('%Y-%m-%d'),
+                      lambda name: self._make_dir(name))
+
+    def _make_dir(self, name):
+        if not name:
+            return
+        if "/" in name:
+            self.set_status("名称不能包含 /")
+            return
+        target = os.path.join(self.path, name)
+        try:
+            os.makedirs(target)
+            self.set_status("已创建 %s" % name)
+            self.reload()
+        except FileExistsError:
+            self.set_status("同名文件夹/文件已存在")
+        except Exception as error:
+            _log("make dir", error)
+            self.set_status("新建失败：%s" % error)
+
+    # ---------------- 书签
+    def _add_current_bookmark_click(self):
+        self._add_current_bookmark()
+        return True
+
+    def _add_current_bookmark(self):
+        try:
+            bookmarks = _load_bookmarks(self.context)
+            path = self.path
+            if any(item.get("path") == path for item in bookmarks):
+                self.set_status("当前目录已在书签中")
+                return
+            bookmarks.append({"name": _friendly(path), "path": path})
+            _save_bookmarks(self.context, bookmarks)
+            self.set_status("已收藏：%s" % _friendly(path))
+        except Exception as error:
+            _log("add bookmark", error)
+
+    def _remove_bookmark(self, path):
+        try:
+            bookmarks = [item for item in _load_bookmarks(self.context)
+                         if item.get("path") != path]
+            _save_bookmarks(self.context, bookmarks)
+            self.set_status("已移除书签")
+        except Exception as error:
+            _log("remove bookmark", error)
+
+    def _confirm_remove_bookmark(self, path, label=None):
+        _dialog_confirm(self.context, "移除书签",
+                        "确定移除“%s”？" % (label or _friendly(path)),
+                        lambda: self._remove_bookmark(path), "移除")
+
+    def bookmarks_dialog(self):
+        """书签面板：点击跳转，长按移除，顶部可收藏当前目录。"""
+        from android.app import AlertDialog
+        from android.view import Gravity, ViewGroup
+        from android.widget import LinearLayout, TextView
+
+        context = self.context
+        match = ViewGroup.LayoutParams.MATCH_PARENT
+        wrap = ViewGroup.LayoutParams.WRAP_CONTENT
+        bookmarks = _load_bookmarks(context)
+        paths = [item.get("path") for item in bookmarks]
+        holder = {"dialog": None}
+
+        def close():
+            dialog = holder.get("dialog")
+            if dialog is not None:
+                try:
+                    dialog.dismiss()
+                except Exception:
+                    pass
+
+        box = LinearLayout(context)
+        box.setOrientation(LinearLayout.VERTICAL)
+        box.setPadding(0, _dp(context, 6), 0, _dp(context, 6))
+
+        if self.path not in paths:
+            add = TextView(context)
+            add.setText("＋ 收藏当前目录：%s" % _friendly(self.path))
+            add.setTextSize(13)
+            add.setTextColor(_color(_ACCENT))
+            add.setPadding(_dp(context, 22), _dp(context, 10), _dp(context, 22), _dp(context, 10))
+            add.setOnClickListener(_click_class()(lambda: (close(), self._add_current_bookmark())))
+            box.addView(add, LinearLayout.LayoutParams(match, wrap))
+
+        if not bookmarks:
+            empty = TextView(context)
+            empty.setText("还没有书签：长按顶部 ★ 可收藏当前目录")
+            empty.setTextSize(12)
+            empty.setTextColor(_color(_MUTED))
+            empty.setPadding(_dp(context, 22), _dp(context, 12), _dp(context, 22), _dp(context, 12))
+            box.addView(empty, LinearLayout.LayoutParams(match, wrap))
+
+        for item in bookmarks:
+            row = LinearLayout(context)
+            row.setOrientation(LinearLayout.HORIZONTAL)
+            row.setGravity(Gravity.CENTER_VERTICAL)
+            row.setPadding(_dp(context, 22), _dp(context, 8), _dp(context, 22), _dp(context, 8))
+
+            column = LinearLayout(context)
+            column.setOrientation(LinearLayout.VERTICAL)
+            name = TextView(context)
+            name.setText(str(item.get("name") or _friendly(item.get("path"))))
+            name.setTextSize(15)
+            name.setTextColor(_color(_INK))
+            name.setSingleLine(True)
+            column.addView(name, LinearLayout.LayoutParams(match, wrap))
+            where = TextView(context)
+            where.setText(str(item.get("path") or ""))
+            where.setTextSize(10)
+            where.setTextColor(_color(_MUTED))
+            where.setSingleLine(True)
+            where.setEllipsize(_ellipsize_middle())
+            column.addView(where, LinearLayout.LayoutParams(match, wrap))
+            row.addView(column, LinearLayout.LayoutParams(0, wrap, 1.0))
+
+            target = item.get("path")
+            label = item.get("name")
+            row.setOnClickListener(_click_class()(lambda path=target: (close(), self.navigate(path))))
+            row.setOnLongClickListener(_long_click_class()(
+                lambda path=target, name=label: (close(), self._confirm_remove_bookmark(path, name))))
+            box.addView(row, LinearLayout.LayoutParams(match, wrap))
+
+        builder = AlertDialog.Builder(context)
+        builder.setTitle("书签")
+        builder.setView(box)
+        builder.setNegativeButton("关闭", None)
+        holder["dialog"] = builder.show()
+
+    # ---------------- 排序
+    def sort_dialog(self):
+        options = [("名称 %s" % ("↑" if self.sort_asc else "↓") if self.sort_key == "name" else "名称", "name"),
+                   ("大小 %s" % ("↑" if self.sort_asc else "↓") if self.sort_key == "size" else "大小", "size"),
+                   ("修改时间 %s" % ("↑" if self.sort_asc else "↓") if self.sort_key == "time" else "修改时间", "time"),
+                   ("类型 %s" % ("↑" if self.sort_asc else "↓") if self.sort_key == "type" else "类型", "type"),
+                   ("显示隐藏文件：%s" % ("开" if self.show_hidden else "关"), "hidden")]
+
+        def pick(key):
+            if key == "hidden":
+                self.show_hidden = not self.show_hidden
+            elif key == self.sort_key:
+                self.sort_asc = not self.sort_asc
+            else:
+                self.sort_key = key
+                self.sort_asc = True
+            self.reload()
+
+        _dialog_choice(self.context, "排序与显示", options, self.sort_key, pick)
+
+    # ---------------- 搜索
+    def enter_search(self):
+        from android.view import View
+
+        self.mode = "search"
+        self.crumb_scroll.setVisibility(View.GONE)
+        self.search_bar.setVisibility(View.VISIBLE)
+        self.entries = []
+        self.selected = []
+        self._apply_bottom()
+        self._render()
+        self._sync_title()
+        self.search_edit.requestFocus()
+
+    def exit_search(self):
+        self.search_query = ""
+        try:
+            self.search_edit.setText("")
+        except Exception:
+            pass
+        self.navigate(self.path)
+        try:
+            from android.view.inputmethod import InputMethodManager
+            from android.content import Context
+            manager = self.context.getSystemService(Context.INPUT_METHOD_SERVICE)
+            manager.hideSoftInputFromWindow(self.search_edit.getWindowToken(), 0)
+        except Exception as error:
+            _log("hide ime", error)
+        try:
+            self.root.requestFocus()
+        except Exception:
+            pass
+
+    def _hide_search(self):
+        from android.view import View
+
+        try:
+            self.search_edit.setText("")
+        except Exception:
+            pass
+        self.search_query = ""
+        self.searching = False
+        self.crumb_scroll.setVisibility(View.VISIBLE)
+        self.search_bar.setVisibility(View.GONE)
+        try:
+            self.root.requestFocus()
+        except Exception:
+            pass
+
+    def _on_search_text(self, text):
+        self.search_query = str(text or "").strip()
+        handler = _handler()
+        handler.removeCallbacks(self._search_runnable)
+        if not self.search_query:
+            self.searching = False
+            self.entries = []
+            self._render()
+            self._sync_title()
+            return
+        handler.postDelayed(self._search_runnable, 350)
+
+    def _run_search(self):
+        query = self.search_query.lower()
+        if not query:
+            return
+        base = self.path
+        show_hidden = self.show_hidden
+        self._gen += 1
+        gen = self._gen
+        self.loading = True
+        self.searching = True
+        self.entries = []
+        self._render()
+        self._sync_title()
+
+        def work():
+            results = []
+            visited = 0
+            last_flush = [0.0]
+            lock = threading.Lock()
+
+            def flush(done=False):
+                now = time.time()
+                if not done and now - last_flush[0] < 0.3:
+                    return
+                last_flush[0] = now
+                with lock:
+                    snapshot = list(results)
+                self._apply_search(gen, snapshot, done)
+
+            folders = [base]
+            cursor = 0
+            deadline = time.time() + 30.0
+            error = None
+            try:
+                while cursor < len(folders) and len(results) < _SEARCH_LIMIT and visited < _SEARCH_VISIT:
+                    if self._closed or time.time() > deadline:
+                        break
+                    folder = folders[cursor]
+                    cursor += 1
+                    try:
+                        entries = os.scandir(folder)
+                    except OSError:
+                        continue
+                    with entries:
+                        for item in entries:
+                            visited += 1
+                            if visited > _SEARCH_VISIT or len(results) >= _SEARCH_LIMIT:
+                                break
+                            if self._closed or time.time() > deadline:
+                                break
+                            name = item.name
+                            if not show_hidden and name.startswith("."):
+                                continue
+                            try:
+                                is_dir = bool(item.is_dir(follow_symlinks=False))
+                            except OSError:
+                                is_dir = False
+                            if is_dir:
+                                folders.append(item.path)
+                            if query not in name.lower():
+                                continue
+                            size = 0
+                            mtime = 0
+                            try:
+                                info = item.stat(follow_symlinks=False)
+                                size = int(info.st_size)
+                                mtime = int(info.st_mtime * 1000)
+                            except OSError:
+                                pass
+                            with lock:
+                                results.append({"name": name, "path": item.path,
+                                                "dir": is_dir, "size": size, "mtime": mtime})
+                            if len(results) % 10 == 0:
+                                flush()
+                    flush()
+            except Exception as exc:
+                error = exc
+            flush(True)
+            if (visited >= _SEARCH_VISIT or len(results) >= _SEARCH_LIMIT) and not self._closed:
+                _post(lambda: self.set_status("搜索已达扫描上限，结果可能不全"))
+            if error is not None:
+                self._apply_search(gen, [], True, str(error))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _apply_search(self, gen, results, done=False, error=None):
+        """搜索流式渲染：每找到一批就刷新，不等全部扫完。"""
+        def apply():
+            if gen != self._gen or self._closed:
+                return
+            self.loading = False
+            self.searching = not done
+            self.entries = results
+            if error:
+                self.set_status("搜索出错：%s" % error)
+            if self.mode == "search":
+                self._append_search()
+            else:
+                self._render(keep_scroll=True)
+            self._sync_title()
+        _post(apply)
+
+    def dispose(self):
+        self._closed = True
+        try:
+            if self._back_dispatcher is not None and self._back_callback is not None:
+                self._back_dispatcher.unregisterOnBackInvokedCallback(self._back_callback)
+        except Exception as error:
+            _log("unregister back", error)
+        self._back_dispatcher = None
+        self._back_callback = None
+        try:
+            handler = _handler()
+            handler.removeCallbacks(self._search_runnable)
+            if self._clear_status_runnable is not None:
+                handler.removeCallbacks(self._clear_status_runnable)
+        except Exception as error:
+            _log("dispose", error)
+
+
+def _ellipsize_middle():
+    from android.text import TextUtils
+    return TextUtils.TruncateAt.MIDDLE
+
+
+def _ellipsize_end():
+    from android.text import TextUtils
+    return TextUtils.TruncateAt.END
+
+
+# ---------------------------------------------------------------- 对外入口
+
+def build_view(context):
+    """FeedbackActivity.onCreate 主线程调用：只建 View，目录扫描走后台线程。"""
+    page = _Page(context)
+    _trace("build 1: page ready")
+    _ACTIVE.clear()
+    _ACTIVE["page"] = page
+    _install_back_handler(context, page)
+    _trace("build 2: key handler")
+    _install_back_invoked(page, context)
+    _trace("build 3: back invoked")
+    _install_fullscreen(page, context)
+    _trace("build 4: fullscreen")
+    return page.root
+
+
+def release_page(context=None):
+    """Activity 销毁时解绑活跃页面，避免后台任务写进已销毁的 View。"""
+    page = _ACTIVE.pop("page", None)
+    if page is not None:
+        page.dispose()
+
+
+def close_page():
+    """RPC：让当前反馈页自行退出（热更新 reload 前先调，避免与后台线程竞态）。"""
+    page = _ACTIVE.get("page")
+    if page is None:
+        return {"ok": False}
+    page._closed = True
+    _post(page.context.finish)
+    return {"ok": True}
+
+
+def init(files_dir=None):
+    """兼容 app.py 的 feature_feedback.init 调用习惯；本模块无需初始化。"""
+    return True
+
+
+def on_activity_result(context, request_code, result_code, data):
+    """本页不使用系统选文件回调。"""
+    return None
+
+
+# ---------------------------------------------------------------- RPC 入口
+
+def _rpc(payload):
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def file_list(path=None, show_hidden=False):
+    """RPC：列出目录，返回名称/大小/时间。"""
+    try:
+        target = _norm(path) or _ROOT
+        items = _sorted(_scan(target, bool(show_hidden)), "name", True)
+        return _rpc({"ok": True, "path": target, "count": len(items), "entries": items})
+    except Exception as error:
+        return _rpc({"ok": False, "error": str(error)})
+
+
+def state():
+    """RPC：当前页面状态。"""
+    page = _ACTIVE.get("page")
+    if page is None:
+        return _rpc({"ok": True, "open": False})
+    return _rpc({"ok": True, "open": True, "path": page.path, "mode": page.mode,
+                 "count": len(page.entries), "loading": page.loading,
+                 "selected": list(page.selected), "sort": [page.sort_key, page.sort_asc],
+                 "show_hidden": page.show_hidden, "query": page.search_query})
+
+
+def navigate(path):
+    """RPC：让当前页面跳到指定目录。"""
+    page = _ACTIVE.get("page")
+    if page is None:
+        return _rpc({"ok": False, "error": "page_not_open"})
+    _post(lambda: page.navigate(path))
+    return _rpc({"ok": True, "path": _norm(path)})
+
+
+def sort_by(key="name", asc=None):
+    """RPC：设置排序字段/方向（key: name/size/time/type）。"""
+    page = _ACTIVE.get("page")
+    if page is None:
+        return _rpc({"ok": False, "error": "page_not_open"})
+    key = str(key or "name")
+    if key not in ("name", "size", "time", "type"):
+        return _rpc({"ok": False, "error": "bad_key"})
+    _post(lambda: (setattr(page, "sort_key", key),
+                   setattr(page, "sort_asc", page.sort_asc if asc is None else bool(asc)),
+                   page.reload()))
+    return _rpc({"ok": True, "key": key})
+
+
+def set_hidden(flag=True):
+    page = _ACTIVE.get("page")
+    if page is None:
+        return _rpc({"ok": False, "error": "page_not_open"})
+    _post(lambda: (setattr(page, "show_hidden", bool(flag)), page.reload()))
+    return _rpc({"ok": True, "show_hidden": bool(flag)})
+
+
+def search(query, path=None):
+    """RPC：在当前页目录（或指定目录）递归搜索文件名。"""
+    page = _ACTIVE.get("page")
+    if page is None:
+        return _rpc({"ok": False, "error": "page_not_open"})
+    text = str(query or "").strip()
+    if not text:
+        return _rpc({"ok": False, "error": "empty_query"})
+
+    def kick():
+        page.enter_search()
+        page.search_edit.setText(text)
+    _post(kick)
+    return _rpc({"ok": True, "query": text})
+
+
+def make_dir(name, parent=None):
+    """RPC：新建文件夹（默认当前目录）。"""
+    try:
+        folder = _norm(parent) or (_ACTIVE["page"].path if _ACTIVE.get("page") else _ROOT)
+        name = str(name or "").strip()
+        if not name or "/" in name:
+            return _rpc({"ok": False, "error": "bad_name"})
+        target = os.path.join(folder, name)
+        os.makedirs(target)
+        _refresh_page()
+        return _rpc({"ok": True, "path": target})
+    except Exception as error:
+        return _rpc({"ok": False, "error": str(error)})
+
+
+def rename(path, new_name):
+    """RPC：重命名单个文件/目录。"""
+    try:
+        source = _norm(path)
+        name = str(new_name or "").strip()
+        if not source or not name or "/" in name:
+            return _rpc({"ok": False, "error": "bad_args"})
+        target = os.path.join(os.path.dirname(source), name)
+        if os.path.exists(target):
+            return _rpc({"ok": False, "error": "target_exists"})
+        os.rename(source, target)
+        _refresh_page()
+        return _rpc({"ok": True, "path": target})
+    except Exception as error:
+        return _rpc({"ok": False, "error": str(error)})
+
+
+def delete(paths):
+    """RPC：删除一组路径；拒绝删除根级目录。"""
+    try:
+        targets = _as_paths(paths)
+        for path in targets:
+            if path in ("/", "/storage", "/storage/emulated", _ROOT):
+                return _rpc({"ok": False, "error": "refuse_root", "path": path})
+        done = []
+        failed = []
+        for path in targets:
+            try:
+                _remove_any(path)
+                done.append(path)
+            except Exception as error:
+                failed.append({"path": path, "error": str(error)})
+        _refresh_page()
+        return _rpc({"ok": not failed, "done": done, "failed": failed})
+    except Exception as error:
+        return _rpc({"ok": False, "error": str(error)})
+
+
+def copy(paths):
+    """RPC：把路径放入复制剪贴板（页面内点粘贴或调 paste 生效）。"""
+    targets = _as_paths(paths)
+    with _CLIP_LOCK:
+        _CLIP["mode"] = "copy"
+        _CLIP["paths"] = targets
+    return _rpc({"ok": True, "mode": "copy", "paths": targets})
+
+
+def move(paths):
+    targets = _as_paths(paths)
+    with _CLIP_LOCK:
+        _CLIP["mode"] = "move"
+        _CLIP["paths"] = targets
+    return _rpc({"ok": True, "mode": "move", "paths": targets})
+
+
+def paste(target_dir=None):
+    """RPC：把剪贴板内容粘贴到当前目录或指定目录。"""
+    try:
+        with _CLIP_LOCK:
+            mode = _CLIP.get("mode")
+            sources = list(_CLIP.get("paths") or [])
+        if not sources:
+            return _rpc({"ok": False, "error": "empty_clipboard"})
+        page = _ACTIVE.get("page")
+        folder = _norm(target_dir) or (page.path if page else _ROOT)
+        done = []
+        failed = []
+        for source in sources:
+            try:
+                if not os.path.exists(source):
+                    failed.append({"path": source, "error": "missing"})
+                    continue
+                if os.path.isdir(source) and (folder == source or folder.startswith(source + os.sep)):
+                    failed.append({"path": source, "error": "into_itself"})
+                    continue
+                dest = _unique_dest(os.path.join(folder, os.path.basename(source)))
+                if mode == "move":
+                    shutil.move(source, dest)
+                else:
+                    _copy_any(source, dest)
+                done.append(dest)
+            except Exception as error:
+                failed.append({"path": source, "error": str(error)})
+        with _CLIP_LOCK:
+            if mode == "move" and not failed:
+                _CLIP["mode"] = None
+                _CLIP["paths"] = []
+        _refresh_page()
+        return _rpc({"ok": not failed, "mode": mode, "done": done, "failed": failed})
+    except Exception as error:
+        return _rpc({"ok": False, "error": str(error)})
+
+
+def open_file(path):
+    """RPC：用系统应用打开文件（等价点击列表里的文件）。"""
+    page = _ACTIVE.get("page")
+    target = _norm(path)
+    if page is not None:
+        _post(lambda: page.open_file(target))
+        return _rpc({"ok": True, "posted": True, "path": target})
+    return _rpc({"ok": False, "error": "page_not_open"})
+
+
+def bookmarks():
+    """RPC：列出书签。"""
+    page = _ACTIVE.get("page")
+    context = page.context if page is not None else None
+    if context is None:
+        return _rpc({"ok": False, "error": "page_not_open"})
+    return _rpc({"ok": True, "bookmarks": _load_bookmarks(context)})
+
+
+def add_bookmark(path=None, name=None):
+    """RPC：收藏指定目录（默认当前目录）。"""
+    page = _ACTIVE.get("page")
+    context = page.context if page is not None else None
+    if context is None:
+        return _rpc({"ok": False, "error": "page_not_open"})
+    target = _norm(path) if path else page.path
+    items = _load_bookmarks(context)
+    if any(item.get("path") == target for item in items):
+        return _rpc({"ok": True, "exists": True, "bookmarks": items})
+    items.append({"name": str(name or _friendly(target)), "path": target})
+    _save_bookmarks(context, items)
+    return _rpc({"ok": True, "bookmarks": items})
+
+
+def remove_bookmark(path):
+    """RPC：移除指定路径的书签。"""
+    page = _ACTIVE.get("page")
+    context = page.context if page is not None else None
+    target = _norm(path)
+    if context is None or not target:
+        return _rpc({"ok": False, "error": "page_not_open"})
+    items = [item for item in _load_bookmarks(context) if item.get("path") != target]
+    _save_bookmarks(context, items)
+    return _rpc({"ok": True, "bookmarks": items})
+
+
+def _as_paths(paths):
+    if isinstance(paths, str):
+        items = [part for part in paths.replace("\n", "|").split("|") if part.strip()]
+    elif isinstance(paths, (list, tuple, set)):
+        items = [str(part) for part in paths]
+    else:
+        items = []
+    return [_norm(part) for part in items if _norm(part)]
+
+
+def _refresh_page():
+    page = _ACTIVE.get("page")
+    if page is not None:
+        _post(page.reload)

@@ -52,6 +52,11 @@ if [[ ! -x "/usr/bin/python${PYTHON_VERSION}" ]]; then
         exit 1
     fi
 fi
+# v3 签名块声明的 minSdk 必须与应用实际 minSdk 一致，直接从 Gradle 配置读取；
+# 读不到时退回 24（与 apk_sign.py 的默认值保持一致）。
+MIN_SDK="$(sed -n 's/^[[:space:]]*minSdk[[:space:]]*=[[:space:]]*\([0-9]\+\).*/\1/p' "$PROJECT_DIR/app/build.gradle.kts" 2>/dev/null | head -n 1)"
+MIN_SDK="${MIN_SDK:-24}"
+
 OUT_DIR="${OUT_DIR:-$PROJECT_DIR/out}"
 
 GRADLE_USER_HOME="$WORKSPACE_DIR/.gradle"
@@ -619,7 +624,7 @@ PY
 
 
 # 2) 清理旧产物，确保输出是这个 secexp 对应的新包
-find "$OUT_DIR" -maxdepth 1 -type f -name "${APK_BASENAME}-*.apk" -delete 2>/dev/null || true
+find "$OUT_DIR" -maxdepth 1 -type f -name "${APK_BASENAME}-*.apk*" -delete 2>/dev/null || true
 
 # 3) 先清理并编译 debug APK，确保同一输入输出一致。
 rm -rf "$PROJECT_DIR/app/build/outputs/apk/debug" "$PROJECT_DIR/out/debug-secexp"
@@ -720,139 +725,37 @@ else:
     print(f"[pip] 已更新 APK pip 锁: {lock_path}")
 PY
 
-# 5) 先把 ZIP 元数据归一化，消除时间戳和文件顺序造成的差异，再签名
+# 5) 先把 ZIP 元数据归一化，消除时间戳和文件顺序造成的差异，再对齐并签名。
 #    Chaquopy 的 imy 内嵌 .pyc，头部带源码 mtime（等于构建时刻），不归一
 #    app.imy/requirements-*.imy 永远对不上；改完 imy 必须同步 build.json 的 sha1。
 REPACKED_APK="$PROJECT_DIR/app/build/outputs/apk/debug/repacked-${VERSION_CODE}-${BUILD_ABIS}.apk"
-python3 - "$APK_PATH" "$REPACKED_APK" <<'PY'
-import hashlib
-import io
-import json
-import struct
-import sys
-import zipfile
-from pathlib import Path
-
-src = Path(sys.argv[1])
-dst = Path(sys.argv[2])
-
-
-def normalize_pyc(raw):
-    """pyc 头归一：magic(4) + flags(4) + mtime(4) + source_size(4)。
-
-    flags bit0=1 表示 hash-based pyc（尾部是源哈希），改写会破坏校验，保持原样；
-    timestamp-based 只把 mtime 置 0，source_size 保留。
-    """
-    if len(raw) < 16:
-        return raw
-    flags = struct.unpack("<I", raw[4:8])[0]
-    if flags & 1:
-        return raw
-    return raw[:8] + b"\x00\x00\x00\x00" + raw[12:]
-
-
-def repack_imy(raw):
-    """imy 是标准 zip：条目排序 + 固定时间戳，内部 pyc 的 mtime 归零。"""
-    with zipfile.ZipFile(io.BytesIO(raw)) as zin:
-        members = sorted(zin.infolist(), key=lambda info: info.filename)
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w") as zout:
-            for info in members:
-                data = zin.read(info.filename)
-                if info.filename.endswith(".pyc"):
-                    data = normalize_pyc(data)
-                new_info = zipfile.ZipInfo(info.filename, (1980, 1, 1, 0, 0, 0))
-                new_info.compress_type = info.compress_type
-                new_info.create_system = 3
-                new_info.external_attr = info.external_attr
-                new_info.internal_attr = info.internal_attr
-                new_info.extra = b""
-                new_info.comment = b""
-                zout.writestr(new_info, data)
-        return buffer.getvalue()
-
-
-with zipfile.ZipFile(src, 'r') as zin:
-    members = sorted(zin.infolist(), key=lambda i: i.filename)
-    contents = {info.filename: zin.read(info.filename) for info in members}
-
-imy_names = [name for name in contents
-             if name.startswith("assets/chaquopy/") and name.endswith(".imy")]
-for name in imy_names:
-    try:
-        contents[name] = repack_imy(contents[name])
-    except Exception as error:
-        print(f"警告: 归一化 {name} 失败，保留原样: {error}", file=sys.stderr)
-
-# build.json 记录每个 imy 的 sha1，imy 字节变了必须同步，否则 Chaquopy 运行期校验失败。
-build_json_name = "assets/chaquopy/build.json"
-if imy_names and build_json_name in contents:
-    try:
-        metadata = json.loads(contents[build_json_name].decode("utf-8"))
-        assets_map = metadata.setdefault("assets", {})
-        for name in imy_names:
-            assets_map[Path(name).name] = hashlib.sha1(contents[name]).hexdigest()
-        contents[build_json_name] = json.dumps(metadata, indent=4).encode("utf-8")
-    except Exception as error:
-        print(f"警告: 同步 build.json 失败，保留原样: {error}", file=sys.stderr)
-
-with zipfile.ZipFile(dst, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zout:
-    for info in members:
-        data = contents[info.filename]
-        new_info = zipfile.ZipInfo(info.filename)
-        new_info.compress_type = info.compress_type
-        new_info.date_time = (1980, 1, 1, 0, 0, 0)
-        new_info.extra = b''
-        new_info.comment = b''
-        new_info.create_system = 3
-        new_info.external_attr = info.external_attr
-        new_info.internal_attr = info.internal_attr
-        zout.writestr(new_info, data)
-PY
+python3 "$PROJECT_DIR/scripts/apk/apk_pack.py" "$APK_PATH" "$REPACKED_APK"
 rm -f "$APK_PATH"
 APK_PATH="$REPACKED_APK"
 
-# 5b) zipalign：上面的 Python 重打包只保留压缩方式、不保证对齐，
-#     Android 11+（targetSdk>=30）要求 resources.arsc 等 STORED 条目 4 字节对齐，
-#     否则安装会失败（如 -124 Failed parse during installPackageLI）。
-#     zipalign 会改字节，必须在 apk_sign.py 签名之前执行；输入输出固定，仍可复现。
-ZIPALIGN_BIN="$(find "$ANDROID_HOME_DEFAULT/build-tools" -maxdepth 2 -type f -name zipalign -print 2>/dev/null | sort -V | tail -n 1)"
-if [[ -z "$ZIPALIGN_BIN" || ! -x "$ZIPALIGN_BIN" ]]; then
-    echo "错误: 未找到可执行的 zipalign，SDK 路径: $ANDROID_HOME_DEFAULT" >&2
-    exit 1
-fi
-ALIGNED_APK="$PROJECT_DIR/app/build/outputs/apk/debug/aligned-${VERSION_CODE}-${BUILD_ABIS}.apk"
-"$ZIPALIGN_BIN" -f -p 4 "$APK_PATH" "$ALIGNED_APK"
-rm -f "$APK_PATH"
-APK_PATH="$ALIGNED_APK"
-"$ZIPALIGN_BIN" -c -p 4 "$APK_PATH"
-
-# 6) 使用 apk_sign.py 通过 secexp 确定性生成签名密钥并签名。
+# 6) 对齐 + 签名 + 导出一步完成：zipalign 必须在写入签名块之前，这个顺序已经
+#    钉在 scripts/apk/apk_sign.py --align 内部，不再由脚本拼多个中间文件。
+#    --out 直接落最终交付路径：内部先写 .tmp，apksigner verify 通过后才原子改名，
+#    失败不会在 out/ 留下未验签的成品，也省掉一次整包拷贝。
 #    构建时间与 git 短哈希由签名脚本写入签名块内的自定义 pair（不在 v2/v3 摘要范围），
-#    改这两个字段不改变签名值，也不进 dex；同一份源码跨 commit 构建时 dex 完全一致。
+#    改这两个字段不改变签名值，也不进 dex；同一份源码跳 commit 构建时 dex 完全一致。
 #    BUILD_TIME_VALUE 可固定时间（可重复性测试），缺省取当前构建机本地时间。
 SIGN_TIME_ARGS=()
 if [[ -n "${BUILD_TIME_VALUE:-}" ]]; then
   SIGN_TIME_ARGS+=(--build-time "$BUILD_TIME_VALUE")
 fi
 GIT_HASH_VALUE="$(git -C "$PROJECT_DIR" rev-parse --short HEAD 2>/dev/null || printf 'unknown')"
-python3 "$PROJECT_DIR/apk_sign.py" "$APK_PATH" \
+OUT_APK="$OUT_DIR/${APK_BASENAME}-${VERSION_CODE}-${BUILD_ABIS}.apk"
+python3 "$PROJECT_DIR/scripts/apk/apk_sign.py" "$APK_PATH" \
+  --out "$OUT_APK" \
+  --align \
   --mode secexp \
   --secexp "$SECEXP" \
   --sdk "$ANDROID_HOME_DEFAULT" \
+  --min-sdk "$MIN_SDK" \
   --git-hash "$GIT_HASH_VALUE" \
   "${SIGN_TIME_ARGS[@]}"
-
-SIGNED_APK="${APK_PATH%.apk}-signed.apk"
-if [[ ! -f "$SIGNED_APK" ]]; then
-    echo "错误: 签名后 APK 未生成：$SIGNED_APK" >&2
-    exit 1
-fi
-
-# 7) 再复制一份到导出目录，方便直接取用，并保留到全局缓存目录用于真实文件对比
-OUT_APK="$OUT_DIR/${APK_BASENAME}-${VERSION_CODE}-${BUILD_ABIS}.apk"
-cp -f "$SIGNED_APK" "$OUT_APK"
-rm -f "$SIGNED_APK" "$APK_PATH"
+rm -f "$APK_PATH"
 
 echo
 echo "SECEXP=$SECEXP"

@@ -475,7 +475,8 @@ def make_keystore(
     }
 
 
-def find_apksigner(sdk_path: str | None = None) -> Path:
+def find_build_tool(name: str, sdk_path: str | None = None) -> Path:
+    """在 SDK 的 build-tools 里取版本号最大的同名可执行文件。"""
     sdk = sdk_path or os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
     if not sdk:
         raise FileNotFoundError(
@@ -485,17 +486,37 @@ def find_apksigner(sdk_path: str | None = None) -> Path:
     candidates = []
     if build_tools_dir.is_dir():
         candidates = [
-            path / "apksigner"
+            path / name
             for path in build_tools_dir.iterdir()
-            if path.is_dir() and (path / "apksigner").is_file()
+            if path.is_dir() and (path / name).is_file()
         ]
     candidates.sort(
         key=lambda path: tuple(int(part) for part in re.findall(r"\d+", path.parent.name)),
         reverse=True,
     )
     if not candidates:
-        raise FileNotFoundError(f"SDK 中未找到 apksigner: {build_tools_dir}")
+        raise FileNotFoundError(f"SDK 中未找到 {name}: {build_tools_dir}")
     return candidates[0]
+
+
+def find_apksigner(sdk_path: str | None = None) -> Path:
+    return find_build_tool("apksigner", sdk_path)
+
+
+def align_apk(apk_path: Path, output_path: Path, sdk_path: str | None = None) -> Path:
+    """zipalign 4 字节对齐并校验。
+
+    Android 11+（targetSdk>=30）要求 resources.arsc 等 STORED 条目 4 字节对齐，
+    否则安装会失败（如 -124 Failed parse during installPackageLI）。zipalign 会改字节，
+    必须发生在写入签名块之前。
+    """
+    zipalign = find_build_tool("zipalign", sdk_path)
+    subprocess.run(
+        [str(zipalign), "-f", "-p", "4", str(apk_path), str(output_path)],
+        check=True,
+    )
+    subprocess.run([str(zipalign), "-c", "-p", "4", str(output_path)], check=True)
+    return output_path
 
 
 def signed_path(apk_path: Path) -> Path:
@@ -699,7 +720,6 @@ def sign_apk_deterministic(
     # 写回：条目区 + 签名块 + 中央目录 + EOCD（CD 偏移加上块长度）
     struct.pack_into("<I", eocd, 16, cd_off + len(block))
     output_path.write_bytes(entries + block + central_dir + eocd)
-    print(f"签名成功: {output_path.resolve()}")
     return output_path
 
 
@@ -772,6 +792,17 @@ def parse_args() -> argparse.Namespace:
         help="写入签名块内的 git 短哈希（不参与 dex，缺省为空）",
     )
     parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="签名输出路径；缺省为同目录 -signed.apk",
+    )
+    parser.add_argument(
+        "--align",
+        action="store_true",
+        help="签名前先用 zipalign 4 字节对齐（需 --sdk 或 ANDROID_HOME）",
+    )
+    parser.add_argument(
         "--test-deterministic",
         action="store_true",
         help="验证同一 key + message 的确定性 ECDSA 输出是否完全一致",
@@ -823,18 +854,38 @@ def main() -> int:
     print_cert_fingerprints(Path(keystore["cert_path"]))
     cert_der = Path(keystore["cert_path"]).read_bytes()
 
-    output_path = signed_path(args.apk)
-    sign_apk_deterministic(
-        args.apk,
-        private_key,
-        cert_der,
-        output_path,
-        min_sdk=args.min_sdk,
-        build_time=args.build_time,
-        git_hash=args.git_hash,
-    )
-    if not verify_with_apksigner(output_path, args.sdk):
-        return 1
+    output_path = args.out or signed_path(args.apk)
+    if output_path.resolve() == args.apk.resolve():
+        raise SystemExit("错误: 输出路径不能与输入 APK 相同")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # 先写临时文件，apksigner verify 通过后才原子改名：失败时目标路径不会
+    # 出现未验签的半成品，也不需要调用方再 cp 一次。
+    write_path = output_path.with_name(output_path.name + ".tmp")
+    aligned_path = None
+    sign_input = args.apk
+    try:
+        if args.align:
+            aligned_path = output_path.with_name(output_path.name + ".aligned.tmp")
+            align_apk(args.apk, aligned_path, args.sdk)
+            sign_input = aligned_path
+        sign_apk_deterministic(
+            sign_input,
+            private_key,
+            cert_der,
+            write_path,
+            min_sdk=args.min_sdk,
+            build_time=args.build_time,
+            git_hash=args.git_hash,
+        )
+        if not verify_with_apksigner(write_path, args.sdk):
+            return 1
+        os.replace(write_path, output_path)
+    finally:
+        write_path.unlink(missing_ok=True)
+        if aligned_path is not None:
+            aligned_path.unlink(missing_ok=True)
+    print(f"签名成功: {output_path}")
     return 0
 
 
