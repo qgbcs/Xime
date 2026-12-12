@@ -23,6 +23,7 @@ import re
 import threading
 import time
 
+import xime_audio_src as audio_src
 import xime_record
 import xime_voice_task as vt
 
@@ -75,6 +76,11 @@ _ST = {
     "last_error": "",
     "last_start_try": 0.0,
     "last_fg_log": 0.0,
+    "device_audio": 0,
+    "drop_device": True,
+    "gate": True,
+    "mic_gated": False,
+    "last_src": {},
 }
 
 _KEEP = re.compile(u"[^0-9A-Za-z\u4e00-\u9fff]+")
@@ -214,15 +220,62 @@ def _safe_name(text, limit=40):
     return s or ""
 
 
-def _target_dir(category, when):
+def _target_dir(category, when, device=False):
     day = time.strftime("%Y-%m-%d", time.localtime(when))
-    return os.path.join(BASE, day, category)
+    base = os.path.join(BASE, day, "device") if device else os.path.join(BASE, day)
+    return os.path.join(base, category)
 
 
-def _finalize(stage_path, text, when):
-    """把一个有声段识别后按 日期/类别 归档，文件名带识别文字。"""
+def _add_src_log(dst, text, category, info, device):
+    """每个归档段写一行声源上下文（_log/audio_src.jsonl），便于事后筛选复核。"""
+    try:
+        row = {"ts": round(time.time(), 3), "file": dst, "category": category,
+               "device": bool(device), "text": str(text or "")[:60]}
+        for k in ("tag", "music_ratio", "players_max", "samples", "apps", "apps_label", "t0", "t1"):
+            if k in info:
+                row[k] = info[k]
+        if not os.path.isdir(LOGDIR):
+            os.makedirs(LOGDIR)
+        with open(os.path.join(LOGDIR, "audio_src.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _drop_count(info):
+    """设备外放段丢弃后的记账 + 旁车日志（不写录音文件、不跑识别）。"""
+    with _LOCK:
+        _ST["device_audio"] += 1
+        _ST["finalized"] += 1
+        _ST["last_src"] = {"tag": "device", "music_ratio": info.get("music_ratio"),
+                           "apps": info.get("apps", [])[:4],
+                           "t0": info.get("t0"), "t1": info.get("t1")}
+    _add_src_log("", "", "device_dropped", info, True)
+    _log("丢弃设备外放段（累计 %d 段）" % int(_ST.get("device_audio") or 0))
+
+
+def _finalize(stage_path, text, when, srcinfo=None):
+    """把一个有声段识别后按 日期/类别 归档，文件名带识别文字。
+
+    srcinfo 是 xime_audio_src.classify() 的结果：tag=device 表示该段窗口内手机
+    自己在放媒体音（抖音/快手等），单独落到 <日期>/device/ 下便于剔除。
+    """
+    info = srcinfo or {}
+    is_device = info.get("tag") == "device"
+    if is_device and _ST.get("drop_device"):
+        try:
+            os.remove(stage_path)
+        except Exception:
+            pass
+        with _LOCK:
+            _ST["device_audio"] += 1
+            _ST["last_src"] = {"tag": "device", "music_ratio": info.get("music_ratio"),
+                               "apps": info.get("apps", [])[:4], "t0": info.get("t0"),
+                               "t1": info.get("t1")}
+        _log("丢弃设备外放段 %s" % os.path.basename(stage_path))
+        return ""
     category = "speech" if text else "unclear"
-    outdir = _target_dir(category, when)
+    outdir = _target_dir(category, when, device=is_device)
     try:
         if not os.path.isdir(outdir):
             os.makedirs(outdir)
@@ -251,8 +304,14 @@ def _finalize(stage_path, text, when):
     with _LOCK:
         _ST["finalized"] += 1
         _ST[category] += 1
+        if is_device:
+            _ST["device_audio"] += 1
         _ST["last_file"] = dst
         _ST["last_text"] = text
+        _ST["last_src"] = {"tag": info.get("tag"), "music_ratio": info.get("music_ratio"),
+                           "apps": info.get("apps", [])[:4], "t0": info.get("t0"),
+                           "t1": info.get("t1")}
+    _add_src_log(dst, text, category, info, is_device)
     try:
         _add_used(os.path.getsize(dst))
     except Exception:
@@ -313,6 +372,10 @@ def _start_recording(why):
         _ST["started_at"] = time.time()
         gen = _ST["gen"]
     _log("开始录音（%s）预算剩余 %.2fGB" % (why, max(0.0, left) / 1024.0 ** 3))
+    try:
+        audio_src.start()  # 声源感知：只降级，绝不影响录音
+    except Exception:
+        pass
     t = threading.Thread(target=_worker, args=(gen,), name="longrec", daemon=True)
     t.start()
     _write_state()
@@ -329,6 +392,10 @@ def _stop_recording(why, keep_service=False):
     except Exception:
         pass
     try:
+        audio_src.stop()
+    except Exception:
+        pass
+    try:
         from java import jclass
         jclass("com.kingzcheung.xime.service.AsrStream").release()
     except Exception:
@@ -337,6 +404,8 @@ def _stop_recording(why, keep_service=False):
         was = _ST["recording"]
         _ST["recording"] = False
         _ST["gen"] += 1
+        _ST["mic_gated"] = False
+        _GATE.update({"gated": False, "music_since": 0.0, "quiet_since": 0.0})
     if was:
         _log("停止录音（%s）" % why)
     _write_state()
@@ -359,11 +428,26 @@ def _worker(gen):
             with _LOCK:
                 _ST["segments"] += 1
             when = time.time()
+            info = {"tag": "unknown"}
             try:
-                if os.path.exists(lf):
+                dur = audio_src.duration_of(lf)
+                t1 = min(when, os.path.getmtime(lf)) if os.path.exists(lf) else when
+                info = audio_src.classify(t1 - dur - 0.5, t1)
+            except Exception:
+                pass
+            try:
+                if os.path.exists(lf) and info.get("tag") == "device" \
+                        and _ST.get("drop_device"):
+                    try:
+                        os.remove(lf)
+                    except Exception:
+                        pass
+                    _drop_count(info)
+                elif os.path.exists(lf):
                     text = vt.transcribe_file(lf, keep_alive=True).strip()
-                    _finalize(lf, text, when)
-                    _log("段 %s → %s" % (os.path.basename(lf), text[:40] or "(未识别)"))
+                    _finalize(lf, text, when, info)
+                    _log("段 %s → %s%s" % (os.path.basename(lf), text[:40] or "(未识别)",
+                                          " [设备外放]" if info.get("tag") == "device" else ""))
             except Exception as exc:
                 with _LOCK:
                     _ST["errors"] += 1
@@ -376,6 +460,65 @@ def _worker(gen):
             _stop_recording("budget")
             return
         time.sleep(0.3)
+
+
+# ============================ 外放门控 ============================
+
+GATE_S = 3.0       # 外放持续 3s → 暂停采集
+UNGATE_S = 6.0     # 安静持续 6s → 恢复采集
+_GATE = {"gated": False, "music_since": 0.0, "quiet_since": 0.0}
+
+
+def _gate_step():
+    """外放门控单步：音乐起 → pause；安静够久 → resume。任何异常只降级。"""
+    m = audio_src.music_now()
+    now = time.time()
+    with _LOCK:
+        gated = bool(_GATE["gated"])
+    if m is True:
+        _GATE["quiet_since"] = 0.0
+        if gated:
+            return
+        if not _GATE["music_since"]:
+            _GATE["music_since"] = now
+            return
+        if now - _GATE["music_since"] < GATE_S:
+            return
+        try:
+            xime_record.pause()
+        except Exception:
+            pass
+        _GATE["gated"] = True
+        with _LOCK:
+            _ST["mic_gated"] = True
+            _ST["paused"] = "device_audio"
+        _log("检测到设备外放，暂停采集（完全不录）")
+        return
+    if m is None:
+        return
+    _GATE["music_since"] = 0.0
+    if not gated:
+        return
+    if not _GATE["quiet_since"]:
+        _GATE["quiet_since"] = now
+        return
+    if now - _GATE["quiet_since"] < UNGATE_S:
+        return
+    _GATE["gated"] = False
+    _GATE["quiet_since"] = 0.0
+    try:
+        st = xime_record.resume(dir=STAGE, raw=True, **VAD_OPTS)
+        if not st.get("running"):
+            xime_record.start(dir=STAGE, raw=True, **VAD_OPTS)
+    except Exception as exc:
+        with _LOCK:
+            _ST["errors"] += 1
+            _ST["last_error"] = "ungate: %s" % str(exc)[:120]
+    with _LOCK:
+        _ST["mic_gated"] = False
+        if _ST["paused"] == "device_audio":
+            _ST["paused"] = ""
+    _log("设备外放结束，恢复采集")
 
 
 # ============================ 看门狗 ============================
@@ -418,6 +561,15 @@ def _watchdog(gen):
                     if paused_now == "budget_exceeded":
                         _ST["paused"] = ""   # 用户清理了文件，预算重新够用
                 _start_recording("plug")
+        try:
+            with _LOCK:
+                rec_now = _ST["recording"]
+            if rec_now and _ST.get("gate", True):
+                _gate_step()
+        except Exception as exc:
+            with _LOCK:
+                _ST["errors"] += 1
+                _ST["last_error"] = "gate: %s" % str(exc)[:100]
         now = time.time()
         if now - last_state_write >= STATE_WRITE_S:
             last_state_write = now
@@ -521,6 +673,11 @@ def status():
             "speech": _ST["speech"],
             "unclear": _ST["unclear"],
             "errors": _ST["errors"],
+            "device_audio": _ST["device_audio"],
+            "drop_device": bool(_ST.get("drop_device")),
+            "gate": bool(_ST.get("gate", True)),
+            "mic_gated": bool(_ST.get("mic_gated")),
+            "last_src": dict(_ST["last_src"]),
             "last_text": _ST["last_text"],
             "last_file": _ST["last_file"],
             "last_error": _ST["last_error"],
@@ -531,6 +688,11 @@ def status():
                       if k in ("running", "active", "last_db", "files", "last_error")}
     except Exception:
         out["vad"] = {}
+    try:
+        s = audio_src.status()
+        out["src"] = {k: s.get(k) for k in ("running", "samples", "usage", "errors", "tag_counts")}
+    except Exception:
+        out["src"] = {}
     return out
 
 
@@ -538,6 +700,22 @@ def set_budget(gb):
     with _LOCK:
         _ST["budget_bytes"] = max(0, int(float(gb) * 1024 ** 3))
     _log("预算改为 %.2fGB" % float(gb))
+    return status()
+
+
+def set_drop_device(on=True):
+    """设备外放段：True=直接丢弃（省预算），False=单独归档到 <日期>/device/（默认）。"""
+    with _LOCK:
+        _ST["drop_device"] = bool(on)
+    _log("设备外放段：%s" % ("丢弃" if _ST["drop_device"] else "单独归档"))
+    return status()
+
+
+def set_gate(on=True):
+    """外放门控：True=外放期间暂停采集（默认，完全不录）；False=照录但外放段丢弃。"""
+    with _LOCK:
+        _ST["gate"] = bool(on)
+    _log("外放门控：%s" % ("外放时暂停采集" if on else "关闭"))
     return status()
 
 
