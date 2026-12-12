@@ -1,5 +1,6 @@
 package com.kingzcheung.xime.ui.keyboard
 
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -43,13 +44,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kingzcheung.xime.ui.feedback.FeedbackActivity
 import com.kingzcheung.xime.ui.rpc.UiBadgeHost
 import com.kingzcheung.xime.util.UiOverrides
 import com.kingzcheung.xime.viewmodel.SchemaSwitchUiState
+import org.json.JSONArray
 
 data class MenuItem(
     val icon: Painter? = null,
@@ -147,30 +151,40 @@ fun MenuBar(
         MenuItem(icon = null, label = label, action = { callbacks.onToggleSchemaSwitch?.invoke(sw) }, textIcon = textIcon)
     }
 
-    val menuItems = remember(darkModeIcon, darkModeLabel, state.isFloatingMode, state.schemaSwitches, feedbackVisible, feedbackLabel, feedbackGlyph) {
-        listOf(
-            MenuItem(clipboardIcon, "剪贴板", callbacks.onClipboard),
-            MenuItem(quickSendIcon, "快捷发送", callbacks.onQuickSend),
-            MenuItem(schemaIcon, "输入方案", callbacks.onSchemaList),
-            MenuItem(emojiIcon, "表情", callbacks.onEmoji),
-        ) + listOfNotNull(
-            if (feedbackVisible) {
-                MenuItem(
-                    icon = null,
-                    label = feedbackLabel,
-                    action = callbacks.onFeedback,
-                    textIcon = feedbackGlyph,
-                    badgeTarget = UiOverrides.TARGET_MENU_FEEDBACK,
-                )
-            } else null
-        ) + switchItems + listOf(
-            MenuItem(customizeIcon, "定制工具栏", callbacks.onToolbarCustomize),
-            // 悬浮模式下键盘内容为缩放的浮动卡片，高度不可调节，隐藏该入口
-            if (!state.isFloatingMode) MenuItem(keyboardResizeIcon, "键盘调节", callbacks.onKeyboardResize) else null,
-            MenuItem(darkModeIcon, darkModeLabel, callbacks.onToggleDarkMode),
-            MenuItem(floatingIcon, floatingLabel, floatingAction),
-            MenuItem(deployIcon, "部署方案", callbacks.onReloadConfig),
-        ).filterNotNull()
+    // RPC 槽位：菜单动态项（ime.menu.items#json），可新增项并用 order 指定位置
+    val menuItemsJson = UiOverrides.get(UiOverrides.TARGET_MENU_ITEMS, "json")
+    val hostContext = LocalContext.current
+    val menuItems = remember(
+        darkModeIcon, darkModeLabel, state.isFloatingMode, state.schemaSwitches,
+        feedbackVisible, feedbackLabel, feedbackGlyph, menuItemsJson, hostContext
+    ) {
+        val ordered = mutableListOf<Pair<Float, MenuItem>>()
+        ordered += 0f to MenuItem(clipboardIcon, "剪贴板", callbacks.onClipboard)
+        ordered += 10f to MenuItem(quickSendIcon, "快捷发送", callbacks.onQuickSend)
+        ordered += 20f to MenuItem(schemaIcon, "输入方案", callbacks.onSchemaList)
+        ordered += 30f to MenuItem(emojiIcon, "表情", callbacks.onEmoji)
+        if (feedbackVisible) {
+            ordered += 40f to MenuItem(
+                icon = null,
+                label = feedbackLabel,
+                action = callbacks.onFeedback,
+                textIcon = feedbackGlyph,
+                badgeTarget = UiOverrides.TARGET_MENU_FEEDBACK,
+            )
+        }
+        switchItems.forEachIndexed { index, item ->
+            ordered += (50f + index * 10f) to item
+        }
+        ordered += 900f to MenuItem(customizeIcon, "定制工具栏", callbacks.onToolbarCustomize)
+        // 悬浮模式下键盘内容为缩放的浮动卡片，高度不可调节，隐藏该入口
+        if (!state.isFloatingMode) {
+            ordered += 910f to MenuItem(keyboardResizeIcon, "键盘调节", callbacks.onKeyboardResize)
+        }
+        ordered += 920f to MenuItem(darkModeIcon, darkModeLabel, callbacks.onToggleDarkMode)
+        ordered += 930f to MenuItem(floatingIcon, floatingLabel, floatingAction)
+        ordered += 940f to MenuItem(deployIcon, "部署方案", callbacks.onReloadConfig)
+        ordered += parseDynamicMenuItems(menuItemsJson, callbacks, hostContext)
+        ordered.sortedBy { it.first }.map { it.second }
     }
     Column(
         modifier = modifier
@@ -368,4 +382,51 @@ private fun MenuItemButtonContent(
             maxLines = 1
         )
     }
+}
+
+/**
+ * 解析 RPC 下发的菜单动态项（ime.menu.items#json）。
+ * 元素：{label, icon, module, action, order, visible}
+ * - module 非空：打开该 Python 模块页面（如 feature_filebrowser）
+ * - 否则按 action 触发内置动作（clipboard/quicksend/schema/emoji/settings/customize/reload）
+ * - order 越小越靠前，缺省 45（在「问题反馈」之后、方案开关之前）
+ */
+private fun parseDynamicMenuItems(
+    raw: String?,
+    callbacks: MenuBarCallbacks,
+    context: Context,
+): List<Pair<Float, MenuItem>> {
+    if (raw.isNullOrBlank()) return emptyList()
+    val array = try {
+        JSONArray(raw)
+    } catch (error: Exception) {
+        return emptyList()
+    }
+    val result = mutableListOf<Pair<Float, MenuItem>>()
+    for (index in 0 until array.length()) {
+        val item = array.optJSONObject(index) ?: continue
+        if (!item.optBoolean("visible", true)) continue
+        val label = item.optString("label").trim().takeIf { it.isNotEmpty() } ?: continue
+        val glyph = item.optString("icon").trim().takeIf { it.isNotEmpty() }
+            ?: label.firstOrNull()?.toString() ?: "·"
+        val order = item.optDouble("order", 45.0).toFloat()
+        val module = item.optString("module").trim()
+        val action = item.optString("action").trim()
+        val onClick: () -> Unit = when {
+            module.isNotEmpty() -> ({ FeedbackActivity.start(context, module) })
+            action == "clipboard" -> callbacks.onClipboard
+            action == "quicksend" -> callbacks.onQuickSend
+            action == "schema" -> callbacks.onSchemaList
+            action == "emoji" -> callbacks.onEmoji
+            action == "settings" -> callbacks.onSettings
+            action == "customize" -> callbacks.onToolbarCustomize
+            action == "reload" -> callbacks.onReloadConfig
+            action.startsWith("python:") -> ({
+                FeedbackActivity.start(context, action.removePrefix("python:").trim())
+            })
+            else -> callbacks.onFeedback
+        }
+        result += order to MenuItem(icon = null, label = label, action = onClick, textIcon = glyph)
+    }
+    return result
 }

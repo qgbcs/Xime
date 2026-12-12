@@ -587,6 +587,7 @@ object RpcUiController {
         UiOverrides.TARGET_CANDIDATE_LOGO to setOf("badge", "tint"),
         UiOverrides.TARGET_MENU_FEEDBACK to setOf("badge", "label", "icon", "visible"),
         UiOverrides.TARGET_CLIPBOARD_CLEAR_ALL to setOf("visible"),
+        UiOverrides.TARGET_MENU_ITEMS to setOf("json"),
     )
 
     /** 剪贴板「清空」按钮显隐需要跨进程重启保留，同步写入正式设置。 */
@@ -758,6 +759,12 @@ object RpcUiController {
             }
         }
         "visible" -> if (value == "true" || value == "false") null else "visible_must_be_true_or_false"
+        "json" -> try {
+            JSONArray(value)
+            null
+        } catch (e: org.json.JSONException) {
+            "json_invalid_array"
+        }
         "tint" -> try {
             android.graphics.Color.parseColor(value)
             null

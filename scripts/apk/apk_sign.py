@@ -49,6 +49,10 @@ import sys
 import tempfile
 from pathlib import Path
 
+# 同目录的 pip_lock 提供锁读写与“同主版本复用”合并规则（签名锁与 APK 应用锁共用一套）。
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pip_lock  # noqa: E402  （必须在 sys.path 调整之后导入）
+
 
 SIGN_VENV = Path(os.environ.get("XIME_SIGN_VENV", "/root/.cache/xime-sign-venv"))
 REQUIREMENTS_IN = Path(__file__).with_name("requirements.in")
@@ -157,12 +161,7 @@ def _report_packages(report):
 
 
 def _read_lock():
-    if not LOCK_FILE.is_file():
-        return {}
-    try:
-        return json.loads(LOCK_FILE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    return pip_lock.read_lock(LOCK_FILE)
 
 
 def _tool_version(name):
@@ -209,10 +208,6 @@ def _write_lock(packages, previous):
     )
     print(f"[+] 已更新依赖锁: {LOCK_FILE}")
     return payload
-
-
-def _major(version) -> str:
-    return str(version).split(".")[0]
 
 
 def _install_targets(targets, index_url):
@@ -270,17 +265,7 @@ def ensure_dependencies():
         _pin_tools(lock)
         return
 
-    targets, jumps, added = {}, [], []
-    for name, info in latest.items():
-        old = locked.get(name)
-        if not old:
-            targets[name] = info
-            added.append(name)
-        elif _major(old.get("version", "")) == _major(info["version"]):
-            targets[name] = old
-        else:
-            targets[name] = info
-            jumps.append((name, old.get("version"), info["version"]))
+    targets, added, jumps = pip_lock.merge_packages(locked, latest)
 
     print("[+] 签名依赖: " + ", ".join(
         f"{name}=={info['version']}" for name, info in sorted(targets.items())

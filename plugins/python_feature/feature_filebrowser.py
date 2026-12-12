@@ -1952,6 +1952,50 @@ def navigate(path):
     return _rpc({"ok": True, "path": _norm(path)})
 
 
+def _launch_host(module="feature_filebrowser"):
+    """用 Application context 启动 Python 页面宿主，不依赖 Kotlin 侧新增 RPC。"""
+    try:
+        from android.app import ActivityThread
+        from android.content import Intent
+        from java import jclass
+
+        application = ActivityThread.currentApplication()
+        if application is None:
+            return False
+        host = jclass("com.kingzcheung.xime.ui.feedback.FeedbackActivity")
+        intent = Intent(application, host)
+        intent.addFlags(0x10000000)  # FLAG_ACTIVITY_NEW_TASK
+        intent.putExtra("python_module", module)
+        application.startActivity(intent)
+        return True
+    except Exception as error:
+        _log("launch host", error)
+        return False
+
+
+def open_path(path=None, wait=8.0):
+    """RPC：打开文件浏览页并直接跳到指定目录；页面未开时自动启动宿主 Activity。"""
+    target = _norm(path) or _ROOT
+    page = _ACTIVE.get("page")
+    if page is not None:
+        _post(lambda: page.navigate(target))
+        return _rpc({"ok": True, "path": target, "launched": False})
+    if not _launch_host("feature_filebrowser"):
+        return _rpc({"ok": False, "error": "launch_failed"})
+
+    def waiter():
+        deadline = time.time() + float(wait or 8.0)
+        while time.time() < deadline:
+            time.sleep(0.2)
+            current = _ACTIVE.get("page")
+            if current is not None:
+                _post(lambda: current.navigate(target))
+                return
+
+    threading.Thread(target=waiter, daemon=True).start()
+    return _rpc({"ok": True, "path": target, "launched": True})
+
+
 def sort_by(key="name", asc=None):
     """RPC：设置排序字段/方向（key: name/size/time/type）。"""
     page = _ACTIVE.get("page")

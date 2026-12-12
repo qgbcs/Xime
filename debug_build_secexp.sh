@@ -79,100 +79,14 @@ printf '%s 应用图标文件：%s\n' $VERSION_CODE "$APP_ICON_PATH"
 # 位图会先裁掉透明留白并居中到正方形，避免 Launcher 二次缩放后视觉偏小。
 # 可用 APP_ICON_MODE=legacy|adaptive 强制覆盖 auto。
 # ============================================================
+# 桌面启动图标 + debug 启动前景：统一由 scripts/icon.py 生成（模式判定、裁切、缩放）。
+# 图标属于边缘资源：PIL 缺失或处理失败只降级为复制，不阻断构建。
 ICON_DEBUG_RES="$PROJECT_DIR/app/src/debug/res"
-ICON_MIPMAP_DIR="$ICON_DEBUG_RES/mipmap-xxhdpi"
-ICON_ADAPTIVE_DIR="$ICON_DEBUG_RES/mipmap-anydpi-v26"
-mkdir -p "$ICON_MIPMAP_DIR" "$ICON_ADAPTIVE_DIR"
-
-ICON_MODE="$APP_ICON_MODE"
-if [[ "$ICON_MODE" == "auto" ]]; then
-    ICON_MODE="$(python3 - "$APP_ICON_PATH" <<'PYICONMODE'
-import os, sys
-p = sys.argv[1]
-if os.path.splitext(p)[1].lower() == ".xml":
-    data = open(p, "r", encoding="utf-8", errors="ignore").read()
-    print("adaptive" if "<adaptive-icon" in data else "legacy")
-else:
-    print("legacy")
-PYICONMODE
-)"
-fi
-if [[ "$ICON_MODE" != "legacy" && "$ICON_MODE" != "adaptive" ]]; then
-    echo "错误: APP_ICON_MODE 只能是 auto/legacy/adaptive，当前: $ICON_MODE" >&2
-    exit 1
-fi
-
-# 清掉旧版构建遗留的图标资源，避免同名资源互相覆盖
-rm -f "$ICON_DEBUG_RES/drawable-xxhdpi/app_high_icon.png"
-rmdir "$ICON_DEBUG_RES/drawable-xxhdpi" 2>/dev/null || true
-
-if [[ "$ICON_MODE" == "legacy" ]]; then
-    rm -f "$ICON_ADAPTIVE_DIR/app_launcher_icon.xml" "$ICON_MIPMAP_DIR/app_launcher_icon.xml"
-    python3 - "$APP_ICON_PATH" "$ICON_MIPMAP_DIR/app_launcher_icon.png" <<'PYLEGACY'
-import os, shutil, sys
-from PIL import Image
-
-src, dst = sys.argv[1], sys.argv[2]
-if os.path.splitext(src)[1].lower() == ".xml":
-    shutil.copyfile(src, os.path.join(os.path.dirname(dst), "app_launcher_icon.xml"))
-    sys.exit(0)
-im = Image.open(src).convert("RGBA")
-bbox = im.getchannel("A").getbbox()
-if not bbox:
-    raise SystemExit("错误: 图标内容全透明: " + src)
-if bbox != (0, 0, im.width, im.height):
-    im = im.crop(bbox)
-    side = max(im.width, im.height)
-    canvas = Image.new("RGBA", (side, side), (0, 0, 0, 0))
-    canvas.alpha_composite(im, ((side - im.width) // 2, (side - im.height) // 2))
-    im = canvas
-    im.save(dst, "PNG", optimize=True)
-else:
-    shutil.copyfile(src, dst)
-PYLEGACY
-    if [[ -f "$ICON_MIPMAP_DIR/app_launcher_icon.xml" ]]; then
-        rm -f "$ICON_MIPMAP_DIR/app_launcher_icon.png"
-    fi
-    printf '%s 桌面图标模式: legacy（旧式位图/矢量）\n' $VERSION_CODE
-else
-    rm -f "$ICON_MIPMAP_DIR/app_launcher_icon.png"
-    if [[ "${APP_ICON_PATH##*.}" != "xml" ]]; then
-        echo "错误: adaptive 模式要求 APP_ICON_PATH 为 <adaptive-icon> XML" >&2
-        exit 1
-    fi
-    cp -f "$APP_ICON_PATH" "$ICON_ADAPTIVE_DIR/app_launcher_icon.xml"
-    printf '%s 桌面图标模式: adaptive（自适应图标 XML）\n' $VERSION_CODE
-fi
-
-# 启动图标：直接落到 debug 专属资源目录，保证一定参与资源合并。
-# 历史问题：app/build.gradle.kts 的 generateAppIconResources 会生成
-#   build/generated/appIcon/res/drawable-nodpi/ic_launcher_foreground.png，
-# 但该目录曾未进入 mergeDebugResources，最终 APK 里仍是默认矢量图标。
-# 这里由脚本自己写入 app/src/debug/res/drawable-nodpi/，debug 包必定使用该图标；
-# 该文件是构建产物，已在 .gitignore 中忽略。
-ICON_RES_DIR="$PROJECT_DIR/app/src/debug/res/drawable-nodpi"
-mkdir -p "$ICON_RES_DIR"
-rm -f "$ICON_RES_DIR"/ic_launcher_foreground.*
-if [[ "${APP_ICON_PATH##*.}" != "xml" ]]; then
-python3 - "$APP_ICON_PATH" "$ICON_RES_DIR/ic_launcher_foreground.png" <<'PYICON'
-import sys
-src, dst = sys.argv[1], sys.argv[2]
-try:
-    from PIL import Image
-    im = Image.open(src).convert("RGBA")
-    scale = 432.0 / max(im.size)
-    if scale < 1:
-        size = (max(1, round(im.width * scale)), max(1, round(im.height * scale)))
-        im = im.resize(size, Image.LANCZOS)
-    im.save(dst, "PNG")
-except Exception:
-    import shutil
-    shutil.copyfile(src, dst)
-PYICON
-printf '%s 已注入 debug 启动图标：%s\n' $VERSION_CODE "$ICON_RES_DIR/ic_launcher_foreground.png"
-else
-    printf '%s 图标为 XML，跳过 debug 前景位图注入（沿用主资源）\n' $VERSION_CODE
-fi
+ICON_MODE="$(python3 "$PROJECT_DIR/scripts/icon.py" apply \
+    --icon "$APP_ICON_PATH" \
+    --mode "$APP_ICON_MODE" \
+    --res-dir "$ICON_DEBUG_RES" \
+    --version-code "$VERSION_CODE")"
 
 # ============================================================
 # 新增环境隔离：强制让 Gradle 和 Android 工具依赖外层工作区目录
@@ -188,31 +102,11 @@ export APP_NAME APP_CHINESE_NAME APK_BASENAME APPLICATION_ID VERSION_CODE VERSIO
 
 mkdir -p "$OUT_DIR"
 
-# 1)定位 Android SDK（兼容 build.sh 的默认路径）
-ANDROID_HOME_DEFAULT=""
-for candidate in \
-    "${ANDROID_HOME:-}" \
-    "${ANDROID_SDK_ROOT:-}" \
-    "$PROJECT_DIR/../.cache/briefcase/tools/android_sdk" \
-    "$PROJECT_DIR/../.buildozer/android/platform/android-sdk" \
-    "$PROJECT_DIR/../sdk"; do
-    if [[ -n "$candidate" && -f "$candidate/platforms/android-36/android.jar" ]]; then
-        ANDROID_HOME_DEFAULT="$(cd "$candidate" && pwd)"
-        break
-    fi
-done
-
-if [[ -z "$ANDROID_HOME_DEFAULT" ]]; then
-    platform_jar="$(find / -type f -path '*/platforms/android-36/android.jar' -print -quit 2>/dev/null || true)"
-    if [[ -n "$platform_jar" ]]; then
-        ANDROID_HOME_DEFAULT="$(cd "$(dirname "$(dirname "$(dirname "$platform_jar")")")" && pwd)"
-    fi
-fi
-
-if [[ -z "$ANDROID_HOME_DEFAULT" ]]; then
+# 1) 定位 Android SDK（兼容 build.sh 的默认路径）；找不到直接失败。
+ANDROID_HOME_DEFAULT="$(python3 "$PROJECT_DIR/scripts/toolchain.py" sdk --project-dir "$PROJECT_DIR")" || {
     echo "错误: 未找到 Android SDK，请先设置 ANDROID_HOME 或确保存在 android-36 平台。" >&2
     exit 1
-fi
+}
 export ANDROID_HOME="$ANDROID_HOME_DEFAULT"
 export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME_DEFAULT}"
 
@@ -220,85 +114,11 @@ export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME_DEFAULT}"
 # 可重复构建：工具链指纹检测（只告警，永不阻断构建）
 # 首次运行写入 repro_env_baseline.json；以后不一致只提醒。
 # ============================================================
-check_toolchain_fingerprint() {
-    local baseline_file="$PROJECT_DIR/repro_env_baseline.json"
-    local jdk_version agp_version kotlin_version gradle_version
-    local build_tools platform ndk cmake d8_sha py_path py_version py_sha
-
-    jdk_version="$(java -version 2>&1 | head -n 1 | tr -d '\r')"
-    agp_version="$(sed -n 's/^agp[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' gradle/libs.versions.toml 2>/dev/null | head -n 1)"
-    kotlin_version="$(sed -n 's/^kotlin[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' gradle/libs.versions.toml 2>/dev/null | head -n 1)"
-    gradle_version="$(sed -n 's#^distributionUrl=.*gradle-\([0-9.]*\)-bin\.zip#\1#p' gradle/wrapper/gradle-wrapper.properties 2>/dev/null | head -n 1)"
-    build_tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | sort -V | tail -n 1)"
-    platform="$(find "$ANDROID_HOME/platforms" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | sort -V | tail -n 1)"
-    ndk="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | sort -V | tail -n 1)"
-    cmake="$(find "$ANDROID_HOME/cmake" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | sort -V | tail -n 1)"
-    d8_sha=""
-    if [[ -n "$build_tools" && -f "$ANDROID_HOME/build-tools/$build_tools/lib/d8.jar" ]]; then
-        d8_sha="$(sha256sum "$ANDROID_HOME/build-tools/$build_tools/lib/d8.jar" | cut -c1-16)"
-    fi
-    if [[ -x "/usr/bin/python$PYTHON_VERSION" ]]; then
-        py_path="$(readlink -f "/usr/bin/python$PYTHON_VERSION" 2>/dev/null || printf '%s' "/usr/bin/python$PYTHON_VERSION")"
-        py_version="$(/usr/bin/python$PYTHON_VERSION -V 2>&1 | tr -d '\r')"
-        py_sha="$(sha256sum "$py_path" 2>/dev/null | cut -c1-16)"
-    else
-        py_path="/usr/bin/python$PYTHON_VERSION"
-        py_version="missing"
-        py_sha=""
-    fi
-
-    REPRO_PROJECT_DIR="$PROJECT_DIR" \
-    REPRO_JDK="$jdk_version" \
-    REPRO_AGP="$agp_version" \
-    REPRO_KOTLIN="$kotlin_version" \
-    REPRO_GRADLE="$gradle_version" \
-    REPRO_BUILD_TOOLS="$build_tools" \
-    REPRO_PLATFORM="$platform" \
-    REPRO_NDK="$ndk" \
-    REPRO_CMAKE="$cmake" \
-    REPRO_D8_SHA256_16="$d8_sha" \
-    REPRO_PYTHON_PATH="$py_path" \
-    REPRO_PYTHON_VERSION="$py_version" \
-    REPRO_PYTHON_SHA256_16="$py_sha" \
-    python3 - "$baseline_file" <<'PYREPRO'
-import json, os, sys
-
-baseline_path = sys.argv[1]
-current = {
-    "project_dir": os.environ["REPRO_PROJECT_DIR"],
-    "jdk": os.environ["REPRO_JDK"],
-    "agp": os.environ["REPRO_AGP"],
-    "kotlin": os.environ["REPRO_KOTLIN"],
-    "gradle": os.environ["REPRO_GRADLE"],
-    "build_tools": os.environ["REPRO_BUILD_TOOLS"],
-    "platform": os.environ["REPRO_PLATFORM"],
-    "ndk": os.environ["REPRO_NDK"],
-    "cmake": os.environ["REPRO_CMAKE"],
-    "d8_sha256_16": os.environ["REPRO_D8_SHA256_16"],
-    "python_path": os.environ["REPRO_PYTHON_PATH"],
-    "python_version": os.environ["REPRO_PYTHON_VERSION"],
-    "python_sha256_16": os.environ["REPRO_PYTHON_SHA256_16"],
-}
-
-if not os.path.exists(baseline_path):
-    with open(baseline_path, "w", encoding="utf-8") as handle:
-        json.dump(current, handle, indent=2, ensure_ascii=False)
-        handle.write("\n")
-    print(f"[可重复构建] 已写入工具链基线: {baseline_path}")
-else:
-    with open(baseline_path, encoding="utf-8") as handle:
-        baseline = json.load(handle)
-    diffs = [(key, baseline.get(key), value) for key, value in current.items()
-             if baseline.get(key) != value]
-    if not diffs:
-        print("[可重复构建] 工具链与基线一致")
-    else:
-        print("[可重复构建][警告] 工具链与基线不一致（仅告警，继续构建）:")
-        for key, old, new in diffs:
-            print(f"  - {key}: 基线={old!r} 当前={new!r}")
-PYREPRO
-}
-check_toolchain_fingerprint || echo "警告: 工具链指纹检测失败，继续构建。" >&2
+python3 "$PROJECT_DIR/scripts/toolchain.py" fingerprint \
+    --project-dir "$PROJECT_DIR" \
+    --sdk "$ANDROID_HOME_DEFAULT" \
+    --python "/usr/bin/python${PYTHON_VERSION}" \
+    || echo "警告: 工具链指纹检测失败，继续构建。" >&2
 
 
 # ============================================================
@@ -499,127 +319,11 @@ link_librime_plugin lua librime-lua
 [ ! -f "$PWD/app/src/main/python/aliyun_git.py" ] && wget -q -O "$PWD/app/src/main/python/aliyun_git.py" https://github.com/QGB/git.bat/raw/refs/heads/master/aliyun_git.py || true
 # ============================================================
 
-# 3a) APK 内 pip 依赖锁定：同一主版本沿用上次构建的精确版本，主版本跃迁才升级。
+# 3a) APK 内 pip 依赖锁定：同主版本沿用上次锁定版本，主版本跃迁才升级。
 #     结果写入 build/pip-app-requirements.txt，供 app/build.gradle.kts 的 pip{} 读取。
-#     联网失败/解析失败只告警：有旧清单就沿用，没有就回退无版本依赖，绝不阻断构建。
-mkdir -p "$PROJECT_DIR/build"
-python3 - "$PROJECT_DIR" <<'PY' || echo "警告: pip 依赖锁定失败，沿用现有清单或回退无版本依赖。" >&2
-import json
-import subprocess
-import sys
-import tempfile
-from pathlib import Path
-
-DEFAULT_DIRECT = ["pip", "wheel", "setuptools", "paho-mqtt", "ecdsa", "requests"]
-INDEXES = ["https://pypi.org/simple", "https://pypi.tuna.tsinghua.edu.cn/simple"]
-
-project = Path(sys.argv[1])
-lock_path = project / "pip-app-lock.json"
-out_path = project / "build" / "pip-app-requirements.txt"
-
-
-def major(version):
-    return str(version).split(".")[0]
-
-
-def read_lock():
-    try:
-        return json.loads(lock_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-
-
-def pip_dry_run(specs, index_url):
-    """只解析不安装，从 --report 拿完整依赖图；任何异常都视为失败。"""
-    handle, name = tempfile.mkstemp(prefix="xime-pip-app-", suffix=".json")
-    report_path = Path(name)
-    try:
-        command = [
-            sys.executable, "-m", "pip", "install",
-            "--dry-run", "--ignore-installed", "--disable-pip-version-check",
-            "--no-input", "--quiet", "--report", str(report_path),
-            "-i", index_url,
-        ]
-        if "tuna" in index_url:
-            command += ["--trusted-host", "pypi.tuna.tsinghua.edu.cn"]
-        command += specs
-        result = subprocess.run(command, capture_output=True, text=True, timeout=300)
-        if result.returncode != 0:
-            return False, {}
-        report = json.loads(report_path.read_text(encoding="utf-8"))
-        packages = {}
-        for item in report.get("install", []):
-            metadata = item.get("metadata", {})
-            package = str(metadata.get("name", "")).strip().lower().replace("_", "-")
-            version = str(metadata.get("version", "")).strip()
-            if package and version:
-                packages[package] = version
-        return bool(packages), packages
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return False, {}
-    finally:
-        report_path.unlink(missing_ok=True)
-
-
-def main():
-    lock = read_lock()
-    locked = {name: str(info.get("version", ""))
-              for name, info in (lock.get("packages") or {}).items()}
-    direct = lock.get("direct") or DEFAULT_DIRECT
-
-    latest = {}
-    for index in INDEXES:
-        ok, packages = pip_dry_run(list(direct), index)
-        if ok:
-            latest = packages
-            break
-    if not latest:
-        if out_path.is_file():
-            print("[pip] 包索引不可用，沿用上一份精确依赖清单（离线构建）。")
-        else:
-            print("[pip] 包索引不可用且无历史清单，回退无版本依赖。")
-        return 0
-
-    targets, added, jumps = {}, [], []
-    for name, version in latest.items():
-        old = locked.get(name)
-        if not old:
-            targets[name] = version
-            added.append(name)
-        elif major(old) == major(version):
-            # 小版本/补丁差异一律沿用上次构建的精确版本。
-            targets[name] = old
-        else:
-            targets[name] = version
-            jumps.append((name, old, version))
-
-    specs = [f"{name}=={version}" for name, version in sorted(targets.items())]
-    installable = False
-    for index in INDEXES:
-        installable, _ = pip_dry_run(specs, index)
-        if installable:
-            break
-    if not installable:
-        # 例如直接依赖的新主版本与传递依赖上界冲突：放开全图重新解析。
-        print("[pip] 锁定集合无法同时安装，放开全图重新解析。")
-        targets = dict(latest)
-
-    lines = [f"{name}=={version}" for name, version in sorted(targets.items())]
-    payload = "\n".join(lines) + "\n"
-    if out_path.is_file() and out_path.read_text(encoding="utf-8") == payload:
-        print("[pip] 精确依赖未变化: " + ", ".join(lines))
-        return 0
-    out_path.write_text(payload, encoding="utf-8")
-    print("[pip] 精确依赖: " + ", ".join(lines))
-    if added:
-        print("[pip] 新增: " + ", ".join(sorted(added)))
-    for name, old, new in jumps:
-        print(f"[pip] 主版本跃迁: {name} {old} -> {new}")
-    return 0
-
-
-sys.exit(main())
-PY
+#     联网/解析失败只告警：有旧清单就沿用，没有就回退无版本依赖，绝不阻断构建。
+python3 "$PROJECT_DIR/scripts/apk/pip_lock.py" resolve "$PROJECT_DIR" \
+    || echo "警告: pip 依赖锁定失败，沿用现有清单或回退无版本依赖。" >&2
 # ============================================================
 
 
@@ -659,71 +363,8 @@ fi
 
 # 4b) 回写 pip 锁：以 APK 内实际安装的 dist-info 为准（Chaquopy 自己解析依赖，
 #     可能与主机解析不同，锁必须记录真正进包的那一套）。失败只告警，不影响出包。
-python3 - "$APK_PATH" "$PROJECT_DIR/pip-app-lock.json" <<'PY' || echo "警告: 回写 APK pip 锁失败（不影响出包）。" >&2
-import io
-import json
-import re
-import sys
-import zipfile
-from pathlib import Path
-
-DEFAULT_DIRECT = ["pip", "wheel", "setuptools", "paho-mqtt", "ecdsa", "requests"]
-apk = Path(sys.argv[1])
-lock_path = Path(sys.argv[2])
-
-packages = {}
-with zipfile.ZipFile(apk) as archive:
-    for name in archive.namelist():
-        if not (name.startswith("assets/chaquopy/requirements-") and name.endswith(".imy")):
-            continue
-        with zipfile.ZipFile(io.BytesIO(archive.read(name))) as imy:
-            for entry in imy.namelist():
-                if not re.match(r"[^/]+\.dist-info/METADATA$", entry):
-                    continue
-                text = imy.read(entry).decode("utf-8", "replace")
-                meta_name = ""
-                meta_version = ""
-                for line in text.splitlines():
-                    if line.startswith("Name: "):
-                        meta_name = line[6:].strip()
-                    elif line.startswith("Version: "):
-                        meta_version = line[9:].strip()
-                if meta_name and meta_version:
-                    key = meta_name.lower().replace("_", "-")
-                    packages[key] = {"version": meta_version}
-
-if not packages:
-    print("[pip] APK 内未找到 dist-info，跳过锁回写。")
-    sys.exit(0)
-
-try:
-    lock = json.loads(lock_path.read_text(encoding="utf-8"))
-except (OSError, ValueError):
-    lock = {}
-
-previous = lock.get("packages") or {}
-for name in sorted(set(previous) | set(packages)):
-    before = (previous.get(name) or {}).get("version", "-")
-    after = (packages.get(name) or {}).get("version", "-")
-    if before != after:
-        print(f"[pip] 锁刷新: {name} {before} -> {after}")
-
-lock.setdefault("schema", 1)
-lock.setdefault("policy", "same-major-reuse")
-lock.setdefault(
-    "note",
-    "APK 内 pip 依赖锁：同主版本沿用已锁精确版本，仅主版本跃迁时升级；由 debug_build_secexp.sh 生成/刷新。",
-)
-lock.setdefault("python", "")
-lock.setdefault("direct", DEFAULT_DIRECT)
-lock["packages"] = {name: packages[name] for name in sorted(packages)}
-payload = json.dumps(lock, indent=2, ensure_ascii=False) + "\n"
-if lock_path.is_file() and lock_path.read_text(encoding="utf-8") == payload:
-    print("[pip] APK pip 锁未变化。")
-else:
-    lock_path.write_text(payload, encoding="utf-8")
-    print(f"[pip] 已更新 APK pip 锁: {lock_path}")
-PY
+python3 "$PROJECT_DIR/scripts/apk/pip_lock.py" writeback "$APK_PATH" "$PROJECT_DIR" \
+    || echo "警告: 回写 APK pip 锁失败（不影响出包）。" >&2
 
 # 5) 先把 ZIP 元数据归一化，消除时间戳和文件顺序造成的差异，再对齐并签名。
 #    Chaquopy 的 imy 内嵌 .pyc，头部带源码 mtime（等于构建时刻），不归一

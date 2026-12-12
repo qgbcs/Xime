@@ -14,6 +14,13 @@ object UiOverrides {
     /** 剪贴板面板右上角「清空剪贴板」按钮，仅控制显隐，不涉及数据。 */
     const val TARGET_CLIPBOARD_CLEAR_ALL = "ime.clipboard.clearall"
 
+    /**
+     * 菜单面板动态项：prop "json" 为 JSON 数组，元素结构：
+     * {id, label, icon, module, action, order, visible}
+     * order 越小越靠前（内置项按 0/10/20… 排列）。
+     */
+    const val TARGET_MENU_ITEMS = "ime.menu.items"
+
     private val values = mutableStateMapOf<String, String>()
 
     private fun key(target: String, prop: String): String = "$target#$prop"
