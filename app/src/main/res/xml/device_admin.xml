@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  设备管理员策略声明。
+
+  刻意留空：本模块只通过 DevicePolicyManager 的设备所有者能力工作，
+  不申请 limit-password / wipe-data 这类传统 DeviceAdmin 策略，
+  避免给输入法引入无关的密码与锁屏约束。
+-->
+<device-admin xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-policies>
+    </uses-policies>
+</device-admin>

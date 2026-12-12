@@ -555,6 +555,22 @@
                 android:resource="@xml/shortcuts_screen_off" />
         </activity-alias>
 
+        <!-- 设备管理员/设备所有者组件（默认未激活）：
+             只有执行 `adb shell dpm set-device-owner <包名>/.admin.XimeAdminReceiver`
+             后才会生效。未激活时系统不会绑定它，APK 安装/升级/使用与普通安装一致。 -->
+        <receiver
+            android:name=".admin.XimeAdminReceiver"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_DEVICE_ADMIN">
+            <meta-data
+                android:name="android.app.device_admin"
+                android:resource="@xml/device_admin" />
+            <intent-filter>
+                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+            </intent-filter>
+        </receiver>
+
     </application>
 
 </manifest>
