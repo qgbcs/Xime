@@ -1,0 +1,2602 @@
+"""美的空调 BLE 直连：单文件纯 Python 实现（协议 + BLE 传输 + 原生界面）。
+
+参照 midea-ble-go 的协议实现逐行移植：
+- 密码学：HKDF-SHA256（rootKey）、P-256 ECDH（sessionKey）、AES-128-CCM（tag 8 / nonce 8）；
+  设备上没有 cryptography/pycryptodome，全部用纯 Python 实现，零第三方依赖。
+- 三层帧：conn(AA 55 LEN SEQ TYPE body CHK) / security(CMD SEQ LEN body) / biz(TYPE LEN 00 body CHK)。
+- 握手：T1 getVersion -> C1(openID6, rootKey) -> C2(空) -> C3(pub64||Cipher(advertisData)) -> 业务 C4。
+- 业务：查询帧 0x41 / 控制帧 0x40 / 状态帧 0xC0（含 crc8_854）。
+
+约束沿用 feature_filebrowser.py：
+- build_view 在主线程执行，只建 View；扫描、握手、收发等耗时操作全部在后台线程；
+- 所有 JVM->Python 回调都包 try/except，异常只记日志，绝不穿透杀进程；
+- 同一种接口的 dynamic_proxy 类全进程只建一次并缓存。
+"""
+import hashlib
+import hmac
+import json
+import os
+import queue
+import secrets
+import threading
+import time
+
+_LOG = []
+
+_PROXIES = {}
+_ACTIVE = {}
+_MAIN_HANDLER = [None]
+_COLOR_CACHE = {}
+_DENSITY = {}
+
+
+# ============================================================ 基础工具
+
+def _dp(context, value):
+    density = _DENSITY.get(id(context))
+    if density is None:
+        density = context.getResources().getDisplayMetrics().density
+        _DENSITY[id(context)] = density
+    return int(value * density + 0.5)
+
+
+def _color(value):
+    cached = _COLOR_CACHE.get(value)
+    if cached is not None:
+        return cached
+    from android.graphics import Color
+    cached = Color.parseColor(value)
+    _COLOR_CACHE[value] = cached
+    return cached
+
+
+def _log(where, error):
+    detail = "%s failed: %s: %s" % (where, type(error).__name__, error)
+    _LOG.append(detail[:300])
+    if len(_LOG) > 60:
+        del _LOG[:20]
+    try:
+        from android.util import Log
+        Log.e("xime-midea", detail[:500])
+    except Exception:
+        print(detail[:500])
+
+
+def _trace(message):
+    try:
+        from android.util import Log
+        Log.i("xime-midea", str(message)[:500])
+    except Exception:
+        print(message)
+
+
+def _handler():
+    if _MAIN_HANDLER[0] is None:
+        from android.os import Handler, Looper
+        _MAIN_HANDLER[0] = Handler(Looper.getMainLooper())
+    return _MAIN_HANDLER[0]
+
+
+def _post(fn):
+    """投递到主线程：RPC/后台线程直接改 View 会崩，必须走 Handler。"""
+    try:
+        _handler().post(_runnable_class()(fn))
+    except Exception as error:
+        _log("post", error)
+
+
+def _toast(context, text):
+    try:
+        from android.widget import Toast
+        Toast.makeText(context, str(text), Toast.LENGTH_SHORT).show()
+    except Exception as error:
+        _log("toast", error)
+
+
+def _hex(data):
+    return "".join("%02x" % (item & 0xFF) for item in data)
+
+
+# ============================================================ AES-128（纯 Python）
+
+_SBOX = (
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+)
+_RCON = (0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36)
+
+
+def _xtime(value):
+    value <<= 1
+    if value & 0x100:
+        value = (value ^ 0x1B) & 0xFF
+    return value & 0xFF
+
+
+def _aes_expand(key):
+    """AES-128 密钥扩展：返回 11 组 16 字节轮密钥。"""
+    words = [list(key[index:index + 4]) for index in range(0, 16, 4)]
+    for index in range(4, 44):
+        temp = list(words[index - 1])
+        if index % 4 == 0:
+            temp = temp[1:] + temp[:1]
+            temp = [_SBOX[item] for item in temp]
+            temp[0] ^= _RCON[index // 4 - 1]
+        words.append([words[index - 4][pos] ^ temp[pos] for pos in range(4)])
+    return [sum(words[base:base + 4], []) for base in range(0, 44, 4)]
+
+
+def _aes_encrypt_block(round_keys, block):
+    state = [block[pos] ^ round_keys[0][pos] for pos in range(16)]
+    for rnd in range(1, 11):
+        state = [_SBOX[item] for item in state]
+        # ShiftRows（列优先存放）
+        state = [state[(pos + 4 * (pos % 4)) % 16] for pos in range(16)]
+        if rnd != 10:
+            mixed = []
+            for col in range(4):
+                a0, a1, a2, a3 = state[4 * col:4 * col + 4]
+                total = a0 ^ a1 ^ a2 ^ a3
+                mixed.append(a0 ^ total ^ _xtime(a0 ^ a1))
+                mixed.append(a1 ^ total ^ _xtime(a1 ^ a2))
+                mixed.append(a2 ^ total ^ _xtime(a2 ^ a3))
+                mixed.append(a3 ^ total ^ _xtime(a3 ^ a0))
+            state = mixed
+        state = [state[pos] ^ round_keys[rnd][pos] for pos in range(16)]
+    return bytes(state)
+
+
+# ============================================================ AES-128-CCM（L=7, tag=8）
+
+def _ccm_b0(nonce, length, tag_len, length_field):
+    flags = ((tag_len - 2) // 2) << 3 | (length_field - 1)
+    return bytes([flags]) + nonce + int(length).to_bytes(length_field, "big")
+
+
+def _ccm_ctr(round_keys, nonce, length_field, counter):
+    prefix = bytes([length_field - 1]) + nonce
+    return _aes_encrypt_block(round_keys, prefix + int(counter).to_bytes(length_field, "big"))
+
+
+def _xor(a, b):
+    return bytes(x ^ y for x, y in zip(a, b))
+
+
+def _ccm_seal(key, nonce, plaintext, tag_len=8, length_field=7):
+    round_keys = _aes_expand(key)
+    mac = _aes_encrypt_block(round_keys, _ccm_b0(nonce, len(plaintext), tag_len, length_field))
+    data = bytes(plaintext)
+    padding = (-len(data)) % 16
+    padded = data + b"\x00" * padding
+    for offset in range(0, len(padded), 16):
+        mac = _aes_encrypt_block(round_keys, _xor(padded[offset:offset + 16], mac))
+    out = bytearray()
+    for index in range(0, len(data), 16):
+        stream = _ccm_ctr(round_keys, nonce, length_field, index // 16 + 1)
+        out += _xor(data[index:index + 16], stream)
+    s0 = _ccm_ctr(round_keys, nonce, length_field, 0)
+    return bytes(out) + _xor(mac[:tag_len], s0[:tag_len])
+
+
+def _ccm_open(key, nonce, ciphertext, tag, tag_len=8, length_field=7):
+    round_keys = _aes_expand(key)
+    data = bytearray()
+    for index in range(0, len(ciphertext), 16):
+        stream = _ccm_ctr(round_keys, nonce, length_field, index // 16 + 1)
+        data += _xor(ciphertext[index:index + 16], stream)
+    mac = _aes_encrypt_block(round_keys, _ccm_b0(nonce, len(data), tag_len, length_field))
+    padding = (-len(data)) % 16
+    padded = bytes(data) + b"\x00" * padding
+    for offset in range(0, len(padded), 16):
+        mac = _aes_encrypt_block(round_keys, _xor(padded[offset:offset + 16], mac))
+    s0 = _ccm_ctr(round_keys, nonce, length_field, 0)
+    if not hmac.compare_digest(_xor(mac[:tag_len], s0[:tag_len]), bytes(tag)):
+        raise ValueError("ccm tag mismatch")
+    return bytes(data)
+
+
+def cipher_msg(key, plaintext):
+    """nonce(8) || ciphertext || tag(8)，与 Go 的 CipherMsg 一致。"""
+    nonce = secrets.token_bytes(8)
+    return nonce + _ccm_seal(key, nonce, plaintext)
+
+
+def decipher_msg(key, blob):
+    if len(blob) < 16:
+        raise ValueError("cipher blob too short")
+    return _ccm_open(key, blob[:8], blob[8:-8], blob[-8:])
+
+
+# ============================================================ HKDF / P-256 ECDH
+
+_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
+_A = _P - 3
+_B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+_GX = 0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296
+_GY = 0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5
+_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+
+
+def hkdf_sha256(ikm, salt, info, length):
+    if not salt:
+        salt = b"\x00" * 32
+    prk = hmac.new(salt, ikm, hashlib.sha256).digest()
+    out, block, counter = b"", b"", 1
+    while len(out) < length:
+        block = hmac.new(prk, block + info + bytes([counter]), hashlib.sha256).digest()
+        out += block
+        counter += 1
+    return out[:length]
+
+
+def derive_root_key(advertis_data):
+    return hkdf_sha256(bytes(advertis_data), b"", b"midea_bleapp", 16)
+
+
+def _ec_add(p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    if p1[0] == p2[0]:
+        if (p1[1] + p2[1]) % _P == 0:
+            return None
+        lam = (3 * p1[0] * p1[0] + _A) * pow(2 * p1[1], -1, _P) % _P
+    else:
+        lam = (p2[1] - p1[1]) * pow(p2[0] - p1[0], -1, _P) % _P
+    x = (lam * lam - p1[0] - p2[0]) % _P
+    return x, (lam * (p1[0] - x) - p1[1]) % _P
+
+
+def _ec_mul(scalar, point):
+    result = None
+    addend = point
+    while scalar:
+        if scalar & 1:
+            result = _ec_add(result, addend)
+        addend = _ec_add(addend, addend)
+        scalar >>= 1
+    return result
+
+
+def create_keypair():
+    """返回 (priv 32B, pub64 = X||Y)。"""
+    while True:
+        priv = secrets.randbelow(_N - 1) + 1
+        point = _ec_mul(priv, (_GX, _GY))
+        if point is not None:
+            return priv.to_bytes(32, "big"), point[0].to_bytes(32, "big") + point[1].to_bytes(32, "big")
+
+
+def derive_session_key(my_pri, peer_pub64):
+    peer = (int.from_bytes(peer_pub64[:32], "big"), int.from_bytes(peer_pub64[32:], "big"))
+    shared = _ec_mul(int.from_bytes(my_pri, "big"), peer)
+    if shared is None:
+        raise ValueError("invalid shared point")
+    return hashlib.sha256(shared[0].to_bytes(32, "big")).digest()[:16]
+
+
+# ============================================================ 三层帧
+
+def _checksum_neg(data):
+    return (-sum(data)) & 0xFF
+
+
+def encode_conn(frame_type, body, seq):
+    length = len(body) + 4
+    if length > 255:
+        raise ValueError("conn body too long")
+    head = bytes([0xAA, 0x55, length, seq & 0xFF, frame_type]) + bytes(body)
+    return head + bytes([_checksum_neg(head[2:])])
+
+
+def decode_conn(buf):
+    if len(buf) < 6 or buf[0] != 0xAA or buf[1] != 0x55:
+        raise ValueError("conn sync mismatch")
+    length = buf[2]
+    body_len = length - 4
+    if body_len < 0 or 5 + body_len > len(buf):
+        raise ValueError("conn bad length")
+    return buf[4], bytes(buf[5:5 + body_len]), buf[3]
+
+
+def encode_security(cmd, body, seq):
+    return bytes([cmd, seq & 0xFF, len(body)]) + bytes(body)
+
+
+def decode_security(buf):
+    if len(buf) < 3:
+        raise ValueError("security frame too short")
+    end = min(3 + buf[2], len(buf))
+    return buf[0], bytes(buf[3:end]), buf[1]
+
+
+def encode_biz(biz_type, body):
+    length = len(body) + 4
+    out = bytearray(length)
+    out[0] = biz_type
+    out[1] = length
+    out[3:3 + len(body)] = body
+    out[length - 1] = _checksum_neg(out[:length - 1])
+    return bytes(out)
+
+
+def decode_biz(buf):
+    if len(buf) < 4:
+        raise ValueError("biz frame too short")
+    return bytes(buf[3:len(buf) - 1])
+
+
+T1, T2, T3 = 0x01, 0x02, 0x03
+C1, C2, C3, C4 = 0x01, 0x02, 0x03, 0x04
+BIZ_TYPE_AC = 32
+
+
+class Handshake:
+    """握手状态机：出包构造 + 入包解析（对应 Go 的 proto.HandshakeState）。"""
+
+    def __init__(self, advertis_data, open_id6):
+        if len(advertis_data) < 11:
+            raise ValueError("advertisData 太短: %d" % len(advertis_data))
+        if len(open_id6) != 6:
+            raise ValueError("openID6 必须 6 字节")
+        self.advertis_data = bytes(advertis_data)
+        self.open_id6 = bytes(open_id6)
+        self.root_key = derive_root_key(self.advertis_data)
+        self.session_key = None
+        self.my_pri = None
+        self.my_pub64 = None
+        self.peer_pub64 = None
+        self._conn_seq = secrets.randbelow(254) + 1
+        self._sec_seq = secrets.randbelow(254) + 1
+
+    def _next_conn(self):
+        self._conn_seq = self._conn_seq % 255 + 1
+        return self._conn_seq
+
+    def _next_sec(self):
+        self._sec_seq = self._sec_seq % 255 + 1
+        return self._sec_seq
+
+    def build_get_version(self):
+        return encode_conn(T1, bytes([1, 0, 0, 0, 0, 0, 0, 0, 0, 0]), self._next_conn())
+
+    def build_c1(self):
+        return encode_conn(T2, cipher_msg(self.root_key, encode_security(C1, self.open_id6, self._next_sec())),
+                           self._next_conn())
+
+    def build_c2(self):
+        return encode_conn(T2, cipher_msg(self.root_key, encode_security(C2, b"", self._next_sec())),
+                           self._next_conn())
+
+    def build_c3(self):
+        if self.session_key is None:
+            raise ValueError("需先完成 c2 才能发 c3")
+        inner = cipher_msg(self.session_key, self.advertis_data)
+        body = self.my_pub64 + inner
+        return encode_conn(T2, cipher_msg(self.root_key, encode_security(C3, body, self._next_sec())),
+                           self._next_conn())
+
+    def build_biz(self, biz_body):
+        if self.session_key is None:
+            raise ValueError("需先完成握手")
+        biz = encode_biz(BIZ_TYPE_AC, biz_body)
+        return encode_conn(T3, cipher_msg(self.session_key, encode_security(C4, biz, self._next_sec())),
+                           self._next_conn())
+
+    def on_recv(self, raw):
+        """返回 dict(kind, result, peer_pub64, biz_body)。"""
+        frame_type, body, _seq = decode_conn(raw)
+        info = {"kind": "unknown", "result": -1, "body": body}
+        if frame_type == T1:
+            info["kind"] = "t1"
+            return info
+        if frame_type in (T2, T3) and len(body) < 16:
+            info["kind"] = "sec_error"
+            return info
+        if frame_type == T2:
+            inner = decipher_msg(self.root_key, body)
+        elif frame_type == T3:
+            if self.session_key is None:
+                raise ValueError("sessionKey 未就绪")
+            inner = decipher_msg(self.session_key, body)
+        else:
+            return info
+        cmd, sec_body, _ = decode_security(inner)
+        if cmd == C1:
+            info["kind"] = "c1"
+            info["result"] = sec_body[0] if sec_body else -1
+        elif cmd == C2:
+            info["kind"] = "c2"
+            info["peer_pub64"] = sec_body
+        elif cmd == C3:
+            info["kind"] = "c3"
+            info["result"] = sec_body[0] if sec_body else -1
+        elif cmd == C4:
+            info["kind"] = "biz"
+            info["biz_body"] = decode_biz(sec_body)
+        else:
+            info["kind"] = "unknown_sec"
+        return info
+
+
+# ============================================================ 空调业务帧
+
+MODE_AUTO, MODE_COOL, MODE_DRY, MODE_HEAT, MODE_FAN, MODE_SMART_DRY = 1, 2, 3, 4, 5, 6
+WIND_LOW, WIND_MID, WIND_HIGH, WIND_FULL, WIND_AUTO = 40, 60, 80, 100, 102
+
+MODE_NAMES = {MODE_AUTO: "auto", MODE_COOL: "cool", MODE_DRY: "dry",
+              MODE_HEAT: "heat", MODE_FAN: "fan", MODE_SMART_DRY: "smart_dry"}
+WIND_NAMES = {WIND_LOW: "low", WIND_MID: "mid", WIND_HIGH: "high",
+              WIND_FULL: "full", WIND_AUTO: "auto"}
+MODE_BY_NAME = {value: key for key, value in MODE_NAMES.items()}
+WIND_BY_NAME = {value: key for key, value in WIND_NAMES.items()}
+
+MODE_LABELS = {"auto": "自动", "cool": "制冷", "dry": "除湿",
+               "heat": "制热", "fan": "送风", "smart_dry": "智干燥"}
+WIND_LABELS = {"low": "低", "mid": "中", "high": "高", "full": "强劲", "auto": "自动"}
+
+_CRC8854 = (
+    0, 94, 188, 226, 97, 63, 221, 131, 194, 156, 126, 32, 163, 253, 31, 65,
+    157, 195, 33, 127, 252, 162, 64, 30, 95, 1, 227, 189, 62, 96, 130, 220,
+    35, 125, 159, 193, 66, 28, 254, 160, 225, 191, 93, 3, 128, 222, 60, 98,
+    190, 224, 2, 92, 223, 129, 99, 61, 124, 34, 192, 158, 29, 67, 161, 255,
+    70, 24, 250, 164, 39, 121, 155, 197, 132, 218, 56, 102, 229, 187, 89, 7,
+    219, 133, 103, 57, 186, 228, 6, 88, 25, 71, 165, 251, 120, 38, 196, 154,
+    101, 59, 217, 135, 4, 90, 184, 230, 167, 249, 27, 69, 198, 152, 122, 36,
+    248, 166, 68, 26, 153, 199, 37, 123, 58, 100, 134, 216, 91, 5, 231, 185,
+    140, 210, 48, 110, 237, 179, 81, 15, 78, 16, 242, 172, 47, 113, 147, 205,
+    17, 79, 173, 243, 112, 46, 204, 146, 211, 141, 111, 49, 178, 236, 14, 80,
+    175, 241, 19, 77, 206, 144, 114, 44, 109, 51, 209, 143, 12, 82, 176, 238,
+    50, 108, 142, 208, 83, 13, 239, 177, 240, 174, 76, 18, 145, 207, 45, 115,
+    202, 148, 118, 40, 171, 245, 23, 73, 8, 86, 180, 234, 105, 55, 213, 139,
+    87, 9, 235, 181, 54, 104, 138, 212, 149, 203, 41, 119, 244, 170, 72, 22,
+    233, 183, 85, 11, 136, 214, 52, 106, 43, 117, 151, 201, 74, 20, 246, 168,
+    116, 42, 200, 150, 21, 75, 169, 247, 182, 232, 10, 84, 215, 137, 107, 53,
+)
+
+
+def _make_sum(data, count):
+    return (255 - sum(data[:count]) + 1) & 0xFF
+
+
+def _crc8854(data, count):
+    value = 0
+    for index in range(count):
+        value = _CRC8854[value ^ data[index]]
+    return value
+
+
+class ACState:
+    """控制帧编码所需状态，默认值与 Go 的 NewACState 一致。"""
+
+    def __init__(self):
+        self.run_status = 0
+        self.control_source = 1
+        self.i_mode = 0
+        self.child_sleep_mode = 0
+        self.timing_type = 0
+        self.quick_chk_sts = 0
+        self.btn_sound = 1
+        self.mode = MODE_COOL
+        self.temp_set = 26.0
+        self.temp_mode_switch = 0
+        self.wind_speed = WIND_AUTO
+        self.timing_is_valid = 0
+        self.timing_on_switch = 0
+        self.timing_off_switch = 0
+        self.timing_on_minute = 0
+        self.timing_off_minute = 0
+        self.cosy_wind = 0
+        self.left_up_down = 0
+        self.right_up_down = 0
+        self.left_left_right = 0
+        self.right_left_right = 0
+        self.cosy_sleep_mode = 0
+        self.alm_sleep = 0
+        self.power_save = 0
+        self.farce_wind = 0
+        self.strong = 0
+        self.energy_save = 0
+        self.body_sense = 0
+        self.wisdom_eye = 0
+        self.chg_of_air = 0
+        self.diy_func = 0
+        self.elec_heat = 0
+        self.elec_heat_forced = 0
+        self.clean_up_func = 0
+        self.eco_func = 0
+        self.sleep_func_state = 0
+        self.tubro_func_state = 0
+        self.against_cool = 0
+        self.night_light = 0
+        self.pmv = 0
+        self.dust_flow = 0
+        self.clean_fan_run_time = 0
+        self.sleep_temps = [26.0] * 10
+        self.comfort_sleep_time = 10
+        self.natural_wind = 0
+        self.temp_set2 = 26.0
+        self.humidity = 0
+        self.down_wind = 0
+        self.cseco = 0
+        self.order = 1
+
+
+def _round_half(value):
+    return int(value + 0.5) if value >= 0 else -int(-value + 0.5)
+
+
+def _check_temp(value):
+    temp = _round_half(value)
+    return 17 if temp < 17 else (30 if temp > 30 else temp)
+
+
+def build_control_frame(state):
+    """控制帧：opcode 0x40，37 字节。"""
+    frame = bytearray(37)
+    frame[0] = 0xAA
+    frame[2] = 0xAC
+    frame[8] = 2
+    frame[9] = 2
+    frame[10] = 64
+    state.control_source = 1
+    frame[11] = (((state.btn_sound & 1) << 6) | ((state.quick_chk_sts & 1) << 5) |
+                 ((state.timing_type & 1) << 4) | ((state.child_sleep_mode & 1) << 3) |
+                 ((state.i_mode & 1) << 2) | ((state.control_source & 1) << 1) |
+                 (state.run_status & 1))
+    frame[12] = (state.mode & 7) << 5
+    tenth = _round_half(10 * state.temp_set)
+    if 160 <= tenth <= 300:
+        frame[12] |= (tenth // 10 - 16) & 15
+    if tenth % 10 == 5:
+        frame[12] |= 16
+    elif tenth % 10 != 0:
+        raise ValueError("温度只能是 0.5 的整数倍: %s" % state.temp_set)
+    frame[13] = ((state.timing_is_valid & 1) << 7) | (state.wind_speed & 127)
+    if state.timing_type == 1:
+        frame[14] = (state.timing_on_switch << 7) | (state.timing_on_hour << 2) | (state.timing_on_minute // 15)
+        frame[15] = (state.timing_off_switch << 7) | (state.timing_off_hour << 2) | (3 & state.timing_off_minute)
+        frame[16] = ((state.timing_on_minute % 15) << 4) | (state.timing_off_minute % 15)
+    else:
+        minutes = state.timing_on_minute
+        if state.timing_on_switch == 1 and minutes != 0:
+            frame[14] = 128
+            if minutes % 15 != 0:
+                frame[14] |= (minutes // 15) & 127
+                frame[16] |= ((15 - minutes % 15) & 15) << 4
+            else:
+                frame[14] |= (minutes // 15) & 127
+                frame[16] = 255
+        else:
+            frame[14] = 127
+            frame[16] = 255
+        minutes = state.timing_off_minute
+        if state.timing_off_switch == 1 and minutes != 0:
+            frame[15] = 128
+            if minutes % 15 != 0:
+                frame[15] |= (minutes // 15) & 127
+                frame[16] |= (15 - minutes % 15) & 15
+            else:
+                frame[15] |= (minutes // 15) & 127
+                frame[16] = 255
+        else:
+            frame[15] = 127
+            frame[16] = 255
+    if state.cosy_wind == 0:
+        frame[17] = 48 | ((state.right_left_right & 1) << 0) | ((state.left_left_right & 1) << 1) \
+            | ((state.right_up_down & 1) << 2) | ((state.left_up_down & 1) << 3)
+    elif state.cosy_wind < 10:
+        frame[17] = state.cosy_wind + 16
+    else:
+        frame[17] = state.cosy_wind + 22
+    frame[18] = ((3 & state.cosy_sleep_mode) | (state.alm_sleep << 2) | (state.power_save << 3) |
+                 (state.farce_wind << 4) | (state.strong << 5) | (state.energy_save << 6) |
+                 (state.body_sense << 7))
+    state.chg_comfort_sleep = 1 if state.cosy_sleep_mode > 0 else 0
+    frame[19] = ((state.wisdom_eye << 0) | (state.chg_of_air << 1) | (state.diy_func << 2) |
+                 (state.elec_heat << 3) | (state.elec_heat_forced << 4) | (state.clean_up_func << 5) |
+                 (state.chg_comfort_sleep << 6) | (state.eco_func << 7))
+    frame[20] = ((state.sleep_func_state << 0) | (state.tubro_func_state << 1) |
+                 (state.temp_mode_switch << 2) | (state.against_cool << 3) |
+                 (state.night_light << 4) | (state.pmv << 5) | (state.dust_flow << 6) |
+                 (state.clean_fan_run_time << 7))
+    for index in range(5):
+        low = _check_temp(state.sleep_temps[index * 2]) - 17
+        high = _check_temp(state.sleep_temps[index * 2 + 1]) - 17
+        frame[21 + index] = low | (high << 4)
+    frame[26] = 0
+    for index in range(8):
+        if _round_half(10 * state.sleep_temps[index]) % 10 == 5:
+            frame[26] |= 1 << index
+    frame[27] = 0
+    if _round_half(10 * state.sleep_temps[8]) % 10 == 5:
+        frame[27] |= 16
+    if _round_half(10 * state.sleep_temps[9]) % 10 == 5:
+        frame[27] |= 32
+    frame[27] |= 15 & state.comfort_sleep_time
+    frame[27] |= (8 & state.pmv) << 4
+    frame[27] |= (1 & state.natural_wind) << 6
+    frame[28] = (7 & state.pmv) << 5
+    tenth2 = _round_half(10 * state.temp_set2 + 0.5)
+    frame[28] |= (tenth2 // 10 - 12) & 31
+    frame[29] = (127 & state.humidity) + 128
+    frame[30] = (1 & state.down_wind) << 7
+    frame[31] = 0
+    frame[32] = state.cseco & 0xFF
+    frame[33] = 0
+    frame[34] = state.order & 0xFF
+    frame[35] = _crc8854(frame[10:], 25)
+    frame[1] = 36
+    frame[36] = _make_sum(frame[1:], 35)
+    return bytes(frame)
+
+
+def build_query_frame(order, sound=0):
+    """查询帧：opcode 0x41，24 字节。"""
+    frame = bytearray(24)
+    frame[0] = 0xAA
+    frame[1] = 23
+    frame[2] = 0xAC
+    frame[8] = 0
+    frame[9] = 3
+    frame[10] = 65
+    frame[11] = ((sound & 1) << 6) | 33
+    frame[12] = 0
+    frame[13] = 255
+    frame[14] = 3
+    frame[15] = 255
+    frame[16] = 0
+    frame[17] = 2
+    frame[18] = 0
+    frame[19] = 0
+    frame[20] = 0
+    frame[21] = order & 0xFF
+    frame[22] = _crc8854(frame[10:], 12)
+    frame[23] = _make_sum(frame[1:], 22)
+    return bytes(frame)
+
+
+def parse_status_frame(frame):
+    """解析 0xC0 状态回包（对应 Go 的 ParseStatusFrame）。"""
+    if not frame or frame[0] != 0xAA:
+        raise ValueError("not an appliance frame")
+    total = frame[1] + 1
+    if _make_sum(frame[1:], total - 1) != 0:
+        raise ValueError("checksum fail")
+    if frame[10] != 0xC0:
+        raise ValueError("非 0xC0 状态帧, opcode=%#x" % frame[10])
+    body = frame[10:]
+
+    def at(index):
+        """越界读 0：设备回了短帧也不能抛异常。"""
+        return body[index] if index < len(body) else 0
+
+    status = {"raw": _hex(frame)}
+    status["fault"] = 1 if 128 & at(1) else 0
+    status["power"] = 1 if 1 & at(1) else 0
+    status["mode"] = (224 & at(2)) >> 5
+    status["mode_name"] = MODE_NAMES.get(status["mode"], str(status["mode"]))
+    temp = float(16 + (15 & at(2)))
+    if 16 & at(2):
+        temp += 0.5
+    status["temp_set"] = temp
+    status["wind_speed"] = at(3)
+    status["wind_name"] = WIND_NAMES.get(at(3), str(at(3)))
+    status["swing_lr"] = 0
+    status["swing_ud"] = 0
+    if (240 & at(7)) == 48:
+        status["swing_lr"] = 1 if at(7) & 0x03 else 0
+        status["swing_ud"] = 1 if at(7) & 0x0C else 0
+    status["strong"] = 1 if 32 & at(8) else 0
+    status["elec_heat"] = 1 if 8 & at(9) else 0
+    status["eco"] = 1 if 16 & at(9) else 0
+    # 室内/室外温度：S[11]/S[12] 为偏移后的半度值，S[15] 为小数位；无效值给 None
+    status["temp_in"] = None
+    status["temp_out"] = None
+    if 30 <= at(11) <= 130:
+        tin = float(int((at(11) - 50) / 2))
+        tin = tin - 0.1 * (at(15) & 15) if tin < 0 else tin + 0.1 * (at(15) & 15)
+        status["temp_in"] = round(tin, 1)
+    if 30 <= at(12) <= 130:
+        tout = (at(12) - 50) / 2.0 + 0.1 * ((at(15) >> 4) & 15)
+        status["temp_out"] = round(tout, 1)
+    status["temp_set2"] = float(12 + (31 & at(13)))
+    if 16 & at(2):
+        status["temp_set2"] += 0.5
+    status["screen"] = (112 & at(14)) >> 4
+    status["err_code"] = at(16)
+    return status
+
+
+# ============================================================ BLE 传输层
+
+# FFA0/FFA1/FFA2/CCCD 的 UUID 与 MTU 都由 Java 桥内部处理（见 MideaBleBridge.java）
+_MIDEA_COMPANY_ID = 0x06A8
+
+
+def _sdk_int():
+    try:
+        from android.os import Build
+        return int(Build.VERSION.SDK_INT)
+    except Exception:
+        return 21
+
+
+_BRIDGE_DEX_B64 = (
+    "ZGV4CjAzOACtaXGL+8Hbx5ZcjJC8XnooBja9IQtIhmu4OgAAcAAAAHhWNBIAAAAAAAAAAOg5AAAPAQAAcAAAAC8AAACsBAAA"
+    "TAAAAGgFAAAgAAAA+AgAAJEAAAD4CQAABQAAAIAOAACYKwAAIA8AADImAAA0JgAAPSYAAEAmAABEJgAARyYAAG0mAACTJgAA"
+    "uSYAAN8mAADpJgAA8SYAAPUmAAD7JgAA/iYAAAknAAANJwAAEicAABUnAAAaJwAAHicAACInAAAoJwAAKycAAC4nAAAyJwAA"
+    "NicAADonAABAJwAARycAAG0nAACSJwAAtScAAOAnAAARKAAAPigAAGgoAACOKAAAuSgAAN4oAAABKQAAJCkAAFEpAAB2KQAA"
+    "kSkAAK0pAADDKQAA2CkAAOwpAAAOKgAAMioAAFQqAAB2KgAAlioAALoqAADfKgAA/yoAAB4rAAA1KwAASisAAF4rAAB0KwAA"
+    "iCsAAKMrAAC6KwAA0isAAOorAAAALAAAEiwAACQsAAA2LAAAZCwAAJIsAACdLAAArSwAAMIsAADPLAAA3iwAAOcsAADxLAAA"
+    "9iwAAPksAAD9LAAAAi0AAAYtAAALLQAAES0AABYtAAAcLQAAIi0AAC4tAAAxLQAANS0AADktAAA+LQAAQy0AAEgtAABMLQAA"
+    "Ty0AAFMtAABZLQAAbi0AAHotAACGLQAAky0AAKAtAACtLQAAui0AAMctAADULQAA4S0AAO4tAAD7LQAACC4AABUuAAAiLgAA"
+    "Ly4AADwuAABILgAAVS4AAGIuAABvLgAAfC4AAIkuAACWLgAAoi4AAK4uAAC6LgAAxi4AANIuAADeLgAA6i4AAPcuAAAALwAA"
+    "CS8AABUvAAAdLwAALC8AADcvAAA+LwAARC8AAFEvAABeLwAAZi8AAG0vAAB0LwAAfS8AAIovAACeLwAApS8AALEvAAC7LwAA"
+    "zS8AAOAvAAAAMAAAIjAAAEIwAABmMAAAlzAAALgwAADTMAAA8zAAAAkxAAAkMQAAMTEAAD4xAABMMQAAVjEAAHMxAACPMQAA"
+    "pzEAAMoxAADnMQAA/jEAABQyAAAgMgAAKjIAADYyAAA8MgAASDIAAFYyAABbMgAAZzIAAHMyAACKMgAAoTIAAKsyAAC+MgAA"
+    "zTIAANgyAADnMgAA9jIAAAczAAAQMwAAHzMAACszAAA4MwAASjMAAFMzAABdMwAAZjMAAGszAAB0MwAAfzMAAIkzAACRMwAA"
+    "njMAAKQzAACqMwAAsjMAAL4zAADLMwAA2DMAAN8zAADzMwAADDQAACM0AAA8NAAATzQAAF00AABrNAAAeTQAAI80AACZNAAA"
+    "nzQAAKo0AAC8NAAAxjQAANM0AADhNAAA7TQAAPg0AAAANQAADTUAABk1AAAeNQAAKzUAADk1AABENQAATzUAAFg1AABmNQAA"
+    "hTUAAJE1AACeNQAAqDUAALY1AAC8NQAAwzUAAM41AADVNQAA3TUAAOc1AADvNQAA+TUAAP81AAAGNgAAEzYAAB82AAAmNgAA"
+    "LzYAADI2AAA9NgAASDYAAF02AABuNgAAeDYAAIc2AACTNgAAmzYAAJ42AAANAAAAEQAAABYAAAAdAAAAHgAAAB8AAAAgAAAA"
+    "IQAAACIAAAAjAAAAJAAAACUAAAAmAAAAJwAAACgAAAApAAAAKgAAACsAAAAsAAAALQAAAC4AAAAvAAAAMAAAADEAAAAyAAAA"
+    "MwAAADQAAAA1AAAANgAAADcAAAA4AAAAOQAAADoAAAA7AAAAPAAAAD0AAAA+AAAAPwAAAEAAAABCAAAAQwAAAEUAAABGAAAA"
+    "UAAAAFoAAABiAAAAZAAAAA8AAAAAAAAAGCUAABAAAAAAAAAAICUAABEAAAABAAAAAAAAABIAAAABAAAAKCUAABMAAAABAAAA"
+    "GCUAABQAAAABAAAAMCUAABUAAAABAAAAOCUAABcAAAADAAAAAAAAABcAAAAEAAAAAAAAABoAAAAEAAAAMCUAABcAAAAFAAAA"
+    "AAAAABsAAAAFAAAARCUAABwAAAAFAAAAUCUAABoAAAAHAAAAXCUAABoAAAAHAAAAZCUAABoAAAAIAAAAbCUAABoAAAAIAAAA"
+    "ZCUAABoAAAAJAAAAZCUAABcAAAALAAAAAAAAABcAAAANAAAAAAAAABkAAAAPAAAAGCUAABcAAAAQAAAAAAAAABcAAAARAAAA"
+    "AAAAABcAAAATAAAAAAAAABcAAAAUAAAAAAAAABcAAAAhAAAAAAAAABkAAAAhAAAAGCUAABoAAAAhAAAAMCUAABcAAAAjAAAA"
+    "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"
+    "AgAAAAEAAQACAAAAAAABAAEAAAAjAAAAAwAAACMAIwAlAAAAAwAAABEALAAGAAAABAAAABEALAAGAAEAAQAAAAcAAAABAAAA"
+    "KQAAAAEAAAAIAAAAAQAAAAUAAAABAAAAIQAAAAEAAAAtAAAAAQAAAAAAAAACAAAAAQAOAAIAAAAFAAEAAwAAAAUAAQABAAAA"
+    "AgAAAAUABwADAAAABQAHAAEAAAADAAAABQAIAAEAAAABAAAADAAAAAEAAAAOAAAAAQAAABEAAAABAAAAFAAAAAIAAAAYAAUA"
+    "AQAAACgAAAADAAAAKAAQAAwAAAACAAAAKgAjAAIAAAAHACwAAgAAABEAIwACAAAAIgACAAEAAAAsAAAAByBwcm9wcz0AASgA"
+    "AilWAAEsACQwMDAwMjkwMi0wMDAwLTEwMDAtODAwMC0wMDgwNWY5YjM0ZmIAJDAwMDBmZmEwLTAwMDAtMTAwMC04MDAwLTAw"
+    "ODA1ZjliMzRmYgAkMDAwMGZmYTEtMDAwMC0xMDAwLTgwMDAtMDA4MDVmOWIzNGZiACQwMDAwZmZhMi0wMDAwLTEwMDAtODAw"
+    "MC0wMDgwNWY5YjM0ZmIACDxjbGluaXQ+AAY8aW5pdD4AAj47AAQ+OylWAAFDAAlDQ0NEX1VVSUQAAkNJAANDSUkAAUkAA0lD"
+    "SQACSUkAAklMAARJTExMAAFKAAFMAAJMQwACTEkAAkxMAARMTFpMAAVMTFpMSQAkTGFuZHJvaWQvYmx1ZXRvb3RoL0JsdWV0"
+    "b290aEFkYXB0ZXI7ACNMYW5kcm9pZC9ibHVldG9vdGgvQmx1ZXRvb3RoRGV2aWNlOwAhTGFuZHJvaWQvYmx1ZXRvb3RoL0Js"
+    "dWV0b290aEdhdHQ7AClMYW5kcm9pZC9ibHVldG9vdGgvQmx1ZXRvb3RoR2F0dENhbGxiYWNrOwAvTGFuZHJvaWQvYmx1ZXRv"
+    "b3RoL0JsdWV0b290aEdhdHRDaGFyYWN0ZXJpc3RpYzsAK0xhbmRyb2lkL2JsdWV0b290aC9CbHVldG9vdGhHYXR0RGVzY3Jp"
+    "cHRvcjsAKExhbmRyb2lkL2JsdWV0b290aC9CbHVldG9vdGhHYXR0U2VydmljZTsAJExhbmRyb2lkL2JsdWV0b290aC9CbHVl"
+    "dG9vdGhNYW5hZ2VyOwApTGFuZHJvaWQvYmx1ZXRvb3RoL2xlL0JsdWV0b290aExlU2Nhbm5lcjsAI0xhbmRyb2lkL2JsdWV0"
+    "b290aC9sZS9TY2FuQ2FsbGJhY2s7ACFMYW5kcm9pZC9ibHVldG9vdGgvbGUvU2NhblJlY29yZDsAIUxhbmRyb2lkL2JsdWV0"
+    "b290aC9sZS9TY2FuUmVzdWx0OwArTGFuZHJvaWQvYmx1ZXRvb3RoL2xlL1NjYW5TZXR0aW5ncyRCdWlsZGVyOwAjTGFuZHJv"
+    "aWQvYmx1ZXRvb3RoL2xlL1NjYW5TZXR0aW5nczsAGUxhbmRyb2lkL2NvbnRlbnQvQ29udGV4dDsAGkxhbmRyb2lkL29zL0J1"
+    "aWxkJFZFUlNJT047ABRMYW5kcm9pZC9vcy9IYW5kbGVyOwATTGFuZHJvaWQvb3MvTG9vcGVyOwASTGFuZHJvaWQvdXRpbC9M"
+    "b2c7ACBMY29tL3FnYi9taWRlYS9NaWRlYUJsZUJyaWRnZSQxOwAiTGNvbS9xZ2IvbWlkZWEvTWlkZWFCbGVCcmlkZ2UkMiQx"
+    "OwAgTGNvbS9xZ2IvbWlkZWEvTWlkZWFCbGVCcmlkZ2UkMjsAIExjb20vcWdiL21pZGVhL01pZGVhQmxlQnJpZGdlJDM7AB5M"
+    "Y29tL3FnYi9taWRlYS9NaWRlYUJsZUJyaWRnZTsAIkxkYWx2aWsvYW5ub3RhdGlvbi9FbmNsb3NpbmdDbGFzczsAI0xkYWx2"
+    "aWsvYW5ub3RhdGlvbi9FbmNsb3NpbmdNZXRob2Q7AB5MZGFsdmlrL2Fubm90YXRpb24vSW5uZXJDbGFzczsAHUxkYWx2aWsv"
+    "YW5ub3RhdGlvbi9TaWduYXR1cmU7ABVMamF2YS9sYW5nL0NoYXJhY3RlcjsAE0xqYXZhL2xhbmcvSW50ZWdlcjsAEkxqYXZh"
+    "L2xhbmcvT2JqZWN0OwAUTGphdmEvbGFuZy9SdW5uYWJsZTsAEkxqYXZhL2xhbmcvU3RyaW5nOwAZTGphdmEvbGFuZy9TdHJp"
+    "bmdCdWlsZGVyOwAVTGphdmEvbGFuZy9UaHJvd2FibGU7ABZMamF2YS91dGlsL0FycmF5RGVxdWU7ABZMamF2YS91dGlsL0Fy"
+    "cmF5RGVxdWU8ABRMamF2YS91dGlsL0l0ZXJhdG9yOwAQTGphdmEvdXRpbC9MaXN0OwAQTGphdmEvdXRpbC9MaXN0PAAQTGph"
+    "dmEvdXRpbC9VVUlEOwAsTGphdmEvdXRpbC9jb25jdXJyZW50L0NvbmN1cnJlbnRMaW5rZWRRdWV1ZTsALExqYXZhL3V0aWwv"
+    "Y29uY3VycmVudC9Db25jdXJyZW50TGlua2VkUXVldWU8AAlNQVhfUVVFVUUADk1pZGVhQmxlQnJpZGdlABNNaWRlYUJsZUJy"
+    "aWRnZS5qYXZhAAtOT1RJRllfVVVJRAANUFJFRkVSUkVEX01UVQAHU0RLX0lOVAAIU1ZDX1VVSUQAA1RBRwABVgACVkkAA1ZJ"
+    "TAACVkwAA1ZMSQAEVkxJSQADVkxMAARWTExJAARWTExMAApXUklURV9VVUlEAAFaAAJaSQACWkwAA1pMSgADWkxMAANaTFoA"
+    "AlpaAAFbAAJbQgAEW0I+OwATW0xqYXZhL2xhbmcvU3RyaW5nOwAKYWNjZXNzJDAwMAAKYWNjZXNzJDEwMAALYWNjZXNzJDEw"
+    "MDAAC2FjY2VzcyQxMDAyAAthY2Nlc3MkMTAwOAALYWNjZXNzJDExMDAAC2FjY2VzcyQxMjAwAAthY2Nlc3MkMTMwMgALYWNj"
+    "ZXNzJDE0MDIAC2FjY2VzcyQxNTAyAAthY2Nlc3MkMTYwMAALYWNjZXNzJDE2MDIAC2FjY2VzcyQxNjA4AAthY2Nlc3MkMTcw"
+    "MAALYWNjZXNzJDE4MDAAC2FjY2VzcyQxOTAyAAphY2Nlc3MkMjAwAAthY2Nlc3MkMjAwMAALYWNjZXNzJDIxMDAAC2FjY2Vz"
+    "cyQyMjAwAAthY2Nlc3MkMjMwMgALYWNjZXNzJDI0MDAAC2FjY2VzcyQyNTAwAAphY2Nlc3MkMzAwAAphY2Nlc3MkNDAwAAph"
+    "Y2Nlc3MkNTAwAAphY2Nlc3MkNjAwAAphY2Nlc3MkNzAwAAphY2Nlc3MkODAwAAphY2Nlc3MkOTAwAAthY2Nlc3NGbGFncwAH"
+    "YWRhcHRlcgAHYWRkTGFzdAAKYXBwQ29udGV4dAAGYXBwZW5kAA1hdHRhY2hDb250ZXh0AAlibHVldG9vdGgABWJ1aWxkAARj"
+    "Y2NkAAtjY2NkRGVsYXlNcwALY2NjZFJldHJpZXMABmNoYXJBdAAFY2xlYXIABWNsb3NlAAdjb25uZWN0AAtjb25uZWN0R2F0"
+    "dAASZGVzY3JpcHRvckF0dGVtcHRzAAVkaWdpdAAKZGlzY29ubmVjdAAIZGlzY292ZXIAEGRpc2NvdmVyU2VydmljZXMAEWRp"
+    "c2NvdmVyeUF0dGVtcHRzABZkb3dufENDQ0Qg5YaZ5YWl5aSx6LSlIHN0YXR1cz0AFmRvd258Q0NDRCDlhpnlhaXooqvmi5Ln"
+    "u50gcHJvcHM9ABZkb3dufEdBVFQg54q25oCB6ZSZ6K+vIHN0YXR1cz0AHmRvd258ZGlzY292ZXJTZXJ2aWNlcyDov5Tlm54g"
+    "ZmFsc2UAK2Rvd258c2V0Q2hhcmFjdGVyaXN0aWNOb3RpZmljYXRpb24g6L+U5ZueIGZhbHNlABNkb3dufOacjeWKoeWPkeeO"
+    "sOWksei0pSBzdGF0dXM9AA1kb3dufOacjeWKoeWPkeeOsOWksei0pTogABhkb3dufOacquaJvuWIsCBGRkEwL0ZGQTEvRkZB"
+    "MiAACmRvd2586K6+5aSH5bey5pat5byAAA1kb3dufOmAmuefpeiuoumYheWksei0pTogAAtkcmFpbkxvY2tlZAALZHVtcC1l"
+    "cnJvcjoADGR1bXBTZXJ2aWNlcwAIZW1pdFNjYW4AFWVycm9yfGNvbm5lY3RHYXR0IOi/lOWbnuepugAOZXJyb3J85omr5o+P"
+    "5ZCv5Yqo5aSx6LSlOiAADGVycm9yfOaJvuS4jeWIsOiuvuWkhyAAD2Vycm9yfOacrOacuuayoeacieiTneeJmemAgumFjeWZ"
+    "qAANZXJyb3J86JOd54mZ5omr5o+P5LiN5Y+v55SoAAtlcnJvcnzok53niZnmnKrlvIDlkK8ADGVycm9yfOi/nuaOpeWksei0"
+    "pTogAApldmVudFF1ZXVlAAhmb3JEaWdpdAAKZnJvbVN0cmluZwAEZ2F0dAAKZ2F0dCBjbG9zZQAMZ2F0dENhbGxiYWNrAANn"
+    "ZXQACmdldEFkYXB0ZXIACmdldEFkZHJlc3MAFWdldEFwcGxpY2F0aW9uQ29udGV4dAAVZ2V0Qmx1ZXRvb3RoTGVTY2FubmVy"
+    "AAhnZXRCeXRlcwARZ2V0Q2hhcmFjdGVyaXN0aWMADWdldERlc2NyaXB0b3IACWdldERldmljZQANZ2V0TWFpbkxvb3BlcgAN"
+    "Z2V0UHJvcGVydGllcwAPZ2V0UmVtb3RlRGV2aWNlAAdnZXRSc3NpAA1nZXRTY2FuUmVjb3JkAApnZXRTZXJ2aWNlAAtnZXRT"
+    "ZXJ2aWNlcwAQZ2V0U3lzdGVtU2VydmljZQAHZ2V0VXVpZAAIZ2V0VmFsdWUAB2hhc05leHQAA2hleAAHaXNFbXB0eQAJaXNF"
+    "bmFibGVkAAhpdGVyYXRvcgAGbGVuZ3RoAAttYWluSGFuZGxlcgAEbmFtZQAEbmV4dAAGbm90aWZ5AApub3RpZnlDaGFyAAtu"
+    "b3RpZnlQcm9wcwALbm90aWZ5UXVldWUABW9mZmVyABJvbkJhdGNoU2NhblJlc3VsdHMAF29uQ2hhcmFjdGVyaXN0aWNDaGFu"
+    "Z2VkABVvbkNoYXJhY3RlcmlzdGljV3JpdGUAF29uQ29ubmVjdGlvblN0YXRlQ2hhbmdlABFvbkRlc2NyaXB0b3JXcml0ZQAM"
+    "b25NdHVDaGFuZ2VkAAxvblNjYW5GYWlsZWQADG9uU2NhblJlc3VsdAAUb25TZXJ2aWNlc0Rpc2NvdmVyZWQACHBhcnNlSW50"
+    "AARwb2xsAAlwb2xsRXZlbnQAEHBvbGxOb3RpZmljYXRpb24ACHBvbGxTY2FuAAtwb3N0RGVsYXllZAAMcHJlZmVycmVkTXR1"
+    "AApwcm9wZXJ0aWVzAAlwdXNoRXZlbnQABnJlYWR5fAALcmVtb3ZlRmlyc3QACnJlcXVlc3RNdHUAA3J1bgALc2NhbiByZXN1"
+    "bHQADHNjYW5DYWxsYmFjawAJc2NhblF1ZXVlAAlzY2FuZmFpbHwAB3NjYW5uZXIADHNjaGVkdWxlQ2NjZAAdc2V0Q2hhcmFj"
+    "dGVyaXN0aWNOb3RpZmljYXRpb24ACnNldE9wdGlvbnMAC3NldFNjYW5Nb2RlAAhzZXRWYWx1ZQAMc2V0V3JpdGVUeXBlAARz"
+    "aXplAAVzcGxpdAAJc3RhcnRTY2FuAAVzdGF0ZQAGc3RhdHVzAAhzdG9wU2NhbgAGdGhpcyQwAAh0b1N0cmluZwAEdHJpbQAF"
+    "dW5oZXgAC3ZhbCRjdXJyZW50AAp2YWwkdGFyZ2V0AAV2YWx1ZQAHdmFsdWVPZgABdwAJd3JpdGVDY2NkAAl3cml0ZUNoYXIA"
+    "E3dyaXRlQ2hhcmFjdGVyaXN0aWMAD3dyaXRlRGVzY3JpcHRvcgAId3JpdGVIZXgADXdyaXRlSW5GbGlnaHQACndyaXRlUXVl"
+    "dWUABndyaXRlfAABfABrfn5EOHsiYmFja2VuZCI6ImRleCIsImNvbXBpbGF0aW9uLW1vZGUiOiJkZWJ1ZyIsImhhcy1jaGVj"
+    "a3N1bXMiOmZhbHNlLCJtaW4tYXBpIjoyNywidmVyc2lvbiI6IjMuMC40MS1zYzAzIn0AAh4BggIcBBcCF0QXKBcMAhwBggIa"
+    "aQIdAoMBBAjOAR4CHAGCAho2Ah0CgwEEAM4BHgIbAYICGBoCHAGCAhpnAh4BggIcBhcCF0cXPRcLFz0XAwIeAYICHAMXRxc9"
+    "FwsCHgGCAhwCF0EXYwAAAgMpgIAEoB4BArgeKwHwHwEBsCABAewgAAIBAQGQIAGQIC6AgASEIS8BpCEAAAEGMICABMAhMQHY"
+    "IQEBuCIBAawjAQHYJAEBoCYBAbgmAAEBAQOQIDeAgATkKTgBgCocADYABBoBGgEaARoBGgEaARoBCgEKAQoBCgEKAQoBCgEa"
+    "AQoBGgEaAQoBGgEKAQoBGgEKAUoBCgEKARo5iIAEuDkBgYAEkDsBiCCoOwGIIIg5AYggnDIBiCC0MgGIIMwyAYgg3CsBiCDU"
+    "NAGIIJQrAYggrCsBiCDEKwGIIOwyAYgghDMBiCCcMwGIIMA7AYggvDMBiCDUMwGIIPA0AYggkDgBiCDYOwGIIKA5AYgg9CsB"
+    "iCD8KgGIIPA7AYggiDwBiCDsMwGIIKA8AYggqDgBiCDAOAGIINg4AYgg8DgBCrQqAQq4PAEJ3DwBCYwsAQqAPgEK/D4BCow1"
+    "AQqwNgEJhDQBCphAAQmkNwEJyDcBCew3AQrIQAEK5EABCZxBAQm4LgEJvDQBCcBCAQqgMQEKkEMBCcgwBh4kkAEeJPcAHhdJ"
+    "AQAAAAs3AAACAAAAGjcAACE3AAACAAAAKzcAADI3AAACAAAAPDcAACE3AAACAAAAQzcAACE3AAABAAAASjcAAAEAAABdNwAA"
+    "AQAAAGo3AAAgOQAAAAAAAAEAAAAAAAAAKwAAABg5AAAsOQAAAAAAAAAAAAAAAAAAODkAAAAAAAAAAAAAAAAAAEQ5AAAAAAAA"
+    "AAAAAAAAAAAAAAAABAAAAAEAAAAAAAAAEgAAAFg5AAAXAAAAWDkAABoAAABYOQAAHwAAAGA5AABiAAAAUDkAABEAAAAAAAAA"
+    "AQAAAAAAAAABAAAADwEAAHAAAAACAAAALwAAAKwEAAADAAAATAAAAGgFAAAEAAAAIAAAAPgIAAAFAAAAkQAAAPgJAAAGAAAA"
+    "BQAAAIAOAAABIAAARgAAACAPAAADIAAAKgAAAKkiAAABEAAAIQAAABAlAAACIAAADwEAADImAAAEIAAACgAAAAs3AAAAIAAA"
+    "BQAAAHU3AAAFIAAAAQAAAAw5AAADEAAACAAAABg5AAAGIAAABQAAAGg5AAAAEAAAAQAAAOg5AAA="
+)
+
+
+def _bridge_dex_path():
+    """确保 midea_bridge.dex 落地：优先用已存在且 md5 一致的文件，否则从内嵌 base64 写出。"""
+    import base64
+    import hashlib
+    data = base64.b64decode(_BRIDGE_DEX_B64 or "")
+    if not data:
+        raise RuntimeError("midea_bridge.dex 为空")
+    digest = hashlib.md5(data).hexdigest()
+    candidates = []
+    try:
+        import runtime_pip
+        base = runtime_pip.FILES_DIR
+        candidates.append(os.path.join(base, "midea_bridge.dex"))
+        candidates.append(os.path.join(base, "site-packages", "midea_bridge.dex"))
+    except Exception:
+        pass
+    try:
+        candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "midea_bridge.dex"))
+    except Exception:
+        pass
+    for path in candidates:
+        try:
+            if os.path.exists(path) and hashlib.md5(open(path, "rb").read()).hexdigest() == digest:
+                return path
+        except Exception:
+            continue
+    for path in candidates:
+        try:
+            with open(path, "wb") as handle:
+                handle.write(data)
+            return path
+        except Exception:
+            continue
+    return None
+
+
+_BRIDGE = {}
+_BRIDGE_SIG = {
+    "startScan": ("android.content.Context",),
+    "connect": ("android.content.Context", "java.lang.String"),
+    "writeHex": ("java.lang.String",),
+    "setOptions": ("java.lang.String",),
+}
+
+
+def _bridge_class():
+    """用 DexClassLoader 载入 Java 桥（Chaquopy 无法继承抽象回调类，只能走 dex）。"""
+    cls = _BRIDGE.get("cls")
+    if cls is not None:
+        return cls
+    path = _bridge_dex_path()
+    if not path:
+        raise RuntimeError("缺少 midea_bridge.dex")
+    from java import jclass
+    from java.lang import Thread
+    loader_cls = jclass("dalvik.system.DexClassLoader")
+    parent = Thread.currentThread().getContextClassLoader()
+    loader = loader_cls(path, os.path.dirname(path), None, parent)
+    cls = loader.loadClass("com.qgb.midea.MideaBleBridge")
+    _BRIDGE["cls"] = cls
+    _BRIDGE["loader"] = loader
+    _BRIDGE["methods"] = {}
+    return cls
+
+
+def _bridge(name, *args):
+    """调用桥的静态方法（只用到 String/boolean/int/Context 参数）。"""
+    cls = _bridge_class()
+    method = _BRIDGE["methods"].get(name)
+    if method is None:
+        from java import jclass
+        names = _BRIDGE_SIG.get(name) or ()
+        if names:
+            method = cls.getMethod(name, *[jclass(item) for item in names])
+        else:
+            method = cls.getMethod(name)
+        _BRIDGE["methods"][name] = method
+    return method.invoke(None, *args)
+
+
+class BleLink:
+    """扫描 + GATT 连接：Android 回调在 Java 桥里，这里轮询字符串事件。"""
+
+    def __init__(self, context, engine):
+        self.context = context
+        self.engine = engine
+        self.devices = {}
+        self.ready = False
+        self.scanning = False
+        self.closed = False
+        self._lock = threading.RLock()
+        self._bridge_ok = None
+        self._poll_stop = False
+        self._poller = None
+
+    # ---------------- 权限
+    def missing_permissions(self):
+        wanted = []
+        if _sdk_int() >= 31:
+            wanted = ["android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_CONNECT"]
+        else:
+            wanted = ["android.permission.ACCESS_FINE_LOCATION"]
+        missing = []
+        for name in wanted:
+            try:
+                if int(self.context.checkSelfPermission(name)) != 0:
+                    missing.append(name)
+            except Exception as error:
+                _log("checkSelfPermission", error)
+        return missing
+
+    def request_permissions(self):
+        missing = self.missing_permissions()
+        if not missing:
+            return True
+        try:
+            self.context.requestPermissions(missing, 0x4D42)
+        except Exception as error:
+            _log("requestPermissions", error)
+        return False
+
+    # ---------------- Java 桥
+    def _ensure_bridge(self):
+        if self._bridge_ok is None:
+            try:
+                _bridge_class()
+                self._bridge_ok = True
+            except Exception as error:
+                _log("load midea_bridge", error)
+                self._bridge_ok = False
+                self.engine.set_error("BLE 桥加载失败: %s" % error)
+        return bool(self._bridge_ok)
+
+    def _ensure_poller(self):
+        if self._poller is not None and self._poller.is_alive():
+            return
+        self._poll_stop = False
+        self._poller = threading.Thread(target=self._poll_loop, daemon=True)
+        self._poller.start()
+
+    def _poll_loop(self):
+        while not self._poll_stop:
+            try:
+                for _ in range(80):
+                    line = _bridge("pollScan")
+                    if not line:
+                        break
+                    self._on_scan_line(str(line))
+                for _ in range(80):
+                    line = _bridge("pollEvent")
+                    if not line:
+                        break
+                    self._on_event_line(str(line))
+                for _ in range(80):
+                    line = _bridge("pollNotification")
+                    if not line:
+                        break
+                    self.engine.feed(bytes.fromhex(str(line)))
+            except Exception as error:
+                _log("ble poll", error)
+                time.sleep(0.3)
+            time.sleep(0.05)
+
+    # ---------------- 扫描
+    def start_scan(self):
+        if not self._ensure_bridge():
+            return False
+        if not self.request_permissions():
+            self.engine.set_error("正在申请蓝牙/定位权限，授权后再点扫描")
+            return False
+        self.stop_scan()
+        self.devices.clear()
+        self.engine.set_scanning(True)
+        try:
+            accepted = bool(_bridge("startScan", self.context))
+        except Exception as error:
+            _log("startScan", error)
+            accepted = False
+        if not accepted:
+            self.engine.set_scanning(False)
+            return False
+        self.scanning = True
+        self.closed = False
+        self._ensure_poller()
+        return True
+
+    def stop_scan(self):
+        self.scanning = False
+        self.engine.set_scanning(False)
+        if _BRIDGE.get("cls") is None:
+            return
+        try:
+            _bridge("stopScan")
+        except Exception as error:
+            _log("stopScan", error)
+
+    def _on_scan_line(self, line):
+        try:
+            parts = line.split("|")
+            if len(parts) < 3:
+                return
+            address = parts[0]
+            rssi = int(parts[1])
+            raw_hex = parts[2]
+            raw = bytes.fromhex(raw_hex) if raw_hex else b""
+            payload = _longest_manufacturer(raw, _MIDEA_COMPANY_ID)
+            if not payload or payload[0] != 0x01:
+                return
+            previous = self.devices.get(address)
+            if previous is not None and len(previous["payload"]) >= len(payload):
+                return
+            self.devices[address] = {
+                "address": address,
+                "name": "",
+                "rssi": rssi,
+                "payload": payload,
+                "advertisData": _build_advertis_data(payload, address),
+            }
+            self.engine.set_devices(self.device_list())
+        except Exception as error:
+            _log("scan parse", error)
+
+    def _on_event_line(self, line):
+        kind, _, detail = line.partition("|")
+        if kind == "ready":
+            self.ready = True
+            self.engine.link_ready()
+            return
+        if kind == "scanfail":
+            self.engine.set_error("扫描失败 code=%s" % detail)
+            self.stop_scan()
+            return
+        if kind == "write":
+            self.engine.note("写入失败 status=%s" % detail)
+            return
+        if kind == "down":
+            self.ready = False
+            self.engine.link_down(detail or "连接已断开")
+            return
+        if kind == "error":
+            self.ready = False
+            self.engine.link_down(detail or "蓝牙错误")
+            return
+
+    def device_list(self):
+        items = sorted(self.devices.values(), key=lambda item: -item["rssi"])
+        return [{"address": item["address"], "name": item["name"], "rssi": item["rssi"],
+                 "payload_len": len(item["payload"]),
+                 "handshakable": item["advertisData"] is not None} for item in items]
+
+    # ---------------- 连接
+    def connect(self, address):
+        item = self.devices.get(address)
+        if item is None:
+            self.engine.set_error("设备不在扫描列表里: %s" % address)
+            return False
+        if item["advertisData"] is None:
+            self.engine.set_error("该设备广播数据不完整，无法握手")
+            return False
+        if not self._ensure_bridge():
+            return False
+        self.stop_scan()
+        try:
+            _bridge("close")
+        except Exception as error:
+            _log("bridge close", error)
+        self.closed = False
+        self.ready = False
+        self.engine.begin_handshake(item)
+        self._ensure_poller()
+        try:
+            accepted = bool(_bridge("connect", self.context, address))
+        except Exception as error:
+            _log("bridge connect", error)
+            accepted = False
+        if not accepted:
+            self.engine.set_error("连接失败")
+            return False
+        return True
+
+    def close(self):
+        self.ready = False
+        self.scanning = False
+        self.closed = True
+        self._poll_stop = True
+        if _BRIDGE.get("cls") is None:
+            return
+        try:
+            _bridge("stopScan")
+        except Exception as error:
+            _log("stopScan", error)
+        try:
+            _bridge("close")
+        except Exception as error:
+            _log("bridge close", error)
+
+    # ---------------- 写入
+    def write(self, data):
+        if not self.ready:
+            return False
+        try:
+            return bool(_bridge("writeHex", bytes(data).hex()))
+        except Exception as error:
+            _log("bridge write", error)
+            return False
+
+
+def _longest_manufacturer(raw, company_id):
+    """从原始 AD 数据里取指定厂商的最长负载（与 APK 的解析等价）。"""
+    if not raw:
+        return None
+    longest = None
+    position = 0
+    size = len(raw)
+    while position + 1 < size:
+        length = raw[position]
+        if length == 0 or position + length >= size:
+            break
+        if raw[position + 1] == 0xFF and length >= 3 and position + 4 <= size:
+            ident = raw[position + 2] | (raw[position + 3] << 8)
+            if ident == company_id:
+                end = min(position + 1 + length, size)
+                payload = raw[position + 4:end]
+                if longest is None or len(payload) > len(longest):
+                    longest = payload
+        position += length + 1
+    return longest
+
+
+def _build_advertis_data(payload, address):
+    """0xAC + SN8 + MAC6，MAC 优先取负载尾部，否则用 Android 扫描地址补齐。"""
+    if not payload or len(payload) < 9 or payload[0] != 0x01:
+        return None
+    result = bytearray(15)
+    result[0] = 0xAC
+    result[1:9] = payload[1:9]
+    if len(payload) >= 25:
+        for index in range(6):
+            result[9 + index] = payload[24 - index]
+        return bytes(result)
+    mac = _parse_mac(address)
+    if mac is None:
+        return None
+    result[9:15] = mac
+    return bytes(result)
+
+
+def _parse_mac(address):
+    parts = str(address or "").split(":")
+    if len(parts) != 6 or any(len(item) != 2 for item in parts):
+        return None
+    try:
+        return bytes(int(item, 16) for item in parts)
+    except ValueError:
+        return None
+
+
+# ============================================================ 协议引擎（后台线程）
+
+class Engine:
+    """持有 BLE 链路与握手状态，串行执行握手/查询/控制。"""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.queue = queue.Queue()
+        self.thread = None
+        self.running = False
+        self.ble = None
+        self.context = None
+        self.ui = None
+
+        self.phase = ""
+        self.hs = None
+        self.advertis_data = None
+        self.open_id6 = None
+        self.order = 0
+        self.ac = ACState()
+        self.status = None
+        self.op = None
+        self.error = None
+        self.logs = []
+        self.devices = []
+        self.scanning = False
+        self._recv = b""
+        self._next_send = 0.0
+        self._tries = 0
+        self._deadline = 0.0
+        self._state = {
+            "connection": "idle",             # idle / connecting / connected
+            "address": "",
+            "device": "",
+            "power": False,
+            "mode": "cool",
+            "temperature": 26.0,
+            "fan": "auto",
+            "up_down": False,
+            "left_right": False,
+            "indoor": None,
+            "outdoor": None,
+            "error": None,
+            "timing": {"kind": "", "minutes": 0},
+        }
+
+    # ---------------- 生命周期
+    def start(self):
+        with self.lock:
+            if self.running:
+                return
+            self.running = True
+        self.thread = threading.Thread(target=self._run, name="midea-engine", daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        with self.lock:
+            self.running = False
+        if self.ble is not None:
+            try:
+                self.ble.stop_scan()
+            except Exception as error:
+                _log("stop scan", error)
+        self.put(("stop", None))
+
+    def attach(self, context, ui_callback):
+        self.context = context
+        self.ui = ui_callback
+        if self.ble is None and context is not None:
+            self.ble = BleLink(context, self)
+
+    def put(self, event):
+        self.queue.put(event)
+
+    # ---------------- 状态
+    def snapshot(self):
+        with self.lock:
+            data = dict(self._state)
+            data["logs"] = list(self.logs[-14:])
+            data["scanning"] = self.scanning
+            data["devices"] = list(self.devices)
+            return data
+
+    def _publish(self):
+        callback = self.ui
+        if callback is not None:
+            _post(callback)
+
+    def note(self, message):
+        with self.lock:
+            self.logs.append("%s %s" % (time.strftime("%H:%M:%S"), message))
+            if len(self.logs) > 80:
+                del self.logs[:40]
+        _trace(message)
+        self._publish()
+
+    def set_error(self, message):
+        with self.lock:
+            self._state["error"] = str(message)
+        self.note("错误: %s" % message)
+
+    def set_scanning(self, flag):
+        with self.lock:
+            self.scanning = bool(flag)
+        self._publish()
+
+    def set_timing(self, kind, minutes):
+        """记录本地下发的定时设定（0xC0 状态帧不回传定时字段）。"""
+        with self.lock:
+            self._state["timing"] = {"kind": str(kind or ""), "minutes": int(minutes or 0)}
+
+    def set_devices(self, devices):
+        with self.lock:
+            self.devices = list(devices)
+        self._publish()
+
+    def begin_handshake(self, item):
+        with self.lock:
+            self.phase = ""
+            self.hs = None
+            self.advertis_data = item["advertisData"]
+            self.open_id6 = secrets.token_bytes(6)
+            self.ac = ACState()
+            self.status = None
+            self.op = None
+            self._recv = b""
+            self._state.update({"connection": "connecting", "address": item["address"],
+                                "device": item.get("name") or item["address"], "error": None,
+                                "timing": {"kind": "", "minutes": 0}})
+        self.note("开始连接 %s" % item["address"])
+
+    def link_ready(self):
+        self.put(("ready", None))
+
+    def link_down(self, reason):
+        self.put(("down", reason))
+
+    def feed(self, payload):
+        self.put(("bytes", payload))
+
+    # ---------------- 后台循环
+    def _run(self):
+        while True:
+            with self.lock:
+                if not self.running:
+                    return
+            try:
+                event = self.queue.get(timeout=0.05)
+            except queue.Empty:
+                event = None
+            try:
+                if event is not None:
+                    self._handle(event)
+                self._tick()
+            except BaseException as error:
+                _log("engine loop", error)
+
+    def _handle(self, event):
+        kind, payload = event
+        if kind == "stop":
+            if self.ble is not None:
+                self.ble.close()
+            with self.lock:
+                self.phase = ""
+                self._state["connection"] = "idle"
+            return
+        if kind == "ready":
+            self._start_handshake()
+            return
+        if kind == "down":
+            with self.lock:
+                self.phase = ""
+                self.op = None
+                self._state["connection"] = "idle"
+            self.note("链路断开: %s" % payload)
+            self._publish()
+            return
+        if kind == "bytes":
+            self._recv += payload
+            self._split_frames()
+            return
+        if kind == "connect":
+            self.put(("_connect_now", payload))
+            return
+        if kind == "_connect_now":
+            if self.ble is not None:
+                self.ble.connect(payload)
+            return
+        if kind == "disconnect":
+            if self.ble is not None:
+                self.ble.stop_scan()
+                self.ble.close()
+            with self.lock:
+                self.phase = ""
+                self.op = None
+                self._state["connection"] = "idle"
+            self.note("已断开")
+            return
+        if kind == "op":
+            self._start_op(payload)
+            return
+
+    def _start_handshake(self):
+        with self.lock:
+            if self.advertis_data is None:
+                return
+            try:
+                self.hs = Handshake(self.advertis_data, self.open_id6)
+            except Exception as error:
+                self.set_error("握手初始化失败: %s" % error)
+                return
+            self.phase = "c1"
+            self._tries = 0
+            self._next_send = time.monotonic() + 0.3
+            self._deadline = time.monotonic() + 30.0
+        self.note("开始握手")
+
+    def _split_frames(self):
+        frames = []
+        with self.lock:
+            buf = self._recv
+            while True:
+                index = -1
+                for pos in range(0, max(0, len(buf) - 1)):
+                    if buf[pos] == 0xAA and buf[pos + 1] == 0x55:
+                        index = pos
+                        break
+                if index < 0:
+                    self._recv = b""
+                    break
+                if index > 0:
+                    buf = buf[index:]
+                if len(buf) < 3:
+                    self._recv = buf
+                    break
+                total = 2 + buf[2]
+                if len(buf) < total:
+                    self._recv = buf
+                    break
+                frames.append(buf[:total])
+                buf = buf[total:]
+            if not frames:
+                self._recv = buf
+        for frame in frames:
+            self._on_frame(frame)
+
+    def _on_frame(self, frame):
+        with self.lock:
+            hs = self.hs
+            phase = self.phase
+        if hs is None:
+            return
+        _trace("RX %s" % _hex(frame))
+        try:
+            info = hs.on_recv(frame)
+        except Exception as error:
+            _log("frame decode", error)
+            return
+        kind = info["kind"]
+        if kind == "c1":
+            if phase != "c1":
+                return
+            if info["result"] == 1:
+                self._enter_biz()
+            else:
+                with self.lock:
+                    self.phase = "c2"
+                    self._tries = 0
+                    self._next_send = time.monotonic()
+                    self._c2_frame = hs.build_c2()
+                self.note("收到 c1，进入 c2")
+        elif kind == "c2":
+            if phase != "c2":
+                return
+            peer = info.get("peer_pub64") or b""
+            if len(peer) != 64:
+                self.note("c2 公钥长度异常: %d" % len(peer))
+                return
+            try:
+                private, public = create_keypair()
+                session_key = derive_session_key(private, peer)
+            except Exception as error:
+                self.set_error("会话密钥派生失败: %s" % error)
+                return
+            with self.lock:
+                hs.peer_pub64 = peer
+                hs.my_pri, hs.my_pub64 = private, public
+                hs.session_key = session_key
+                self.phase = "c3"
+                self._tries = 0
+                self._next_send = time.monotonic()
+                self._c3_frame = hs.build_c3()
+            self.note("收到 c2，进入 c3")
+        elif kind == "c3":
+            if phase != "c3":
+                return
+            if info["result"] == 1:
+                self._enter_biz()
+            else:
+                self.set_error("c3 result=0（sessionKey/advertisData 校验未过）")
+                with self.lock:
+                    self.phase = ""
+                    self._state["connection"] = "idle"
+        elif kind == "biz":
+            body = info.get("biz_body") or b""
+            try:
+                status = parse_status_frame(body)
+            except Exception as error:
+                _log("parse status", error)
+                return
+            self._apply_status(status)
+            with self.lock:
+                op = self.op
+                if op is not None:
+                    self.op = None
+            if op is not None:
+                self.note("操作完成: %s" % op.get("label", ""))
+        elif kind == "sec_error":
+            self.note("安全层错误帧")
+
+    def _enter_biz(self):
+        with self.lock:
+            self.phase = "biz"
+            self._state["connection"] = "connected"
+            self.op = None
+        self.note("握手完成，已连接")
+        self._publish()
+        self._start_op({"kind": "query", "label": "初始查询"})
+
+    def _apply_status(self, status):
+        mode_name = status.get("mode_name") or "cool"
+        wind_name = status.get("wind_name") or "auto"
+        with self.lock:
+            self.status = status
+            self.ac.run_status = int(status.get("power") or 0)
+            self.ac.mode = int(status.get("mode") or MODE_COOL)
+            self.ac.temp_set = float(status.get("temp_set") or 26.0)
+            if float(status.get("temp_set2") or 0) > 0:
+                self.ac.temp_set2 = float(status["temp_set2"])
+            self.ac.wind_speed = int(status.get("wind_speed") or WIND_AUTO)
+            self.ac.eco_func = int(status.get("eco") or 0)
+            self.ac.strong = int(status.get("strong") or 0)
+            self.ac.elec_heat = int(status.get("elec_heat") or 0)
+            self.ac.temp_mode_switch = 0
+            self._state.update({
+                "power": bool(status.get("power")),
+                "mode": mode_name,
+                "temperature": float(status.get("temp_set") or 26.0),
+                "fan": wind_name,
+                "up_down": bool(status.get("swing_ud")),
+                "left_right": bool(status.get("swing_lr")),
+                "indoor": status.get("temp_in"),
+                "outdoor": status.get("temp_out"),
+                "error": None,
+            })
+        self._publish()
+
+    # ---------------- 业务操作
+    def request(self, mutate, label):
+        self.put(("op", {"mutate": mutate, "label": label}))
+
+    def _start_op(self, spec):
+        with self.lock:
+            if self.phase != "biz" or self.hs is None:
+                self.set_error("尚未连接")
+                return
+            if self.op is not None:
+                self.note("上一个操作还没结束，忽略: %s" % spec.get("label", ""))
+                return
+            try:
+                if spec.get("kind") == "query":
+                    payload = build_query_frame(self._next_order(), 0)
+                else:
+                    mutate = spec.get("mutate")
+                    if mutate is not None:
+                        mutate(self.ac)
+                    self.ac.order = self._next_order()
+                    payload = build_control_frame(self.ac)
+            except Exception as error:
+                self.set_error("构造帧失败: %s" % error)
+                return
+            self.op = {"payload": payload, "label": spec.get("label", ""), "tries": 0,
+                       "next": time.monotonic(), "deadline": time.monotonic() + 30.0}
+        self._send_op()
+
+    def _next_order(self):
+        self.order = self.order % 255 + 1
+        return self.order
+
+    def _send_op(self):
+        with self.lock:
+            op = self.op
+            hs = self.hs
+        if op is None or hs is None or self.ble is None:
+            return
+        try:
+            frame = hs.build_biz(op["payload"])
+        except Exception as error:
+            self.set_error("加密失败: %s" % error)
+            return
+        _trace("TX %s" % _hex(frame))
+        if not self.ble.write(frame):
+            self.set_error("写入失败（链路断开）")
+            return
+        with self.lock:
+            op["tries"] += 1
+            op["next"] = time.monotonic() + 3.0
+
+    # ---------------- 定时重发
+    def _tick(self):
+        now = time.monotonic()
+        with self.lock:
+            phase = self.phase
+            due = now >= self._next_send
+            op = self.op
+        if phase == "c1" and due:
+            with self.lock:
+                if self._tries >= 15:
+                    self.set_error("握手超时（c1 无响应）")
+                    self.phase = ""
+                    self._state["connection"] = "idle"
+                    return
+                self._tries += 1
+                self._next_send = now + 1.5
+                hs = self.hs
+            if hs is not None and self.ble is not None:
+                self.ble.write(hs.build_c1())
+        elif phase == "c2" and due:
+            with self.lock:
+                if self._tries >= 8:
+                    self.set_error("握手超时（c2 无响应）")
+                    self.phase = ""
+                    self._state["connection"] = "idle"
+                    return
+                self._tries += 1
+                self._next_send = now + 1.2
+                frame = getattr(self, "_c2_frame", None)
+            if frame is not None and self.ble is not None:
+                self.ble.write(frame)
+        elif phase == "c3" and due:
+            with self.lock:
+                if self._tries >= 8:
+                    self.set_error("握手超时（c3 无响应）")
+                    self.phase = ""
+                    self._state["connection"] = "idle"
+                    return
+                self._tries += 1
+                self._next_send = now + 1.2
+                frame = getattr(self, "_c3_frame", None)
+            if frame is not None and self.ble is not None:
+                self.ble.write(frame)
+        if op is not None and now >= op["next"]:
+            if op["tries"] >= 4 or now >= op["deadline"]:
+                with self.lock:
+                    self.op = None
+                self.set_error("业务无回包: %s" % op.get("label", ""))
+            else:
+                self._send_op()
+
+
+# ============================================================ 界面
+
+_PAGE_BG = "#F5F6F8"
+_BAR_BG = "#FFFFFF"
+_INK = "#1F2937"
+_MUTED = "#6B7280"
+_ACCENT = "#1A73E8"
+_LINE = "#E8EBF0"
+_SOFT = "#F1F3F5"
+_OK = "#0F9D58"
+_WARN = "#D93025"
+
+_ENGINE = Engine()
+
+
+def _apply_timing(ac, kind, minutes):
+    """把“N 分钟后开/关机”写进控制帧状态（timing_type=0 为相对分钟模式）。"""
+    kind = str(kind or "").lower()
+    minutes = int(minutes or 0)
+    ac.timing_type = 0
+    ac.timing_on_switch = 0
+    ac.timing_off_switch = 0
+    ac.timing_on_minute = 0
+    ac.timing_off_minute = 0
+    ac.timing_is_valid = 0 if kind == "clear" else 1
+    if kind == "off":
+        ac.timing_off_switch = 1
+        ac.timing_off_minute = minutes
+    elif kind == "on":
+        ac.timing_on_switch = 1
+        ac.timing_on_minute = minutes
+    _ENGINE.set_timing("" if kind == "clear" else kind, minutes)
+
+
+def _runnable_class():
+    cls = _PROXIES.get("runnable")
+    if cls is None:
+        from java import dynamic_proxy
+        from java.lang import Runnable
+
+        class RunnableProxy(dynamic_proxy(Runnable)):
+            def __init__(self, fn=None):
+                super().__init__()
+                self.fn = fn
+
+            def run(self):
+                if self.fn is not None:
+                    try:
+                        self.fn()
+                    except BaseException as error:
+                        _log("runnable", error)
+
+        cls = _PROXIES["runnable"] = RunnableProxy
+    return cls
+
+
+def _click_class():
+    cls = _PROXIES.get("click")
+    if cls is None:
+        from android.view import View
+        from java import dynamic_proxy
+
+        class OnClickProxy(dynamic_proxy(View.OnClickListener)):
+            def __init__(self, fn=None):
+                super().__init__()
+                self.fn = fn
+
+            def onClick(self, _view):
+                if self.fn is not None:
+                    try:
+                        self.fn()
+                    except BaseException as error:
+                        _log("click", error)
+
+        cls = _PROXIES["click"] = OnClickProxy
+    return cls
+
+
+def _key_class():
+    cls = _PROXIES.get("key")
+    if cls is None:
+        from android.view import View
+        from java import dynamic_proxy
+
+        class OnKeyProxy(dynamic_proxy(View.OnKeyListener)):
+            def __init__(self, fn=None):
+                super().__init__()
+                self.fn = fn
+
+            def onKey(self, view, key_code, event):
+                if self.fn is not None:
+                    try:
+                        return bool(self.fn(view, key_code, event))
+                    except BaseException as error:
+                        _log("key", error)
+                return False
+
+        cls = _PROXIES["key"] = OnKeyProxy
+    return cls
+
+
+def _rounded(context, fill, radius_dp, stroke=None, stroke_dp=0):
+    from android.graphics.drawable import GradientDrawable
+    drawable = GradientDrawable()
+    drawable.setShape(GradientDrawable.RECTANGLE)
+    drawable.setColor(_color(fill))
+    drawable.setCornerRadius(float(_dp(context, radius_dp)))
+    if stroke is not None and stroke_dp:
+        drawable.setStroke(_dp(context, stroke_dp), _color(stroke))
+    return drawable
+
+
+class _Page:
+    def __init__(self, context):
+        self.context = context
+        self._closed = False
+        self._last_back = 0.0
+        self._buttons = {}
+        self._build()
+
+    # ---------------- 视图
+    def _text(self, text, size, color, bold=False):
+        from android.widget import TextView
+        view = TextView(self.context)
+        view.setText(str(text))
+        view.setTextSize(float(size))
+        view.setTextColor(_color(color))
+        if bold:
+            try:
+                view.setTypeface(None, 1)  # Typeface.BOLD
+            except Exception as error:
+                _log("typeface", error)
+        return view
+
+    def _button(self, text, on_click, fill=_SOFT, fg=_INK, size=15, height=40, radius=10):
+        from android.view import Gravity
+        from android.widget import LinearLayout
+        view = self._text(text, size, fg, True)
+        view.setGravity(Gravity.CENTER)
+        view.setBackground(_rounded(self.context, fill, radius))
+        view.setOnClickListener(_click_class()(on_click))
+        view.setClickable(True)
+        view.setLayoutParams(LinearLayout.LayoutParams(0, _dp(self.context, height), 1.0))
+        return view
+
+    def _card(self):
+        from android.widget import LinearLayout
+        card = LinearLayout(self.context)
+        card.setOrientation(LinearLayout.VERTICAL)
+        card.setBackground(_rounded(self.context, _BAR_BG, 14))
+        card.setPadding(_dp(self.context, 14), _dp(self.context, 12),
+                        _dp(self.context, 14), _dp(self.context, 12))
+        params = LinearLayout.LayoutParams(-1, -2)
+        params.setMargins(0, _dp(self.context, 10), 0, 0)
+        card.setLayoutParams(params)
+        return card
+
+    def _row(self, top=6):
+        from android.view import Gravity
+        from android.widget import LinearLayout
+        row = LinearLayout(self.context)
+        row.setOrientation(LinearLayout.HORIZONTAL)
+        row.setGravity(Gravity.CENTER_VERTICAL)
+        params = LinearLayout.LayoutParams(-1, -2)
+        params.setMargins(0, _dp(self.context, top), 0, 0)
+        row.setLayoutParams(params)
+        return row
+
+    def _spacer(self, view):
+        from android.widget import LinearLayout
+        view.setLayoutParams(LinearLayout.LayoutParams(0, -2, 1.0))
+        return view
+
+    def _build(self):
+        from android.view import ViewGroup
+        from android.widget import LinearLayout, ScrollView, TextView
+
+        context = self.context
+        root = LinearLayout(context)
+        root.setOrientation(LinearLayout.VERTICAL)
+        root.setBackgroundColor(_color(_PAGE_BG))
+        root.setLayoutParams(ViewGroup.LayoutParams(-1, -1))
+        self.root = root
+
+        scroll = ScrollView(context)
+        scroll.setLayoutParams(LinearLayout.LayoutParams(-1, -1))
+        body = LinearLayout(context)
+        body.setOrientation(LinearLayout.VERTICAL)
+        body.setPadding(_dp(context, 12), 0, _dp(context, 12), _dp(context, 16))
+        body.setLayoutParams(LinearLayout.LayoutParams(-1, -2))
+        scroll.addView(body)
+        root.addView(scroll)
+        self.body = body
+
+        # 标题跟随整页滚动（不做悬浮标题栏）
+        head_bar = self._row(0)
+        head_bar.setPadding(_dp(context, 4), _dp(context, 10), _dp(context, 4), _dp(context, 2))
+        head_bar.addView(self._text("美的空调 BLE", 20, _INK, True))
+        self.status_chip = self._text("未连接", 13, _MUTED)
+        self.status_chip.setGravity(17)
+        head_bar.addView(self._spacer(self.status_chip))
+        body.addView(head_bar)
+
+        # 扫描卡片
+        scan_card = self._card()
+        head = self._row(0)
+        head.addView(self._text("附近的美的设备", 15, _INK, True))
+        self.scan_hint = self._text("", 12, _MUTED)
+        head.addView(self._spacer(self.scan_hint))
+        scan_card.addView(head)
+
+        row = self._row(10)
+        self.btn_scan = self._button("扫描设备", self.on_scan, _ACCENT, "#FFFFFF")
+        row.addView(self.btn_scan)
+        row.addView(self._button("断开", self.on_disconnect, _SOFT, _INK))
+        scan_card.addView(row)
+
+        self.device_box = LinearLayout(context)
+        self.device_box.setOrientation(LinearLayout.VERTICAL)
+        self.device_box.setLayoutParams(LinearLayout.LayoutParams(-1, -2))
+        scan_card.addView(self.device_box)
+        self.device_hint = self._text("点“扫描设备”搜索 0x06A8 广播的空调", 12, _MUTED)
+        self.device_hint.setPadding(0, _dp(context, 10), 0, 0)
+        scan_card.addView(self.device_hint)
+        body.addView(scan_card)
+
+        # 状态卡片
+        state_card = self._card()
+        state_card.addView(self._text("当前状态", 15, _INK, True))
+        self.temp_view = self._text("-- ℃", 40, _INK, True)
+        self.temp_view.setPadding(0, _dp(context, 6), 0, 0)
+        state_card.addView(self.temp_view)
+        self.detail_view = self._text("未连接设备", 14, _MUTED)
+        self.detail_view.setPadding(0, _dp(context, 4), 0, 0)
+        state_card.addView(self.detail_view)
+        self.sensor_view = self._text("室内 -- · 室外 --", 13, _MUTED)
+        self.sensor_view.setPadding(0, _dp(context, 2), 0, 0)
+        state_card.addView(self.sensor_view)
+        body.addView(state_card)
+
+        # 控制卡片
+        control = self._card()
+        control.addView(self._text("控制", 15, _INK, True))
+
+        row = self._row(10)
+        self.btn_power = self._button("开机 / 关机", self.on_power, _SOFT, _INK)
+        row.addView(self.btn_power)
+        self.btn_refresh = self._button("刷新状态", self.on_refresh, _SOFT, _INK)
+        row.addView(self.btn_refresh)
+        control.addView(row)
+
+        control.addView(self._text("模式", 13, _MUTED))
+        row = self._row(4)
+        self._mode_buttons = {}
+        for name in ("auto", "cool", "dry", "heat", "fan"):
+            button = self._button(MODE_LABELS[name], lambda key=name: self.on_mode(key), _SOFT, _INK, 13, 36)
+            self._mode_buttons[name] = button
+            row.addView(button)
+        control.addView(row)
+
+        control.addView(self._text("温度", 13, _MUTED))
+        row = self._row(4)
+        row.addView(self._button("－", lambda: self.on_temp_delta(-0.5), _SOFT, _INK, 18, 40))
+        self.temp_set_view = self._text("-- ℃", 20, _INK, True)
+        self.temp_set_view.setGravity(17)
+        self.temp_set_view.setLayoutParams(LinearLayout.LayoutParams(0, -2, 1.4))
+        row.addView(self.temp_set_view)
+        row.addView(self._button("＋", lambda: self.on_temp_delta(0.5), _SOFT, _INK, 18, 40))
+        control.addView(row)
+
+        control.addView(self._text("风速", 13, _MUTED))
+        row = self._row(4)
+        self._fan_buttons = {}
+        for name in ("low", "mid", "high", "auto"):
+            button = self._button(WIND_LABELS[name], lambda key=name: self.on_fan(key), _SOFT, _INK, 13, 36)
+            self._fan_buttons[name] = button
+            row.addView(button)
+        control.addView(row)
+
+        control.addView(self._text("摆风", 13, _MUTED))
+        row = self._row(4)
+        self.btn_swing_ud = self._button("上下摆风", self.on_swing_ud, _SOFT, _INK, 13, 36)
+        row.addView(self.btn_swing_ud)
+        self.btn_swing_lr = self._button("左右摆风", self.on_swing_lr, _SOFT, _INK, 13, 36)
+        row.addView(self.btn_swing_lr)
+        control.addView(row)
+        body.addView(control)
+
+        # 定时卡片（设备端协议定时：空调自己倒计时）
+        timing_card = self._card()
+        timing_card.addView(self._text("定时（设备端）", 15, _INK, True))
+        self.timing_view = self._text("未设定定时", 13, _MUTED)
+        self.timing_view.setPadding(0, _dp(context, 6), 0, 0)
+        timing_card.addView(self.timing_view)
+
+        timing_card.addView(self._text("定时关机", 13, _MUTED))
+        row = self._row(4)
+        for minutes in (30, 60, 120):
+            row.addView(self._button("%d 分钟" % minutes,
+                                     lambda value=minutes: self.on_timing("off", value),
+                                     _SOFT, _INK, 13, 36))
+        timing_card.addView(row)
+
+        timing_card.addView(self._text("定时开机", 13, _MUTED))
+        row = self._row(4)
+        for minutes in (30, 60, 120):
+            row.addView(self._button("%d 分钟" % minutes,
+                                     lambda value=minutes: self.on_timing("on", value),
+                                     _SOFT, _INK, 13, 36))
+        timing_card.addView(row)
+
+        row = self._row(10)
+        row.addView(self._button("取消定时", lambda: self.on_timing("clear", 0), _SOFT, _INK))
+        timing_card.addView(row)
+        body.addView(timing_card)
+
+        # 日志卡片
+        log_card = self._card()
+        log_card.addView(self._text("运行日志", 15, _INK, True))
+        self.log_view = self._text("", 11, _MUTED)
+        self.log_view.setPadding(0, _dp(context, 6), 0, 0)
+        log_card.addView(self.log_view)
+        body.addView(log_card)
+
+    # ---------------- 渲染
+    def render(self):
+        if self._closed:
+            return
+        try:
+            state = _ENGINE.snapshot()
+            connection = state["connection"]
+            chip = {"idle": "未连接", "connecting": "连接中", "connected": "已连接"}.get(connection, connection)
+            self.status_chip.setText(chip)
+            self.status_chip.setTextColor(_color(_OK if connection == "connected"
+                                                 else (_WARN if connection == "connecting" else _MUTED)))
+            if state["devices"]:
+                self._render_devices(state["devices"])
+            self.scan_hint.setText("扫描中…" if state["scanning"]
+                                   else ("发现 %d 台" % len(state["devices"]) if state["devices"] else ""))
+            if connection == "idle":
+                self.temp_view.setText("-- ℃")
+                self.detail_view.setText(state["error"] or "未连接设备")
+                self.temp_set_view.setText("-- ℃")
+            else:
+                name = state["device"] or state["address"]
+                self.temp_view.setText("%.1f ℃" % float(state["temperature"]))
+                self.detail_view.setText("%s · %s · %s" % (
+                    "运行中" if state["power"] else "已关机",
+                    MODE_LABELS.get(state["mode"], state["mode"]),
+                    WIND_LABELS.get(state["fan"], state["fan"])))
+                self.temp_set_view.setText("%.1f ℃" % float(state["temperature"]))
+                if state["error"]:
+                    self.detail_view.setText("%s（%s）" % (name, state["error"]))
+            indoor = state["indoor"]
+            outdoor = state["outdoor"]
+            self.sensor_view.setText("室内 %s · 室外 %s" % (
+                "--" if indoor is None else "%.1f℃" % indoor,
+                "--" if outdoor is None else "%.1f℃" % outdoor))
+            self._highlight(self._mode_buttons, state["mode"])
+            self._highlight(self._fan_buttons, state["fan"])
+            self.btn_swing_ud.setBackground(_rounded(self.context, _ACCENT if state["up_down"] else _SOFT, 10))
+            self.btn_swing_ud.setTextColor(_color("#FFFFFF" if state["up_down"] else _INK))
+            self.btn_swing_lr.setBackground(_rounded(self.context, _ACCENT if state["left_right"] else _SOFT, 10))
+            self.btn_swing_lr.setTextColor(_color("#FFFFFF" if state["left_right"] else _INK))
+            timing = state.get("timing") or {}
+            kind = timing.get("kind") or ""
+            if kind == "off":
+                self.timing_view.setText("已发送：%d 分钟后关机" % int(timing.get("minutes") or 0))
+            elif kind == "on":
+                self.timing_view.setText("已发送：%d 分钟后开机" % int(timing.get("minutes") or 0))
+            else:
+                self.timing_view.setText("未设定定时")
+            logs = state.get("logs") or []
+            self.log_view.setText("\n".join(logs[-10:]))
+        except Exception as error:
+            _log("render", error)
+
+    def _highlight(self, buttons, current):
+        for key, button in buttons.items():
+            active = key == current
+            button.setBackground(_rounded(self.context, _ACCENT if active else _SOFT, 10))
+            button.setTextColor(_color("#FFFFFF" if active else _INK))
+
+    def _render_devices(self, devices):
+        from android.view import Gravity
+        from android.widget import LinearLayout
+        self.device_box.removeAllViews()
+        for item in devices[:8]:
+            row = LinearLayout(self.context)
+            row.setOrientation(LinearLayout.HORIZONTAL)
+            row.setGravity(Gravity.CENTER_VERTICAL)
+            params = LinearLayout.LayoutParams(-1, -2)
+            params.setMargins(0, _dp(self.context, 8), 0, 0)
+            row.setLayoutParams(params)
+            title = item["name"] or item["address"]
+            label = "%s\n%s · %d dBm · %d 字节" % (title, item["address"], item["rssi"], item["payload_len"])
+            text = self._text(label, 12, _INK)
+            text.setLayoutParams(LinearLayout.LayoutParams(0, -2, 1.0))
+            row.addView(text)
+            if item["handshakable"]:
+                button = self._text("连接", 13, "#FFFFFF", True)
+                button.setGravity(Gravity.CENTER)
+                button.setBackground(_rounded(self.context, _ACCENT, 10))
+                button.setClickable(True)
+                button.setPadding(_dp(self.context, 14), _dp(self.context, 8),
+                                  _dp(self.context, 14), _dp(self.context, 8))
+                address = item["address"]
+                button.setOnClickListener(_click_class()(lambda addr=address: self.on_connect(addr)))
+                row.addView(button)
+            else:
+                row.addView(self._text("广播不完整", 12, _WARN))
+            self.device_box.addView(row)
+        self.device_hint.setVisibility(8)  # GONE
+
+    # ---------------- 交互
+    def on_scan(self):
+        _start_scan(self.context)
+
+    def on_disconnect(self):
+        _ENGINE.put(("disconnect", None))
+
+    def on_connect(self, address):
+        _ENGINE.put(("connect", address))
+
+    def on_power(self):
+        state = _ENGINE.snapshot()
+        target = not bool(state["power"])
+        _ENGINE.request(lambda ac: setattr(ac, "run_status", 1 if target else 0),
+                        "开机" if target else "关机")
+
+    def on_mode(self, name):
+        code = MODE_BY_NAME.get(name)
+        if code is None:
+            return
+        _ENGINE.request(lambda ac: setattr(ac, "mode", code), "模式 %s" % MODE_LABELS.get(name, name))
+
+    def on_fan(self, name):
+        code = WIND_BY_NAME.get(name)
+        if code is None:
+            return
+        _ENGINE.request(lambda ac: setattr(ac, "wind_speed", code), "风速 %s" % WIND_LABELS.get(name, name))
+
+    def on_temp_delta(self, delta):
+        state = _ENGINE.snapshot()
+        target = max(16.0, min(30.0, float(state["temperature"]) + delta))
+
+        def mutate(ac):
+            ac.temp_set = target
+            ac.temp_set2 = target
+
+        _ENGINE.request(mutate, "温度 %.1f" % target)
+
+    def on_swing_ud(self):
+        state = _ENGINE.snapshot()
+        target = 0 if state["up_down"] else 1
+        lr = 1 if state["left_right"] else 0
+
+        def mutate(ac):
+            ac.left_up_down = target
+            ac.right_up_down = target
+            ac.left_left_right = lr
+            ac.right_left_right = lr
+
+        _ENGINE.request(mutate, "上下摆风")
+
+    def on_swing_lr(self):
+        state = _ENGINE.snapshot()
+        target = 0 if state["left_right"] else 1
+        ud = 1 if state["up_down"] else 0
+
+        def mutate(ac):
+            ac.left_up_down = ud
+            ac.right_up_down = ud
+            ac.left_left_right = target
+            ac.right_left_right = target
+
+        _ENGINE.request(mutate, "左右摆风")
+
+    def on_refresh(self):
+        _ENGINE.request(None, "查询")
+
+    def on_timing(self, kind, minutes):
+        """设备端定时：kind=off 定时关机 / on 定时开机 / clear 取消，分钟数为相对时间。"""
+        minutes = int(minutes or 0)
+
+        def mutate(ac):
+            _apply_timing(ac, kind, minutes)
+
+        label = {"off": "%d 分钟后关机" % minutes,
+                 "on": "%d 分钟后开机" % minutes}.get(kind, "取消定时")
+        _ENGINE.request(mutate, label)
+
+    # ---------------- 返回键
+    def _on_key(self, _view, key_code, event):
+        from android.view import KeyEvent
+        if int(key_code) != int(KeyEvent.KEYCODE_BACK):
+            return False
+        if int(event.getAction()) == int(KeyEvent.ACTION_DOWN):
+            self.handle_back()
+        return True
+
+    def handle_back(self):
+        now = time.time()
+        if now - self._last_back <= 2.0:
+            self.context.finish()
+        else:
+            self._last_back = now
+            _toast(self.context, "再按一次返回退出")
+
+    def dispose(self):
+        self._closed = True
+
+
+def _install_back_handler(context, page):
+    try:
+        root = page.root
+        listener = _key_class()(page._on_key)
+        root.setFocusable(True)
+        root.setFocusableInTouchMode(True)
+        root.setOnKeyListener(listener)
+        root.requestFocus()
+    except Exception as error:
+        _log("install back handler", error)
+
+
+_TARGET_MAC = "24:27:30:8D:36:0D"   # 硬编码的目标空调，打开页面即自动连接
+_AUTO_CONNECT = {"thread": None}
+
+
+def _find_target(devices):
+    for item in devices or []:
+        if str(item.get("address") or "").upper() == _TARGET_MAC and item.get("handshakable"):
+            return item["address"]
+    return None
+
+
+def _auto_connect(context):
+    """打开页面后自动扫描并连接硬编码空调；失败只记日志，不影响手动操作。"""
+    thread = _AUTO_CONNECT.get("thread")
+    if thread is not None and thread.is_alive():
+        return thread
+
+    def worker():
+        try:
+            for attempt in range(3):
+                if _ACTIVE.get("page") is None:
+                    return
+                scanning = False
+                found = None
+                deadline = time.time() + 20.0
+                while time.time() < deadline:
+                    snapshot = _ENGINE.snapshot()
+                    if snapshot["connection"] != "idle":
+                        return
+                    found = _find_target(snapshot["devices"])
+                    if found is not None:
+                        break
+                    if not scanning:
+                        scanning = _start_scan(context)
+                        if not scanning:
+                            time.sleep(1.0)
+                    time.sleep(0.5)
+                if found is None:
+                    _ENGINE.note("自动连接：没扫到 %s（第 %d 次）" % (_TARGET_MAC, attempt + 1))
+                    continue
+                _ENGINE.note("自动连接 %s" % found)
+                _ENGINE.put(("connect", found))
+                deadline = time.time() + 30.0
+                while time.time() < deadline:
+                    snapshot = _ENGINE.snapshot()
+                    if snapshot["connection"] == "connected":
+                        _ENGINE.note("空调已连接")
+                        return
+                    if _ACTIVE.get("page") is None:
+                        return
+                    time.sleep(0.3)
+                _ENGINE.note("自动连接超时（第 %d 次）" % (attempt + 1))
+            _ENGINE.note("自动连接未成功，可手动点连接")
+        except Exception as error:
+            _log("auto connect", error)
+
+    thread = threading.Thread(target=worker, name="midea-auto", daemon=True)
+    _AUTO_CONNECT["thread"] = thread
+    thread.start()
+    return thread
+
+
+def _start_scan(context):
+    if _ENGINE.ble is None:
+        _ENGINE.attach(context, _refresh_page)
+    ok = _ENGINE.ble.start_scan() if _ENGINE.ble is not None else False
+    if ok:
+        _ENGINE.note("开始扫描")
+    return ok
+
+
+def _refresh_page():
+    page = _ACTIVE.get("page")
+    if page is not None:
+        page.render()
+
+
+# ============================================================ 对外入口
+
+def build_view(context):
+    """FeedbackActivity.onCreate 主线程调用：只建 View，扫描/握手全在后台。"""
+    page = _Page(context)
+    _ACTIVE.clear()
+    _ACTIVE["page"] = page
+    _install_back_handler(context, page)
+    _ENGINE.start()
+    _ENGINE.attach(context, _refresh_page)
+    page.render()
+    _auto_connect(context)   # 打开即自动扫描并连接硬编码空调
+    return page.root
+
+
+def release_page(context=None):
+    page = _ACTIVE.pop("page", None)
+    if page is not None:
+        page.dispose()
+
+
+def close_page():
+    page = _ACTIVE.get("page")
+    if page is None:
+        return json.dumps({"ok": False})
+    page.dispose()
+    _post(page.context.finish)
+    return json.dumps({"ok": True})
+
+
+def init(files_dir=None):
+    return True
+
+
+def on_activity_result(context, request_code, result_code, data):
+    """权限回调：授权后自动重试扫描。"""
+    try:
+        if int(request_code) != 0x4D42:
+            return None
+        _ENGINE.attach(context, _refresh_page)
+        if _ENGINE.ble is not None and not _ENGINE.ble.missing_permissions():
+            if _ENGINE.ble.start_scan():
+                _ENGINE.note("权限已授予，继续扫描")
+    except Exception as error:
+        _log("on_activity_result", error)
+    return None
+
+
+def _rpc(payload):
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def state():
+    return _rpc(_ENGINE.snapshot())
+
+
+def scan(timeout=6.0):
+    """RPC：扫描指定秒数，返回设备列表。"""
+    try:
+        context = _ACTIVE["page"].context if "page" in _ACTIVE else None
+        if context is None:
+            return _rpc({"ok": False, "error": "页面未打开，先调用 open_midea"})
+        _ENGINE.attach(context, _refresh_page)
+        if not _start_scan(context):
+            return _rpc({"ok": False, "error": _ENGINE.snapshot().get("error")})
+        deadline = time.time() + float(timeout or 6.0)
+        while time.time() < deadline:
+            time.sleep(0.2)
+        devices = _ENGINE.snapshot()["devices"]
+        return _rpc({"ok": True, "devices": devices})
+    except Exception as error:
+        return _rpc({"ok": False, "error": "%s: %s" % (type(error).__name__, error)})
+
+
+def connect(address, wait=20.0):
+    """RPC：连接指定 MAC 并等握手完成，返回最终状态。"""
+    try:
+        _ENGINE.put(("connect", address))
+        deadline = time.time() + float(wait or 20.0)
+        while time.time() < deadline:
+            time.sleep(0.3)
+            snapshot = _ENGINE.snapshot()
+            if snapshot["connection"] == "connected":
+                time.sleep(1.5)
+                snapshot = _ENGINE.snapshot()
+                return _rpc({"ok": True, "state": snapshot})
+            if snapshot["connection"] == "idle" and snapshot["error"]:
+                return _rpc({"ok": False, "error": snapshot["error"]})
+        return _rpc({"ok": False, "error": "超时未连接", "state": _ENGINE.snapshot()})
+    except Exception as error:
+        return _rpc({"ok": False, "error": "%s: %s" % (type(error).__name__, error)})
+
+
+def disconnect():
+    _ENGINE.put(("disconnect", None))
+    return _rpc({"ok": True})
+
+
+def refresh(wait=10.0):
+    """RPC：主动查询一次，等设备回包后返回状态。"""
+    _ENGINE.request(None, "查询")
+    deadline = time.time() + float(wait or 10.0)
+    while time.time() < deadline:
+        time.sleep(0.3)
+        snapshot = _ENGINE.snapshot()
+        logs = snapshot.get("logs") or []
+        if logs and ("操作完成" in logs[-1] or "错误" in logs[-1]):
+            return _rpc({"ok": "操作完成" in logs[-1], "state": snapshot})
+    return _rpc({"ok": False, "error": "等待超时", "state": _ENGINE.snapshot()})
+
+
+def power(on=True, wait=15.0):
+    target = 1 if on else 0
+    _ENGINE.request(lambda ac: setattr(ac, "run_status", target), "开机" if target else "关机")
+    return _wait_state(wait)
+
+
+def mode(name, wait=15.0):
+    code = MODE_BY_NAME.get(str(name))
+    if code is None:
+        return _rpc({"ok": False, "error": "未知模式: %s" % name})
+    _ENGINE.request(lambda ac: setattr(ac, "mode", code), "模式 %s" % name)
+    return _wait_state(wait)
+
+
+def temperature(value, wait=15.0):
+    target = max(16.0, min(30.0, float(value)))
+
+    def mutate(ac):
+        ac.temp_set = target
+        ac.temp_set2 = target
+
+    _ENGINE.request(mutate, "温度 %.1f" % target)
+    return _wait_state(wait)
+
+
+def fan(name, wait=15.0):
+    code = WIND_BY_NAME.get(str(name))
+    if code is None:
+        return _rpc({"ok": False, "error": "未知风速: %s" % name})
+    _ENGINE.request(lambda ac: setattr(ac, "wind_speed", code), "风速 %s" % name)
+    return _wait_state(wait)
+
+
+def swing(up_down=None, left_right=None, wait=15.0):
+    snapshot = _ENGINE.snapshot()
+    ud = 1 if (snapshot["up_down"] if up_down is None else bool(up_down)) else 0
+    lr = 1 if (snapshot["left_right"] if left_right is None else bool(left_right)) else 0
+
+    def mutate(ac):
+        ac.left_up_down = ud
+        ac.right_up_down = ud
+        ac.left_left_right = lr
+        ac.right_left_right = lr
+
+    _ENGINE.request(mutate, "摆风 ud=%d lr=%d" % (ud, lr))
+    return _wait_state(wait)
+
+
+def timing(kind, minutes=0, wait=15.0):
+    """RPC：设备端定时。kind=off/on/clear，minutes 为“N 分钟后”。"""
+    kind = str(kind or "").lower()
+    minutes = int(minutes or 0)
+    if kind not in ("off", "on", "clear"):
+        return _rpc({"ok": False, "error": "未知定时类型: %s" % kind})
+    if kind != "clear" and minutes <= 0:
+        return _rpc({"ok": False, "error": "分钟数必须大于 0"})
+
+    def mutate(ac):
+        _apply_timing(ac, kind, minutes)
+
+    label = {"off": "%d 分钟后关机" % minutes,
+             "on": "%d 分钟后开机" % minutes}.get(kind, "取消定时")
+    _ENGINE.request(mutate, label)
+    return _wait_state(wait)
+
+
+def _wait_state(wait):
+    """等到引擎记录“操作完成/错误”，最多 wait 秒。"""
+    deadline = time.time() + float(wait or 15.0)
+    while time.time() < deadline:
+        time.sleep(0.3)
+        snapshot = _ENGINE.snapshot()
+        if snapshot["connection"] != "connected":
+            return _rpc({"ok": False, "state": snapshot})
+        logs = snapshot.get("logs") or []
+        if logs and "操作完成" in logs[-1]:
+            return _rpc({"ok": True, "state": snapshot})
+        if logs and "错误" in logs[-1]:
+            return _rpc({"ok": False, "error": logs[-1], "state": snapshot})
+    return _rpc({"ok": False, "error": "等待超时", "state": _ENGINE.snapshot()})
+
+
+def open_midea(wait=8.0):
+    """RPC：打开空调页面；页面未开时自动启动宿主 Activity。"""
+    page = _ACTIVE.get("page")
+    if page is not None:
+        return _rpc({"ok": True, "launched": False})
+    if not _launch_host("feature_midea"):
+        return _rpc({"ok": False, "error": "launch_failed"})
+
+    def waiter():
+        deadline = time.time() + float(wait or 8.0)
+        while time.time() < deadline:
+            time.sleep(0.2)
+            if _ACTIVE.get("page") is not None:
+                return
+
+    threading.Thread(target=waiter, daemon=True).start()
+    return _rpc({"ok": True, "launched": True})
+
+
+def _launch_host(module="feature_midea"):
+    """用 Application context 启动 Python 页面宿主，不依赖 Kotlin 侧新增 RPC。"""
+    try:
+        from android.app import ActivityThread
+        from android.content import Intent
+        from java import jclass
+
+        application = ActivityThread.currentApplication()
+        if application is None:
+            return False
+        host = jclass("com.kingzcheung.xime.ui.feedback.FeedbackActivity")
+        intent = Intent(application, host)
+        intent.addFlags(0x10000000)  # FLAG_ACTIVITY_NEW_TASK
+        intent.putExtra("python_module", module)
+        application.startActivity(intent)
+        return True
+    except Exception as error:
+        _log("launch host", error)
+        return False

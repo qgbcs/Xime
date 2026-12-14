@@ -393,21 +393,28 @@ class WebSocket:
         self.closed = False
 
     def send(self, message):
-        if isinstance(message, str):
-            message = message.encode('utf-8')
+        # bytes 走二进制帧 0x2；str 走文本帧 0x1。音视频帧必须走二进制：
+        # base64 文本会多 33% 体积，且收发两侧各多一次编解码。
+        if isinstance(message, (bytes, bytearray, memoryview)):
+            message = bytes(message)
+            opcode = 0x82
+        else:
+            message = str(message).encode('utf-8')
+            opcode = 0x81
         if len(message) >= 126:
             if len(message) < 65536:
-                header = struct.pack('!BBH', 0x81, 126, len(message))
+                header = struct.pack('!BBH', opcode, 126, len(message))
             else:
-                header = struct.pack('!BBQ', 0x81, 127, len(message))
+                header = struct.pack('!BBQ', opcode, 127, len(message))
         else:
-            header = bytes((0x81, len(message)))
+            header = bytes((opcode, len(message)))
         with self.send_lock:
             self.socket.sendall(header + message)
 
     def receive(self):
-        """Return the next text message, or None when the peer disconnects."""
+        """返回下一条消息：文本帧返回 str，二进制帧返回 bytes，断线返回 None。"""
         fragments = []
+        binary = False
         while True:
             header = self._read_exact(2)
             if header is None:
@@ -451,17 +458,17 @@ class WebSocket:
                 # continuation 作为首帧没有可续的消息，1002 协议错误。
                 self.close(1002, 'unexpected continuation frame')
                 return None
-            if opcode in (0x1, 0x0):
+            if opcode in (0x1, 0x2):
+                # 首帧决定整条消息的类型：0x1 文本、0x2 二进制（音视频帧）
+                binary = opcode == 0x2
+            if opcode in (0x1, 0x2, 0x0):
                 fragments.append(bytes(payload))
                 if final:
-                    return b''.join(fragments).decode('utf-8')
+                    data = b''.join(fragments)
+                    return data if binary else data.decode('utf-8')
                 continue
             if opcode == 0xA:
                 continue
-            if opcode == 0x2:
-                # 合法但服务端不支持 binary；1003 表示不支持的数据类型。
-                self.close(1003, 'binary frames are not supported')
-                return None
             self.close(1002, 'unsupported WebSocket opcode')
             return None
 

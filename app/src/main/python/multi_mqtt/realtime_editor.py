@@ -14,6 +14,8 @@ URL 即代码，等价于执行 ``import realtime_editor;realtime_editor.html(re
 （类属性字典，请求期实时可见），因此模块被 URL import 的同时即可收 WebSocket
 连接，不依赖启动参数 websocket_handler，也无需重启服务。
 
+编辑页默认显示行号（与正文同字体同行高，随滚动同步，行数变化自动重建、宽度按位数自适应，
+正文不软换行以免行号错位）；底部状态栏实时显示光标所在行/列（有选区时附带选中字数）。
 编辑页底部在文件名后显示可读权限（如 rw-r--r-- (644)）；保存仍是临时文件
 原子替换，但会先把原文件权限 chmod 回临时文件，Linux 下不会因编辑把 755/600
 改成 umask 默认值；权限读不到时显示“权限 --”，不影响打开与保存。
@@ -85,15 +87,31 @@ body { display: flex; flex-direction: column; overflow: hidden; }
 header { height: 44px; flex: 0 0 44px; display: flex; align-items: center; padding: 0 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
 .title { font-size: 14px; font-weight: 700; letter-spacing: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; min-width: 0; }
 #mode { flex: 0 0 auto; white-space: nowrap; }
-#editor { flex: 1 1 auto; width: 100%; resize: none; border: 0; outline: 0; padding: 18px 20px; color: var(--text); background: #101416; font: 14px/1.6 ui-monospace, SFMono-Regular, Consolas, monospace; tab-size: 4; }
-footer { height: 30px; flex: 0 0 30px; display: flex; align-items: center; gap: 18px; padding: 0 12px; border-top: 1px solid var(--line); color: var(--muted); background: var(--panel); font-size: 12px; }
+main { flex: 1 1 auto; display: flex; min-height: 0; padding: 18px 0 0; overflow: hidden; background: #101416; }
+/* 行号栏与 textarea 保持同一 font/line-height；垂直内边距由 main 提供，
+   两边行首 y 完全一致，只需按 scrollTop 平移行号即可对齐 */
+#gutter { flex: 0 0 auto; overflow: hidden; padding: 0 10px 0 12px; border-right: 1px solid var(--line); color: #5f7176; text-align: right; user-select: none; font: 14px/1.6 ui-monospace, SFMono-Regular, Consolas, monospace; tab-size: 4; }
+#gutter-lines { white-space: pre; will-change: transform; }
+#editor { flex: 1 1 auto; min-width: 0; resize: none; border: 0; outline: 0; padding: 0 20px; color: var(--text); background: transparent; font: 14px/1.6 ui-monospace, SFMono-Regular, Consolas, monospace; tab-size: 4; white-space: pre; overflow: auto; scrollbar-width: thin; scrollbar-color: rgba(145, 161, 165, 0.35) transparent; }
+/* 滚动条半透明：轨道透明让底色透出，滑块低不透明度不抢眼 */
+#editor::-webkit-scrollbar { width: 10px; height: 10px; }
+#editor::-webkit-scrollbar-track { background: transparent; }
+#editor::-webkit-scrollbar-thumb { background: rgba(145, 161, 165, 0.3); background-clip: content-box; border: 2px solid transparent; border-radius: 5px; }
+#editor::-webkit-scrollbar-thumb:hover { background: rgba(145, 161, 165, 0.55); background-clip: content-box; }
+#editor::-webkit-scrollbar-corner { background: transparent; }
+footer { height: 30px; flex: 0 0 30px; display: flex; align-items: center; gap: 18px; padding: 0 12px; border-top: 1px solid rgba(52, 64, 71, 0.7); color: var(--muted); background: rgba(17, 23, 26, 0.88); backdrop-filter: blur(6px); font-size: 12px; flex-wrap: nowrap; overflow: hidden; }
+footer > span { white-space: nowrap; }
 #state { color: var(--accent); } .error { color: #ee8f82 !important; }
+#caret { white-space: nowrap; }
 </style>
 </head>
 <body>
 
-<textarea id="editor" spellcheck="false" autofocus></textarea>
-<footer><span id="state">连接中...</span><span id="latency">延迟 --</span><span id="server-time">服务器时间 --</span> <div class="title" id="filename"></div><span id="mode">权限 --</span> </footer>
+<main>
+<div id="gutter" aria-hidden="true"><div id="gutter-lines">1</div></div>
+<textarea id="editor" spellcheck="false" autofocus wrap="off"></textarea>
+</main>
+<footer><span id="state">连接中...</span><span id="latency">延迟 --</span><span id="server-time">服务器时间 --</span><span id="caret">行 1, 列 1</span> <div class="title" id="filename"></div><span id="mode">权限 --</span> </footer>
 <script>
 const fileName = __FILE_NAME__;
 document.title = fileName + ' - Realtime Editor';   // 标签页以正在编辑的文件名开头，多标签一眼区分
@@ -106,11 +124,44 @@ const state = document.getElementById('state');
 const latency = document.getElementById('latency');
 const serverTime = document.getElementById('server-time');
 const modeText = document.getElementById('mode');
+const gutter = document.getElementById('gutter');
+const gutterLines = document.getElementById('gutter-lines');
+const caretText = document.getElementById('caret');
 document.getElementById('filename').textContent = fileName;
 let socket;
 let revision = 0;
 let reconnectTimer;
 let localChange = false;
+let gutterTotal = 0;
+
+// 行号：行数变了才重建文本；宽度按最长行号位数自适应，避免 3→4 位被裁
+function renderGutter() {
+    const total = editor.value.split('\n').length;
+    if (total === gutterTotal) return;
+    gutterTotal = total;
+    const numbers = new Array(total);
+    for (let i = 0; i < total; i++) numbers[i] = i + 1;
+    gutterLines.textContent = numbers.join('\n');
+    gutter.style.width = 'calc(' + String(total).length + 'ch + 26px)';
+}
+// 行号栏不自己滚动，靠 translateY 跟随 textarea 的纵向滚动
+function syncScroll() {
+    gutterLines.style.transform = 'translateY(' + (-editor.scrollTop) + 'px)';
+}
+// 光标位置：按 \n 切分算行/列（都从 1 开始），有选区时附带选中字数
+function updateCaret() {
+    const before = editor.value.slice(0, editor.selectionStart);
+    const lines = before.split('\n');
+    const line = lines.length;
+    const column = lines[lines.length - 1].length + 1;
+    const selected = editor.selectionEnd - editor.selectionStart;
+    caretText.textContent = '行 ' + line + ', 列 ' + column + (selected > 0 ? ' (选中 ' + selected + ' 字)' : '');
+}
+function refreshView() {
+    renderGutter();
+    syncScroll();
+    updateCaret();
+}
 
 function showServerTime(value) {
     if (value) serverTime.textContent = '服务器时间 ' + new Date(value).toLocaleString();
@@ -138,6 +189,7 @@ function connect() {
             revision = message.revision;
             if (document.activeElement !== editor || !localChange) editor.value = message.content;
             localChange = false;
+            refreshView();
         } else if (message.type === 'saved') {
             revision = message.revision;
             localChange = false;
@@ -154,6 +206,7 @@ function connect() {
             editor.setSelectionRange(start, end);
             localChange = false;
             state.textContent = '已同步其他客户端修改';
+            refreshView();
         } else if (message.type === 'error') {
             state.textContent = message.message; state.className = 'error';
         }
@@ -161,17 +214,26 @@ function connect() {
 }
 editor.addEventListener('input', () => {
     localChange = true;
+    renderGutter();
+    updateCaret();
     if (socket && socket.readyState === WebSocket.OPEN) {
         const sentAt = performance.now();
         socket.send(JSON.stringify({ type: 'edit', content: editor.value, revision, sent_at: sentAt }));
         state.textContent = '保存中...';
     }
 });
+editor.addEventListener('scroll', syncScroll);
+editor.addEventListener('click', updateCaret);
+editor.addEventListener('keyup', updateCaret);
+editor.addEventListener('focus', updateCaret);
+// 鼠标拖选只产生 selectionchange，不产生 click/keyup，光标列也要跟着动
+document.addEventListener('selectionchange', updateCaret);
 setInterval(() => {
     if (socket && socket.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify({ type: 'ping', sent_at: performance.now() }));
     }
 }, 1000);
+refreshView();
 connect();
 </script>
 </body>
