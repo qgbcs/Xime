@@ -950,6 +950,16 @@ _BRIDGE_DEX_B64 = (
 )
 
 
+def _bridge_dex_lock(path):
+    """Android 14+ 不允许加载“可写” dex：落地后改成只读（失败只记日志）。"""
+    try:
+        if _sdk_int() >= 34:
+            os.chmod(path, 0o444)
+    except Exception as error:
+        _log("chmod dex", error)
+    return path
+
+
 def _bridge_dex_path():
     """确保 midea_bridge.dex 落地：优先用已存在且 md5 一致的文件，否则从内嵌 base64 写出。"""
     import base64
@@ -973,14 +983,14 @@ def _bridge_dex_path():
     for path in candidates:
         try:
             if os.path.exists(path) and hashlib.md5(open(path, "rb").read()).hexdigest() == digest:
-                return path
+                return _bridge_dex_lock(path)
         except Exception:
             continue
     for path in candidates:
         try:
             with open(path, "wb") as handle:
                 handle.write(data)
-            return path
+            return _bridge_dex_lock(path)
         except Exception:
             continue
     return None
@@ -1901,7 +1911,7 @@ class _Page:
                 _log("typeface", error)
         return view
 
-    def _button(self, text, on_click, fill=_SOFT, fg=_INK, size=15, height=40, radius=10):
+    def _button(self, text, on_click, fill=_SOFT, fg=_INK, size=14, height=36, radius=10):
         from android.view import Gravity
         from android.widget import LinearLayout
         view = self._text(text, size, fg, True)
@@ -1917,14 +1927,14 @@ class _Page:
         card = LinearLayout(self.context)
         card.setOrientation(LinearLayout.VERTICAL)
         card.setBackground(_rounded(self.context, _BAR_BG, 14))
-        card.setPadding(_dp(self.context, 14), _dp(self.context, 12),
-                        _dp(self.context, 14), _dp(self.context, 12))
+        card.setPadding(_dp(self.context, 12), _dp(self.context, 9),
+                        _dp(self.context, 12), _dp(self.context, 9))
         params = LinearLayout.LayoutParams(-1, -2)
-        params.setMargins(0, _dp(self.context, 10), 0, 0)
+        params.setMargins(0, _dp(self.context, 8), 0, 0)
         card.setLayoutParams(params)
         return card
 
-    def _row(self, top=6):
+    def _row(self, top=4):
         from android.view import Gravity
         from android.widget import LinearLayout
         row = LinearLayout(self.context)
@@ -1955,7 +1965,7 @@ class _Page:
         scroll.setLayoutParams(LinearLayout.LayoutParams(-1, -1))
         body = LinearLayout(context)
         body.setOrientation(LinearLayout.VERTICAL)
-        body.setPadding(_dp(context, 12), 0, _dp(context, 12), _dp(context, 16))
+        body.setPadding(_dp(context, 10), 0, _dp(context, 10), _dp(context, 12))
         body.setLayoutParams(LinearLayout.LayoutParams(-1, -2))
         scroll.addView(body)
         root.addView(scroll)
@@ -1963,9 +1973,9 @@ class _Page:
 
         # 标题跟随整页滚动（不做悬浮标题栏）
         head_bar = self._row(0)
-        head_bar.setPadding(_dp(context, 4), _dp(context, 10), _dp(context, 4), _dp(context, 2))
-        head_bar.addView(self._text("美的空调 BLE", 20, _INK, True))
-        self.status_chip = self._text("未连接", 13, _MUTED)
+        head_bar.setPadding(_dp(context, 4), _dp(context, 6), _dp(context, 4), 0)
+        head_bar.addView(self._text("美的空调 BLE", 18, _INK, True))
+        self.status_chip = self._text("未连接", 12, _MUTED)
         self.status_chip.setGravity(17)
         head_bar.addView(self._spacer(self.status_chip))
         body.addView(head_bar)
@@ -1973,52 +1983,55 @@ class _Page:
         # 扫描卡片
         scan_card = self._card()
         head = self._row(0)
-        head.addView(self._text("附近的美的设备", 15, _INK, True))
+        head.addView(self._text("美的设备", 14, _INK, True))
         self.scan_hint = self._text("", 12, _MUTED)
         head.addView(self._spacer(self.scan_hint))
         scan_card.addView(head)
 
-        row = self._row(10)
+        row = self._row(8)
         self.btn_scan = self._button("扫描设备", self.on_scan, _ACCENT, "#FFFFFF")
         row.addView(self.btn_scan)
         row.addView(self._button("断开", self.on_disconnect, _SOFT, _INK))
         scan_card.addView(row)
 
+        self.auto_hint = self._text("自动连接：未设置", 11, _MUTED)
+        self.auto_hint.setPadding(0, _dp(context, 6), 0, 0)
+        scan_card.addView(self.auto_hint)
+
         self.device_box = LinearLayout(context)
         self.device_box.setOrientation(LinearLayout.VERTICAL)
         self.device_box.setLayoutParams(LinearLayout.LayoutParams(-1, -2))
         scan_card.addView(self.device_box)
-        self.device_hint = self._text("点“扫描设备”搜索 0x06A8 广播的空调", 12, _MUTED)
-        self.device_hint.setPadding(0, _dp(context, 10), 0, 0)
+        self.device_hint = self._text("点“扫描设备”，右侧 ☆ 记住下次自动连接", 11, _MUTED)
+        self.device_hint.setPadding(0, _dp(context, 6), 0, 0)
         scan_card.addView(self.device_hint)
         body.addView(scan_card)
 
         # 状态卡片
         state_card = self._card()
-        state_card.addView(self._text("当前状态", 15, _INK, True))
-        self.temp_view = self._text("-- ℃", 40, _INK, True)
-        self.temp_view.setPadding(0, _dp(context, 6), 0, 0)
+        state_card.addView(self._text("状态", 14, _INK, True))
+        self.temp_view = self._text("-- ℃", 32, _INK, True)
+        self.temp_view.setPadding(0, _dp(context, 2), 0, 0)
         state_card.addView(self.temp_view)
-        self.detail_view = self._text("未连接设备", 14, _MUTED)
-        self.detail_view.setPadding(0, _dp(context, 4), 0, 0)
+        self.detail_view = self._text("未连接设备", 13, _MUTED)
+        self.detail_view.setPadding(0, _dp(context, 2), 0, 0)
         state_card.addView(self.detail_view)
-        self.sensor_view = self._text("室内 -- · 室外 --", 13, _MUTED)
-        self.sensor_view.setPadding(0, _dp(context, 2), 0, 0)
+        self.sensor_view = self._text("室内 -- · 室外 --", 12, _MUTED)
         state_card.addView(self.sensor_view)
         body.addView(state_card)
 
         # 控制卡片
         control = self._card()
-        control.addView(self._text("控制", 15, _INK, True))
+        control.addView(self._text("控制", 14, _INK, True))
 
-        row = self._row(10)
+        row = self._row(8)
         self.btn_power = self._button("开机 / 关机", self.on_power, _SOFT, _INK)
         row.addView(self.btn_power)
         self.btn_refresh = self._button("刷新状态", self.on_refresh, _SOFT, _INK)
         row.addView(self.btn_refresh)
         control.addView(row)
 
-        control.addView(self._text("模式", 13, _MUTED))
+        control.addView(self._text("模式", 12, _MUTED))
         row = self._row(4)
         self._mode_buttons = {}
         for name in ("auto", "cool", "dry", "heat", "fan"):
@@ -2027,17 +2040,17 @@ class _Page:
             row.addView(button)
         control.addView(row)
 
-        control.addView(self._text("温度", 13, _MUTED))
+        control.addView(self._text("温度", 12, _MUTED))
         row = self._row(4)
         row.addView(self._button("－", lambda: self.on_temp_delta(-0.5), _SOFT, _INK, 18, 40))
-        self.temp_set_view = self._text("-- ℃", 20, _INK, True)
+        self.temp_set_view = self._text("-- ℃", 18, _INK, True)
         self.temp_set_view.setGravity(17)
         self.temp_set_view.setLayoutParams(LinearLayout.LayoutParams(0, -2, 1.4))
         row.addView(self.temp_set_view)
         row.addView(self._button("＋", lambda: self.on_temp_delta(0.5), _SOFT, _INK, 18, 40))
         control.addView(row)
 
-        control.addView(self._text("风速", 13, _MUTED))
+        control.addView(self._text("风速", 12, _MUTED))
         row = self._row(4)
         self._fan_buttons = {}
         for name in ("low", "mid", "high", "auto"):
@@ -2046,7 +2059,7 @@ class _Page:
             row.addView(button)
         control.addView(row)
 
-        control.addView(self._text("摆风", 13, _MUTED))
+        control.addView(self._text("摆风", 12, _MUTED))
         row = self._row(4)
         self.btn_swing_ud = self._button("上下摆风", self.on_swing_ud, _SOFT, _INK, 13, 36)
         row.addView(self.btn_swing_ud)
@@ -2057,12 +2070,12 @@ class _Page:
 
         # 定时卡片（设备端协议定时：空调自己倒计时）
         timing_card = self._card()
-        timing_card.addView(self._text("定时（设备端）", 15, _INK, True))
-        self.timing_view = self._text("未设定定时", 13, _MUTED)
-        self.timing_view.setPadding(0, _dp(context, 6), 0, 0)
+        timing_card.addView(self._text("定时（设备端）", 14, _INK, True))
+        self.timing_view = self._text("未设定定时", 12, _MUTED)
+        self.timing_view.setPadding(0, _dp(context, 4), 0, 0)
         timing_card.addView(self.timing_view)
 
-        timing_card.addView(self._text("定时关机", 13, _MUTED))
+        timing_card.addView(self._text("定时关机", 12, _MUTED))
         row = self._row(4)
         for minutes in (30, 60, 120):
             row.addView(self._button("%d 分钟" % minutes,
@@ -2070,7 +2083,7 @@ class _Page:
                                      _SOFT, _INK, 13, 36))
         timing_card.addView(row)
 
-        timing_card.addView(self._text("定时开机", 13, _MUTED))
+        timing_card.addView(self._text("定时开机", 12, _MUTED))
         row = self._row(4)
         for minutes in (30, 60, 120):
             row.addView(self._button("%d 分钟" % minutes,
@@ -2078,16 +2091,16 @@ class _Page:
                                      _SOFT, _INK, 13, 36))
         timing_card.addView(row)
 
-        row = self._row(10)
+        row = self._row(8)
         row.addView(self._button("取消定时", lambda: self.on_timing("clear", 0), _SOFT, _INK))
         timing_card.addView(row)
         body.addView(timing_card)
 
         # 日志卡片
         log_card = self._card()
-        log_card.addView(self._text("运行日志", 15, _INK, True))
+        log_card.addView(self._text("日志", 14, _INK, True))
         self.log_view = self._text("", 11, _MUTED)
-        self.log_view.setPadding(0, _dp(context, 6), 0, 0)
+        self.log_view.setPadding(0, _dp(context, 4), 0, 0)
         log_card.addView(self.log_view)
         body.addView(log_card)
 
@@ -2106,6 +2119,9 @@ class _Page:
                 self._render_devices(state["devices"])
             self.scan_hint.setText("扫描中…" if state["scanning"]
                                    else ("发现 %d 台" % len(state["devices"]) if state["devices"] else ""))
+            auto = _load_auto()
+            self.auto_hint.setText("自动连接：" + (
+                ("%s %s" % (auto.get("name") or "", auto["address"])).strip() if auto else "未设置（点设备 ☆）"))
             if connection == "idle":
                 self.temp_view.setText("-- ℃")
                 self.detail_view.setText(state["error"] or "未连接设备")
@@ -2140,7 +2156,7 @@ class _Page:
             else:
                 self.timing_view.setText("未设定定时")
             logs = state.get("logs") or []
-            self.log_view.setText("\n".join(logs[-10:]))
+            self.log_view.setText("\n".join(logs[-6:]))
         except Exception as error:
             _log("render", error)
 
@@ -2166,18 +2182,29 @@ class _Page:
             text = self._text(label, 12, _INK)
             text.setLayoutParams(LinearLayout.LayoutParams(0, -2, 1.0))
             row.addView(text)
+            address = item["address"]
+            name = item["name"]
             if item["handshakable"]:
-                button = self._text("连接", 13, "#FFFFFF", True)
+                auto = _load_auto()
+                marked = bool(auto and auto.get("address") == str(address).upper())
+                star = self._text("★" if marked else "☆", 18, _ACCENT if marked else _MUTED, True)
+                star.setGravity(Gravity.CENTER)
+                star.setClickable(True)
+                star.setPadding(_dp(self.context, 8), _dp(self.context, 4),
+                                _dp(self.context, 4), _dp(self.context, 4))
+                star.setOnClickListener(_click_class()(
+                    lambda addr=address, nm=name: self.on_auto(addr, nm)))
+                row.addView(star)
+                button = self._text("连接", 12, "#FFFFFF", True)
                 button.setGravity(Gravity.CENTER)
                 button.setBackground(_rounded(self.context, _ACCENT, 10))
                 button.setClickable(True)
-                button.setPadding(_dp(self.context, 14), _dp(self.context, 8),
-                                  _dp(self.context, 14), _dp(self.context, 8))
-                address = item["address"]
+                button.setPadding(_dp(self.context, 12), _dp(self.context, 6),
+                                  _dp(self.context, 12), _dp(self.context, 6))
                 button.setOnClickListener(_click_class()(lambda addr=address: self.on_connect(addr)))
                 row.addView(button)
             else:
-                row.addView(self._text("广播不完整", 12, _WARN))
+                row.addView(self._text("广播不完整", 11, _WARN))
             self.device_box.addView(row)
         self.device_hint.setVisibility(8)  # GONE
 
@@ -2190,6 +2217,20 @@ class _Page:
 
     def on_connect(self, address):
         _ENGINE.put(("connect", address))
+
+    def on_auto(self, address, name=""):
+        """勾选/取消“下次打开自动连接”，保存到设备 JSON。"""
+        auto = _load_auto()
+        try:
+            if auto and auto.get("address") == str(address).upper():
+                _save_auto(None)
+                _ENGINE.note("已取消自动连接")
+            else:
+                _save_auto(address, name)
+                _ENGINE.note("下次打开自动连接：%s" % (name or address))
+        except Exception as error:
+            _log("toggle auto", error)
+        self.render()
 
     def on_power(self):
         state = _ENGINE.snapshot()
@@ -2292,19 +2333,77 @@ def _install_back_handler(context, page):
         _log("install back handler", error)
 
 
-_TARGET_MAC = "24:27:30:8D:36:0D"   # 硬编码的目标空调，打开页面即自动连接
 _AUTO_CONNECT = {"thread": None}
+_AUTO_CONF = {"path": None, "value": None, "loaded": False}
 
 
-def _find_target(devices):
+def _config_path():
+    """自动连接配置持久化位置：runtime_pip.FILES_DIR/midea_auto.json，取不到退回模块目录。"""
+    path = _AUTO_CONF.get("path")
+    if path:
+        return path
+    base = None
+    try:
+        import runtime_pip
+        base = getattr(runtime_pip, "FILES_DIR", None)
+    except Exception as error:
+        _log("runtime_pip", error)
+    if not base:
+        base = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(str(base), "midea_auto.json")
+    _AUTO_CONF["path"] = path
+    return path
+
+
+def _load_auto(force=False):
+    """读取“下次打开自动连接”的设备；任何异常只返回 None，不影响主流程。"""
+    if _AUTO_CONF["loaded"] and not force:
+        return _AUTO_CONF["value"]
+    value = None
+    try:
+        path = _config_path()
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.loads(handle.read() or "{}")
+            address = str(data.get("address") or "").strip().upper()
+            if address:
+                value = {"address": address, "name": str(data.get("name") or "")}
+    except Exception as error:
+        _log("load auto", error)
+    _AUTO_CONF["value"] = value
+    _AUTO_CONF["loaded"] = True
+    return value
+
+
+def _save_auto(address, name=""):
+    """保存/清除自动连接设备；address 为空表示清除，写盘失败只记日志。"""
+    address = str(address or "").strip().upper()
+    value = {"address": address, "name": str(name or "")} if address else None
+    _AUTO_CONF["value"] = value
+    _AUTO_CONF["loaded"] = True
+    try:
+        with open(_config_path(), "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(value or {}, ensure_ascii=False))
+    except Exception as error:
+        _log("save auto", error)
+    return value
+
+
+def _find_device(devices, address):
+    address = str(address or "").upper()
     for item in devices or []:
-        if str(item.get("address") or "").upper() == _TARGET_MAC and item.get("handshakable"):
+        if str(item.get("address") or "").upper() == address and item.get("handshakable"):
             return item["address"]
     return None
 
 
 def _auto_connect(context):
-    """打开页面后自动扫描并连接硬编码空调；失败只记日志，不影响手动操作。"""
+    """打开页面后按已保存配置自动扫描并连接；未配置或失败只记日志，不影响手动操作。"""
+    auto = _load_auto()
+    if not auto:
+        _ENGINE.note("未设置自动连接设备（点设备右侧 ☆）")
+        return None
+    address = auto["address"]
     thread = _AUTO_CONNECT.get("thread")
     if thread is not None and thread.is_alive():
         return thread
@@ -2321,7 +2420,7 @@ def _auto_connect(context):
                     snapshot = _ENGINE.snapshot()
                     if snapshot["connection"] != "idle":
                         return
-                    found = _find_target(snapshot["devices"])
+                    found = _find_device(snapshot["devices"], address)
                     if found is not None:
                         break
                     if not scanning:
@@ -2330,7 +2429,7 @@ def _auto_connect(context):
                             time.sleep(1.0)
                     time.sleep(0.5)
                 if found is None:
-                    _ENGINE.note("自动连接：没扫到 %s（第 %d 次）" % (_TARGET_MAC, attempt + 1))
+                    _ENGINE.note("自动连接：没扫到 %s（第 %d 次）" % (address, attempt + 1))
                     continue
                 _ENGINE.note("自动连接 %s" % found)
                 _ENGINE.put(("connect", found))
@@ -2380,7 +2479,7 @@ def build_view(context):
     _ENGINE.start()
     _ENGINE.attach(context, _refresh_page)
     page.render()
-    _auto_connect(context)   # 打开即自动扫描并连接硬编码空调
+    _auto_connect(context)   # 打开即按已配置设备自动扫描并连接（未配置则只提示）
     return page.root
 
 
@@ -2423,6 +2522,30 @@ def _rpc(payload):
 
 def state():
     return _rpc(_ENGINE.snapshot())
+
+
+def get_auto():
+    """RPC：读取“下次打开自动连接”的设备配置。"""
+    try:
+        return _rpc({"ok": True, "auto": _load_auto(force=True), "path": _config_path()})
+    except Exception as error:
+        return _rpc({"ok": False, "error": "%s: %s" % (type(error).__name__, error)})
+
+
+def set_auto(address, name=""):
+    """RPC：设置自动连接设备（保存到设备 JSON）。"""
+    try:
+        return _rpc({"ok": True, "auto": _save_auto(address, name), "path": _config_path()})
+    except Exception as error:
+        return _rpc({"ok": False, "error": "%s: %s" % (type(error).__name__, error)})
+
+
+def clear_auto():
+    """RPC：清除自动连接设备。"""
+    try:
+        return _rpc({"ok": True, "auto": _save_auto(None)})
+    except Exception as error:
+        return _rpc({"ok": False, "error": "%s: %s" % (type(error).__name__, error)})
 
 
 def scan(timeout=6.0):
