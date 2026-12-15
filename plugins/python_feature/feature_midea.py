@@ -21,9 +21,15 @@ import secrets
 import threading
 import time
 
+try:
+    import feature_midea_ble as _ble
+except Exception:   # 持久桥模块缺失时退回旧行为，只降级
+    _ble = None
+
 _LOG = []
 
 _PROXIES = {}
+_PROXY_CACHE_NAME = "_xime_feature_proxy_cache"
 _ACTIVE = {}
 _MAIN_HANDLER = [None]
 _COLOR_CACHE = {}
@@ -78,11 +84,49 @@ def _handler():
     return _MAIN_HANDLER[0]
 
 
+_POST = {"lock": threading.RLock(), "pending": [], "posted": False, "runnable": None}
+
+
+def _run_pending():
+    """主线程执行合并后的回调；单条失败只记日志，绝不让异常穿透杀进程。"""
+    with _POST["lock"]:
+        tasks = _POST["pending"]
+        _POST["pending"] = []
+        _POST["posted"] = False
+    for task in tasks:
+        try:
+            task()
+        except BaseException as error:
+            _log("post task", error)
+
+
 def _post(fn):
-    """投递到主线程：RPC/后台线程直接改 View 会崩，必须走 Handler。"""
+    """投递到主线程：复用同一个 Runnable 代理，相同回调合并。
+
+    Chaquopy 17 的 dynamic_proxy 在高频新建代理时会随机抛
+    NotImplementedError: DynamicProxy._chaquopyGetType is abstract，
+    直接杀掉输入法进程；UI 刷新属于可降级的边缘功能，这里只保留一个
+    Runnable 实例并按回调去重，避免高频新建代理。
+    """
+    if fn is None:
+        return
     try:
-        _handler().post(_runnable_class()(fn))
+        with _POST["lock"]:
+            for item in _POST["pending"]:
+                if item is fn:
+                    return
+            _POST["pending"].append(fn)
+            if _POST["posted"]:
+                return
+            _POST["posted"] = True
+            runnable = _POST["runnable"]
+            if runnable is None:
+                runnable = _runnable_class()(_run_pending)
+                _POST["runnable"] = runnable
+        _handler().post(runnable)
     except Exception as error:
+        with _POST["lock"]:
+            _POST["posted"] = False
         _log("post", error)
 
 
@@ -451,6 +495,37 @@ MODE_LABELS = {"auto": "自动", "cool": "制冷", "dry": "除湿",
                "heat": "制热", "fan": "送风", "smart_dry": "智干燥"}
 WIND_LABELS = {"low": "低", "mid": "中", "high": "高", "full": "强劲", "auto": "自动"}
 
+# 美居 app 的功能开关：属性帧（0xB0 单个属性块）与 0x40 控制帧两套下发方式。
+# 属性 id 与 lua 插件 ac22040057.dec.lua 的 jsonToData 分支一致。
+PROP_FEATURES = {
+    "against_cool": (0x42, 0x00),        # 防直吹，值 0-3
+    "auto_against_cool": (0x26, 0x02),   # 自动防直吹，0/1
+    "no_wind_sense": (0x18, 0x00),       # 无风感，0/1
+    "prevent_super_cool": (0x49, 0x00),  # 防过冷，0/1（数据固定 5 字节）
+    "self_clean": (0x39, 0x00),          # 自清洁，0/1
+}
+
+FRAME_FEATURES = {
+    "sleep": "cosy_sleep_mode",      # 舒睡：frame[18] bit0-1
+    "turbo": "strong",               # 强劲：frame[18] bit5
+    "power_save": "power_save",      # 省电：frame[18] bit3
+    "eco": "eco_func",               # 节能：frame[19] bit7
+    "elec_heat": "elec_heat",        # 电辅热：frame[19] bit3
+    "natural_wind": "natural_wind",  # 自然风：frame[27] bit6
+    "buzzer": "btn_sound",           # 蜂鸣：frame[11] bit6
+}
+
+FEATURE_ORDER = ("against_cool", "auto_against_cool", "no_wind_sense", "prevent_super_cool",
+                 "self_clean", "sleep", "turbo", "eco", "elec_heat", "natural_wind",
+                 "buzzer", "power_save")
+
+FEATURE_LABELS = {
+    "against_cool": "防直吹", "auto_against_cool": "自动防直吹", "no_wind_sense": "无风感",
+    "prevent_super_cool": "防过冷", "self_clean": "自清洁", "sleep": "舒睡",
+    "turbo": "强劲", "eco": "节能", "elec_heat": "电辅热", "natural_wind": "自然风",
+    "buzzer": "蜂鸣", "power_save": "省电",
+}
+
 _CRC8854 = (
     0, 94, 188, 226, 97, 63, 221, 131, 194, 156, 126, 32, 163, 253, 31, 65,
     157, 195, 33, 127, 252, 162, 64, 30, 95, 1, 227, 189, 62, 96, 130, 220,
@@ -647,9 +722,8 @@ def build_property_frame(blocks, order=1):
     body.append(len(blocks) & 0xFF)
     for block in blocks:
         body.extend(bytearray(block))
-    cursor = len(body)
     body.append(order & 0xFF)
-    body.append(_crc8854(body, cursor))
+    body.append(_crc8854(body, len(body)))
     total = len(body) + 12
     frame = bytearray(total)
     frame[0] = 0xAA
@@ -662,16 +736,56 @@ def build_property_frame(blocks, order=1):
     return bytes(frame)
 
 
-def build_angle_payload(kind, up, down, remember=1, order=1):
-    """固定风向角度下发帧：UD 用 0x79 块，LR 用 0x7A 块，数据为 [上限, 下限, 记忆]。"""
-    block_id = 0x7A if str(kind or "").lower() == "lr" else 0x79
-    block = [block_id, 0x00, 0x03, int(up) & 0xFF, int(down) & 0xFF,
-             1 if int(remember or 0) else 0]
+# 固定风向角度只有 5 个档位：美居面板（T0xAC_22040057/weex.js 的 standardUDangle/
+# standardLRangle）就是“1段/2段/3段/4段/5段”对应 1/25/50/75/100，回读值也按这 5 个值比较。
+ANGLE_STEPS = (1, 25, 50, 75, 100)
+
+
+def snap_angle(value):
+    """把任意值吸附到设备支持的 5 档固定角度。
+
+    设备对其它值（实测 40 之类）也会存进属性、0xB1 也能读回，但导风板不动，
+    所以下发前统一吸附到最近的档位。
+    """
+    try:
+        number = int(value or 0)
+    except Exception:
+        number = 0
+    return min(ANGLE_STEPS, key=lambda step: abs(step - number))
+
+
+def build_angle_payload(kind, value=0, order=1):
+    """固定风向角度下发帧：UD 用 0x09 块，LR 用 0x0A 块，数据为单个档位值。
+
+    对应 lua 插件 jsonToData 的 wind_swing_ud_angle / wind_swing_lr_angle 分支：
+    属性块 = [id, 0x00, 0x01, 档位]，档位只认 1/25/50/75/100（见 snap_angle）。
+    """
+    block_id = 0x0A if str(kind or "").lower() == "lr" else 0x09
+    block = [block_id, 0x00, 0x01, snap_angle(value)]
+    return build_property_frame([block], order)
+
+
+def build_prop_payload(ident, sub, value, order=1):
+    """单个属性块的控制帧（0xB0）：防直吹 0x42 / 无风感 0x18 / 自清洁 0x39 等。
+
+    0x49（防过冷）在 lua 里固定 5 字节数据 [值, 0xFF, 0xFF, 0xFF, 0xFF]，其余属性 1 字节。
+    """
+    ident = int(ident) & 0xFF
+    if ident == 0x49:
+        data = [int(value) & 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+    else:
+        data = [int(value) & 0xFF]
+    block = [ident, int(sub) & 0xFF, len(data)] + data
     return build_property_frame([block], order)
 
 
 # 固定风向角度相关属性 id：0x09/0x0A 为单个固定角度，0x79/0x7A 为上限/下限/记忆
-ANGLE_QUERY_PROPS = ((0x09, 0x00), (0x0A, 0x00), (0x79, 0x00), (0x7A, 0x00))
+ANGLE_QUERY_PROPS = ((0x79, 0x00), (0x7A, 0x00), (0x09, 0x00), (0x0A, 0x00))
+
+# 连通后逐个查询的属性：固定风向角度 + 防直吹等开关当前值（0xB1 一次只带一个）
+FEATURE_QUERY_PROPS = ((0x42, 0x00), (0x18, 0x00), (0x26, 0x02), (0x39, 0x00),
+                       (0x49, 0x00))
+QUERY_PROPS = ANGLE_QUERY_PROPS + FEATURE_QUERY_PROPS
 
 
 def build_property_query(props=None, order=None):
@@ -689,9 +803,8 @@ def build_property_query(props=None, order=None):
     for ident, sub in props:
         body.append(int(ident) & 0xFF)
         body.append(int(sub) & 0xFF)
-    cursor = len(body)
     body.append(int(order) & 0xFF)
-    body.append(_crc8854(body, cursor))
+    body.append(_crc8854(body, len(body)))
     total = len(body) + 12
     frame = bytearray(total)
     frame[0] = 0xAA
@@ -702,6 +815,67 @@ def build_property_query(props=None, order=None):
     frame[10:10 + len(body)] = body
     frame[total - 1] = _make_sum(frame[1:], total - 2)
     return bytes(frame)
+
+
+def parse_property_reply(frame):
+    """解析 0xB1 属性回包，返回 {"ud": {...}, "lr": {...}}。
+
+    回包 body（去掉 10 字节帧头）= B1 | N | (id, sub, len_hi, len_lo, data*len)*N | seq | crc | sum，
+    与请求帧不同，长度字段是 2 字节大端；长度 0 表示该机型没有这个属性。
+    """
+    angles = {}
+    body = frame[10:] if len(frame) > 10 else b""
+    if len(body) < 4 or body[0] != 0xB1:
+        return angles
+    count = body[1]
+    cursor = 2
+    for _ in range(count):
+        if cursor + 4 > len(body):
+            break
+        ident = body[cursor]
+        sub = body[cursor + 1]
+        length = (body[cursor + 2] << 8) | body[cursor + 3]
+        data = body[cursor + 4:cursor + 4 + length]
+        cursor += 4 + length
+        if sub != 0:
+            continue
+        if not data:
+            if ident in (0x79, 0x7A):
+                key = "ud" if ident == 0x79 else "lr"
+                angles.setdefault(key, {})["range_missing"] = True
+            continue
+        if ident in (0x79, 0x7A) and length >= 3:
+            key = "ud" if ident == 0x79 else "lr"
+            angles.setdefault(key, {}).update({
+                "up": int(data[0]), "down": int(data[1]), "remember": int(data[2])})
+        elif ident in (0x09, 0x0A):
+            key = "ud" if ident == 0x09 else "lr"
+            angles.setdefault(key, {})["cur"] = int(data[0])
+    return angles
+
+
+def parse_property_values(frame):
+    """解析 0xB1 回包里的所有属性块，返回 {(id, sub): [data...]}。
+
+    块结构 = [id, sub, len_hi, len_lo, data*len]；data 为空表示该机型不支持此属性。
+    与 parse_property_reply 的区别：这里不做角度语义解释，供防直吹等属性开关回显用。
+    """
+    values = {}
+    body = frame[10:] if len(frame) > 10 else b""
+    if len(body) < 4 or body[0] != 0xB1:
+        return values
+    count = body[1]
+    cursor = 2
+    for _ in range(count):
+        if cursor + 4 > len(body):
+            break
+        ident = body[cursor]
+        sub = body[cursor + 1]
+        length = (body[cursor + 2] << 8) | body[cursor + 3]
+        data = body[cursor + 4:cursor + 4 + length]
+        cursor += 4 + length
+        values[(ident, sub)] = list(data)
+    return values
 
 
 def parse_angle_blocks(frame):
@@ -795,6 +969,13 @@ def parse_status_frame(frame):
     status["strong"] = 1 if 32 & at(8) else 0
     status["elec_heat"] = 1 if 8 & at(9) else 0
     status["eco"] = 1 if 16 & at(9) else 0
+    # 与 0x40 控制帧同源的状态位（对照 lua binToModel）：S[8] 舒睡/省电、S[9] 自然风、
+    # S[10] 防直吹。位定义来自插件，机型不支持时设备不会置位，只影响开关回显。
+    status["sleep"] = at(8) & 0x03
+    status["power_save"] = 1 if 8 & at(8) else 0
+    status["natural_wind"] = 1 if 2 & at(9) else 0
+    status["comfort_sleep"] = 1 if 64 & at(9) else 0
+    status["against_cool"] = 1 if 32 & at(10) else 0
     # 室内/室外温度：S[11]/S[12] 为偏移后的半度值，S[15] 为小数位；无效值给 None
     status["temp_in"] = None
     status["temp_out"] = None
@@ -1095,10 +1276,27 @@ _BRIDGE_SIG = {
 }
 
 
+def _bridge_loaded():
+    """桥是否已经载入：reload 后 Class 句柄在持久模块里，不在本模块字典里。"""
+    if _ble is not None and _ble.BRIDGE.get("cls") is not None:
+        return True
+    return _BRIDGE.get("cls") is not None
+
+
 def _bridge_class():
-    """用 DexClassLoader 载入 Java 桥（Chaquopy 无法继承抽象回调类，只能走 dex）。"""
-    cls = _BRIDGE.get("cls")
+    """用 DexClassLoader 载入 Java 桥（Chaquopy 无法继承抽象回调类，只能走 dex）。
+
+    Class 句柄存到 feature_midea_ble.BRIDGE：reload 后新模块能复用同一个 Class，
+    旧 GATT 才有句柄可关（否则只能手动关开蓝牙才能恢复连接）。
+    """
+    if _ble is not None:
+        cls = _ble.BRIDGE.get("cls")
+    else:
+        cls = _BRIDGE.get("cls")
     if cls is not None:
+        # reload 后 Class 从句柄持久模块复用，本模块的 _BRIDGE 是新字典：
+        # 少了这个开箱键，所有 _bridge 调用都会抛 KeyError('methods')，蓝牙全废。
+        _BRIDGE.setdefault("methods", {})
         return cls
     path = _bridge_dex_path()
     if not path:
@@ -1109,8 +1307,12 @@ def _bridge_class():
     parent = Thread.currentThread().getContextClassLoader()
     loader = loader_cls(path, os.path.dirname(path), None, parent)
     cls = loader.loadClass("com.qgb.midea.MideaBleBridge")
-    _BRIDGE["cls"] = cls
-    _BRIDGE["loader"] = loader
+    if _ble is not None:
+        _ble.BRIDGE["cls"] = cls
+        _ble.BRIDGE["loader"] = loader
+    else:
+        _BRIDGE["cls"] = cls
+        _BRIDGE["loader"] = loader
     _BRIDGE["methods"] = {}
     return cls
 
@@ -1118,7 +1320,8 @@ def _bridge_class():
 def _bridge(name, *args):
     """调用桥的静态方法（只用到 String/boolean/int/Context 参数）。"""
     cls = _bridge_class()
-    method = _BRIDGE["methods"].get(name)
+    methods = _BRIDGE.setdefault("methods", {})
+    method = methods.get(name)
     if method is None:
         from java import jclass
         names = _BRIDGE_SIG.get(name) or ()
@@ -1126,7 +1329,7 @@ def _bridge(name, *args):
             method = cls.getMethod(name, *[jclass(item) for item in names])
         else:
             method = cls.getMethod(name)
-        _BRIDGE["methods"][name] = method
+        methods[name] = method
     return method.invoke(None, *args)
 
 
@@ -1186,6 +1389,11 @@ class BleLink:
         return bool(self._bridge_ok)
 
     def _ensure_poller(self):
+        """轮询线程放在 feature_midea_ble 里：reload 后不再多开线程，事件只给当前实例。"""
+        if _ble is not None:
+            _ble.bind(self)
+            _ble.ensure_poller()
+            return
         if self._poller is not None and self._poller.is_alive():
             return
         self._poll_stop = False
@@ -1194,27 +1402,30 @@ class BleLink:
 
     def _poll_loop(self):
         while not self._poll_stop:
-            try:
-                for _ in range(80):
-                    line = _bridge("pollScan")
-                    if not line:
-                        break
-                    self._on_scan_line(str(line))
-                for _ in range(80):
-                    line = _bridge("pollEvent")
-                    if not line:
-                        break
-                    self._on_event_line(str(line))
-                for _ in range(80):
-                    line = _bridge("pollNotification")
-                    if not line:
-                        break
-                    self.engine.feed(bytes.fromhex(str(line)))
-                self._scan_tick()
-            except Exception as error:
-                _log("ble poll", error)
-                time.sleep(0.3)
+            self.poll_tick()
             time.sleep(0.05)
+
+    def poll_tick(self):
+        """搬空扫描/事件/通知队列并推进扫描倒计时（由持久线程每 50ms 调一次）。"""
+        try:
+            for _ in range(80):
+                line = _bridge("pollScan")
+                if not line:
+                    break
+                self._on_scan_line(str(line))
+            for _ in range(80):
+                line = _bridge("pollEvent")
+                if not line:
+                    break
+                self._on_event_line(str(line))
+            for _ in range(80):
+                line = _bridge("pollNotification")
+                if not line:
+                    break
+                self.engine.feed(bytes.fromhex(str(line)))
+            self._scan_tick()
+        except Exception as error:
+            _log("ble poll", error)
 
     # ---------------- 扫描
     def start_scan(self):
@@ -1269,7 +1480,7 @@ class BleLink:
         self._scan_deadline = 0.0
         self.engine.set_scanning(False)
         self.engine.set_scan_left(0)
-        if _BRIDGE.get("cls") is None:
+        if not _bridge_loaded():
             return
         try:
             _bridge("stopScan")
@@ -1366,7 +1577,9 @@ class BleLink:
         self.scanning = False
         self.closed = True
         self._poll_stop = True
-        if _BRIDGE.get("cls") is None:
+        if _ble is not None:
+            _ble.unbind(self)
+        if not _bridge_loaded():
             return
         try:
             _bridge("stopScan")
@@ -1386,6 +1599,78 @@ class BleLink:
         except Exception as error:
             _log("bridge write", error)
             return False
+
+
+def _release_stale_link():
+    """reload 后清掉上一份模块留下的 GATT/扫描，避免新连接撞 133。
+
+    早期 reload 会丢掉旧 Class 句柄，旧 GATT 一直占着设备，只能手动关开蓝牙
+    才能恢复。Class 句柄迁到持久模块后，这里在模块重新导入时先 stopScan+close，
+    新连接就能直接成功。失败只记日志，不影响后续流程。
+    """
+    if not _bridge_loaded():
+        return
+    try:
+        _bridge("stopScan")
+    except Exception as error:
+        _log("release stale stopScan", error)
+    try:
+        _bridge("close")
+    except Exception as error:
+        _log("release stale close", error)
+
+
+try:
+    _release_stale_link()
+except Exception as error:
+    _log("release stale", error)
+
+
+def _shutdown_instance():
+    """热更新前收尾上一份实例：停引擎线程、断 GATT、清掉 UI 回调。
+
+    早期 reload 只丢模块对象，旧 Engine 线程和 GATT 回调仍在跑：主线程 Handler
+    里的旧 Runnable 会在新模块导入后触发 Chaquopy 的 PyProxy 转换异常把主线程
+    直接打崩（logcat: NotImplementedError _chaquopyGetDict is abstract），同时
+    没人关闭的链路留在设备侧，只能手动关开蓝牙才能恢复。这里把旧实例彻底收尾。
+    任何失败只记日志，不影响主流程。
+    """
+    engine = globals().get("_ENGINE")
+    if engine is None:
+        return
+    try:
+        engine.ui = None
+    except Exception:
+        pass
+    try:
+        engine.stop()
+    except Exception as error:
+        _log("shutdown engine", error)
+    try:
+        link = getattr(engine, "ble", None)
+        if link is not None:
+            link.close()
+    except Exception as error:
+        _log("shutdown ble", error)
+
+
+def _register_shutdown():
+    """把本实例的收尾函数存进持久模块，下一次 reload 先收尾旧实例再初始化。"""
+    if _ble is None:
+        return
+    previous = getattr(_ble, "PREV_SHUTDOWN", None)
+    if previous is not None:
+        try:
+            previous()
+        except Exception as error:
+            _log("shutdown previous", error)
+    _ble.PREV_SHUTDOWN = _shutdown_instance
+
+
+try:
+    _register_shutdown()
+except Exception as error:
+    _log("register shutdown", error)
 
 
 def _longest_manufacturer(raw, company_id):
@@ -1471,6 +1756,7 @@ class Engine:
         self._tries = 0
         self._deadline = 0.0
         self._angle_due = 0.0
+        self._angle_props = []
         self._state = {
             "connection": "idle",             # idle / connecting / connected
             "address": "",
@@ -1489,6 +1775,15 @@ class Engine:
             "timing": {"kind": "", "minutes": 0},
             "angle_ud": {"up": None, "down": None, "remember": None},
             "angle_lr": {"up": None, "down": None, "remember": None},
+            "sleep": 0,
+            "turbo": False,
+            "eco": False,
+            "elec_heat": False,
+            "natural_wind": False,
+            "power_save": False,
+            "against_cool": False,
+            "buzzer": True,
+            "props": {},
         }
 
     # ---------------- 生命周期
@@ -1776,16 +2071,23 @@ class Engine:
             body = info.get("biz_body") or b""
             angles = {}
             try:
-                angles = parse_angle_blocks(body)
+                angles = parse_property_reply(body) or parse_angle_blocks(body)
             except Exception as error:
                 _log("parse angle", error)
+            props = {}
+            try:
+                props = parse_property_values(body)
+            except Exception as error:
+                _log("parse props", error)
+            if props:
+                self._apply_props(props)
             if angles:
                 self._apply_angle(angles)
             status = None
             try:
                 status = parse_status_frame(body)
             except Exception as error:
-                if not angles:
+                if not angles and not props:
                     _log("parse status", error)
                     return
             if status is not None:
@@ -1806,8 +2108,8 @@ class Engine:
             self.op = None
         self.note("握手完成，已连接")
         self._publish()
-        # 0xC0 固定状态帧不含角度，握手后隔 2 秒主动查一次 0xB1 属性帧（失败只降级）
-        self._angle_due = time.monotonic() + 2.0
+        # 0xC0 固定状态帧不含角度，握手后逐个属性发 0xB1 查询（失败只降级）
+        self.queue_angle_query(2.0)
         self._start_op({"kind": "query", "label": "初始查询"})
 
     def _apply_status(self, status):
@@ -1824,6 +2126,10 @@ class Engine:
             self.ac.eco_func = int(status.get("eco") or 0)
             self.ac.strong = int(status.get("strong") or 0)
             self.ac.elec_heat = int(status.get("elec_heat") or 0)
+            self.ac.cosy_sleep_mode = int(status.get("sleep") or 0) & 3
+            self.ac.natural_wind = int(status.get("natural_wind") or 0)
+            self.ac.power_save = int(status.get("power_save") or 0)
+            self.ac.against_cool = int(status.get("against_cool") or 0)
             self.ac.temp_mode_switch = 0
             self._state.update({
                 "power": bool(status.get("power")),
@@ -1836,28 +2142,65 @@ class Engine:
                 "wind_lr": int(status.get("wind_lr") or 0),
                 "indoor": status.get("temp_in"),
                 "outdoor": status.get("temp_out"),
+                "sleep": int(status.get("sleep") or 0),
+                "turbo": bool(status.get("strong")),
+                "eco": bool(status.get("eco")),
+                "elec_heat": bool(status.get("elec_heat")),
+                "natural_wind": bool(status.get("natural_wind")),
+                "power_save": bool(status.get("power_save")),
+                "against_cool": bool(status.get("against_cool")),
                 "error": None,
             })
         self._publish()
 
     def _apply_angle(self, angles):
-        """记录设备回传的固定风向角度（属性帧 0x79/0x7A），解析失败不影响主流程。"""
+        """记录设备回传的固定风向角度（0x79/0x7A 范围 + 0x09/0x0A 当前角度）。
+
+        每帧只带一个属性，必须合并到已有字典；直接覆盖会让后到的空范围回包
+        把先到的当前角度清空。解析失败不影响主流程。
+        """
         with self.lock:
             for key in ("ud", "lr"):
                 if key in angles:
-                    self._state["angle_" + key] = dict(angles[key])
+                    current = dict(self._state.get("angle_" + key) or {})
+                    current.update(angles[key])
+                    self._state["angle_" + key] = current
+        self._publish()
+
+    def _apply_props(self, values):
+        """记录 0xB1 回包里的属性值（防直吹 0x42/无风感 0x18/自清洁 0x39 等）。
+
+        键为 "42/00" 这种 id/sub 形式；值为 None 表示机型不支持该属性（长度 0）。
+        解析失败不影响主流程。
+        """
+        with self.lock:
+            props = dict(self._state.get("props") or {})
+            for (ident, sub), data in (values or {}).items():
+                key = "%02X/%02X" % (int(ident) & 0xFF, int(sub) & 0xFF)
+                props[key] = None if not data else int(data[0])
+            self._state["props"] = props
+        self._publish()
+
+    def set_local(self, key, value):
+        """本地乐观更新（0xC0 状态帧不一定回报的开关，如蜂鸣）。"""
+        with self.lock:
+            self._state[key] = value
         self._publish()
 
     # ---------------- 业务操作
-    def request(self, mutate, label, payload_builder=None):
-        self.put(("op", {"mutate": mutate, "label": label, "payload_builder": payload_builder}))
+    def request(self, mutate, label, payload_builder=None, **extra):
+        spec = {"mutate": mutate, "label": label, "payload_builder": payload_builder}
+        spec.update(extra)
+        self.put(("op", spec))
 
     def _start_op(self, spec):
         with self.lock:
             if self.phase != "biz" or self.hs is None:
                 self.set_error("尚未连接")
                 return
-            if self.op is not None:
+            # 属性帧是 fire-and-forget（不占 op 槽、不重传），不受“上一个操作还在等回包”限制，
+            # 否则握手后的初始查询期间点功能会被整条丢掉。
+            if self.op is not None and not spec.get("fire_and_forget"):
                 self.note("上一个操作还没结束，忽略: %s" % spec.get("label", ""))
                 return
             try:
@@ -1875,6 +2218,32 @@ class Engine:
             except Exception as error:
                 self.set_error("构造帧失败: %s" % error)
                 return
+            if spec.get("fire_and_forget"):
+                # 0xB0 属性帧空调不回包（实测 0x42 写 1/2 生效但无任何通知），占着 op 槽
+                # 会让之后 30 秒内的操作全部被“上一个操作还没结束”挡掉：只写一帧，不建 op，
+                # 过一秒用 0xB1 查一次该属性刷新回显。
+                hs = self.hs
+                ble = self.ble
+                frame = None
+                try:
+                    if hs is not None:
+                        frame = hs.build_biz(payload)
+                except Exception as error:
+                    self.set_error("加密失败: %s" % error)
+                    return
+                if frame is None or ble is None:
+                    self.set_error("链路不可用")
+                    return
+                _trace("TX(ff) %s" % _hex(frame))
+                if not ble.write(frame):
+                    self.set_error("写入失败（链路断开）")
+                    return
+                for prop in spec.get("query_props") or ():
+                    if prop not in self._angle_props:
+                        self._angle_props.append(prop)
+                self._angle_due = time.monotonic() + 1.0
+                self.note("已下发: %s" % spec.get("label", ""))
+                return
             self.op = {"payload": payload, "label": spec.get("label", ""), "tries": 0,
                        "next": time.monotonic(), "deadline": time.monotonic() + 30.0}
         self._send_op()
@@ -1882,6 +2251,15 @@ class Engine:
     def _next_order(self):
         self.order = self.order % 255 + 1
         return self.order
+
+    def queue_angle_query(self, delay=0.0):
+        """把角度属性查询排进发送队列：一次带 4 个属性的 0xB1 设备不回包，只能逐个发。"""
+        try:
+            with self.lock:
+                self._angle_props = list(QUERY_PROPS)
+                self._angle_due = time.monotonic() + float(delay or 0.0)
+        except Exception as error:
+            _log("queue angle query", error)
 
     def send_raw(self, payload):
         """直接写一帧业务数据：不进 op 队列、不重传，失败只记日志（不污染主流程）。"""
@@ -1960,9 +2338,11 @@ class Engine:
                 frame = getattr(self, "_c3_frame", None)
             if frame is not None and self.ble is not None:
                 self.ble.write(frame)
-        if phase == "biz" and self._angle_due and now >= self._angle_due:
-            self._angle_due = 0.0
-            self.send_raw(build_property_query())
+        if phase == "biz" and self._angle_props and now >= self._angle_due:
+            with self.lock:
+                props = self._angle_props.pop(0)
+                self._angle_due = now + 0.35
+            self.send_raw(build_property_query([props]))
         if op is not None and now >= op["next"]:
             if op["tries"] >= 4 or now >= op["deadline"]:
                 with self.lock:
@@ -2006,71 +2386,147 @@ def _apply_timing(ac, kind, minutes):
     _ENGINE.set_timing("" if kind == "clear" else kind, minutes)
 
 
-def _runnable_class():
-    cls = _PROXIES.get("runnable")
+def _proxy_cache():
+    """进程级代理类缓存：模块热更新后仍复用同一批 dynamic_proxy 类。
+
+    Chaquopy 的 jclass_cache 对同一组 Java 接口只记住最近创建的 Python 类；
+    每次 reload 都重新生成代理类时，旧页面/待执行 Runnable 回传会被错配到
+    抽象方法上，抛 NotImplementedError: _chaquopyGetType is abstract。
+    """
+    try:
+        import sys
+        import types
+        module = sys.modules.get(_PROXY_CACHE_NAME)
+        if module is None:
+            module = types.ModuleType(_PROXY_CACHE_NAME)
+            sys.modules[_PROXY_CACHE_NAME] = module
+        return module
+    except Exception:
+        return None
+
+
+def _proxy_class(key, factory):
+    """按 key 复用代理类；缓存不可用时退回本模块字典（仅降级）。"""
+    cache = _proxy_cache()
+    if cache is not None:
+        cls = getattr(cache, key, None)
+        if cls is not None:
+            return cls
+    cls = _PROXIES.get(key)
     if cls is None:
-        from java import dynamic_proxy
-        from java.lang import Runnable
-
-        class RunnableProxy(dynamic_proxy(Runnable)):
-            def __init__(self, fn=None):
-                super().__init__()
-                self.fn = fn
-
-            def run(self):
-                if self.fn is not None:
-                    try:
-                        self.fn()
-                    except BaseException as error:
-                        _log("runnable", error)
-
-        cls = _PROXIES["runnable"] = RunnableProxy
+        cls = factory()
+        _PROXIES[key] = cls
+    if cache is not None:
+        setattr(cache, key, cls)
     return cls
+
+
+def _runnable_class():
+    return _proxy_class("midea.runnable", _make_runnable_class)
+
+
+def _make_runnable_class():
+    from java import dynamic_proxy
+    from java.lang import Runnable
+
+    class RunnableProxy(dynamic_proxy(Runnable)):
+        def __init__(self, fn=None):
+            super().__init__()
+            self.fn = fn
+
+        def run(self):
+            if self.fn is not None:
+                try:
+                    self.fn()
+                except BaseException as error:
+                    _log("runnable", error)
+
+    return RunnableProxy
 
 
 def _click_class():
-    cls = _PROXIES.get("click")
-    if cls is None:
-        from android.view import View
-        from java import dynamic_proxy
+    return _proxy_class("midea.click", _make_click_class)
 
-        class OnClickProxy(dynamic_proxy(View.OnClickListener)):
-            def __init__(self, fn=None):
-                super().__init__()
-                self.fn = fn
 
-            def onClick(self, _view):
-                if self.fn is not None:
-                    try:
-                        self.fn()
-                    except BaseException as error:
-                        _log("click", error)
+def _seek_class():
+    # 键名带 v2：代理类会被 _BRIDGE 跨 reload 复用，改了构造签名必须换键才拿得到新类
+    return _proxy_class("midea.seek.v2", _make_seek_class)
 
-        cls = _PROXIES["click"] = OnClickProxy
-    return cls
+
+def _make_seek_class():
+    """SeekBar 拖动回调代理：拖动时刷新右侧数字，松手时回调下发。"""
+    from android.widget import SeekBar
+    from java import dynamic_proxy
+
+    class SeekProxy(dynamic_proxy(SeekBar.OnSeekBarChangeListener)):
+        def __init__(self, fn=None, fn_stop=None):
+            super().__init__()
+            self.fn = fn
+            self.fn_stop = fn_stop
+
+        def onProgressChanged(self, _bar, progress, _from_user):
+            if self.fn is not None:
+                try:
+                    self.fn(int(progress))
+                except BaseException as error:
+                    _log("seek", error)
+
+        def onStartTrackingTouch(self, _bar):
+            return None
+
+        def onStopTrackingTouch(self, bar):
+            if self.fn_stop is None:
+                return None
+            try:
+                self.fn_stop(int(bar.getProgress()))
+            except BaseException as error:
+                _log("seek stop", error)
+            return None
+
+    return SeekProxy
+
+
+def _make_click_class():
+    from android.view import View
+    from java import dynamic_proxy
+
+    class OnClickProxy(dynamic_proxy(View.OnClickListener)):
+        def __init__(self, fn=None):
+            super().__init__()
+            self.fn = fn
+
+        def onClick(self, _view):
+            if self.fn is not None:
+                try:
+                    self.fn()
+                except BaseException as error:
+                    _log("click", error)
+
+    return OnClickProxy
 
 
 def _key_class():
-    cls = _PROXIES.get("key")
-    if cls is None:
-        from android.view import View
-        from java import dynamic_proxy
+    return _proxy_class("midea.key", _make_key_class)
 
-        class OnKeyProxy(dynamic_proxy(View.OnKeyListener)):
-            def __init__(self, fn=None):
-                super().__init__()
-                self.fn = fn
 
-            def onKey(self, view, key_code, event):
-                if self.fn is not None:
-                    try:
-                        return bool(self.fn(view, key_code, event))
-                    except BaseException as error:
-                        _log("key", error)
-                return False
+def _make_key_class():
+    from android.view import View
+    from java import dynamic_proxy
 
-        cls = _PROXIES["key"] = OnKeyProxy
-    return cls
+    class OnKeyProxy(dynamic_proxy(View.OnKeyListener)):
+        def __init__(self, fn=None):
+            super().__init__()
+            self.fn = fn
+
+        def onKey(self, view, key_code, event):
+            if self.fn is not None:
+                try:
+                    return bool(self.fn(view, key_code, event))
+                except BaseException as error:
+                    _log("key", error)
+            return False
+
+    return OnKeyProxy
 
 
 def _rounded(context, fill, radius_dp, stroke=None, stroke_dp=0):
@@ -2164,6 +2620,60 @@ class _Page:
                         _dp(self.context, 10), _dp(self.context, 4))
         view.setLayoutParams(LinearLayout.LayoutParams(0, _dp(self.context, 40), weight))
         return view
+
+    def _slider_row(self, text, value, maximum=100, on_commit=None):
+        """一行滑动条：左侧标签，中间 SeekBar，右侧实时数值。
+
+        on_commit 不为空时，松手（onStopTrackingTouch）就带着当前进度回调，用来
+        “滑动直接生效”；拖动过程中的 onProgressChanged 只刷新数字，避免拖一次发一串帧。
+        返回 (row, seek, value_view)。
+        """
+        from android.view import Gravity
+        from android.widget import LinearLayout, SeekBar
+        row = self._row(4)
+        label = self._text(text, 12, _MUTED)
+        label.setLayoutParams(LinearLayout.LayoutParams(_dp(self.context, 32), -2))
+        row.addView(label)
+        seek = SeekBar(self.context)
+        seek.setMax(int(maximum))
+        seek.setProgress(int(value))
+        seek.setLayoutParams(LinearLayout.LayoutParams(0, _dp(self.context, 34), 1.0))
+        row.addView(seek)
+        value_view = self._text(str(int(value)), 14, _INK, True)
+        value_view.setGravity(Gravity.CENTER)
+        value_view.setMinWidth(_dp(self.context, 40))
+        row.addView(value_view)
+        try:
+            seek.setOnSeekBarChangeListener(
+                _seek_class()(lambda progress: value_view.setText(str(int(progress))),
+                              on_commit))
+        except Exception as error:
+            _log("seek listener", error)
+        return row, seek, value_view
+
+    def _sync_angle_bar(self, key, angle, force=False):
+        """把设备回报的当前角度写回滑动条位置与右侧数值。
+
+        设备角度变了、或刚点过查询（force）时才写，避免后台状态刷新把用户
+        正在拖动的位置拽回去。
+        """
+        cur = angle.get("cur")
+        if cur is None:
+            return
+        seen = getattr(self, "_angle_seen", None)
+        if seen is None:
+            seen = self._angle_seen = {}
+        changed = seen.get(key) != int(cur)
+        seen[key] = int(cur)
+        if not force and not changed:
+            return
+        bar = self.angle_ud_bar if key == "ud" else self.angle_lr_bar
+        view = self.angle_ud_value if key == "ud" else self.angle_lr_value
+        try:
+            bar.setProgress(int(cur))
+            view.setText(str(int(cur)))
+        except Exception as error:
+            _log("angle sync", error)
 
     def _build(self):
         from android.view import ViewGroup
@@ -2283,29 +2793,38 @@ class _Page:
         control.addView(row)
         body.addView(control)
 
-        # 固定风向角度卡片（属性块 0x79/0x7A，与美居 app 下发一致）
+        # 美居功能卡片：防直吹等属性帧开关 + 0x40 控制帧开关
+        feature_card = self._card()
+        feature_card.addView(self._text("美居功能", 14, _INK, True))
+        self._feature_buttons = {}
+        row = None
+        for index, key in enumerate(FEATURE_ORDER):
+            if index % 4 == 0:
+                row = self._row(6)
+                feature_card.addView(row)
+            button = self._button(FEATURE_LABELS[key],
+                                  lambda name=key: self.on_feature(name), _SOFT, _INK, 12, 34)
+            self._feature_buttons[key] = button
+            row.addView(button)
+        body.addView(feature_card)
+
+        # 固定风向角度卡片（0x09/0x0A 单值下发，0xB1 查询回显）
         angle_card = self._card()
         angle_card.addView(self._text("固定风向角度（设备端）", 14, _INK, True))
         self.angle_view = self._text("未获取到角度回包（点查询角度）", 12, _MUTED)
         self.angle_view.setPadding(0, _dp(context, 4), 0, 0)
         angle_card.addView(self.angle_view)
 
-        angle_card.addView(self._text("上下 UD：上限 / 下限", 12, _MUTED))
-        row = self._row(4)
-        self.angle_ud_up = self._input("上限")
-        row.addView(self.angle_ud_up)
-        self.angle_ud_down = self._input("下限")
-        row.addView(self.angle_ud_down)
-        row.addView(self._button("下发", self.on_angle_ud, _SOFT, _INK, 13, 36))
+        self._angle_sync = 0.0
+        self._angle_seen = {}
+        angle_card.addView(self._text("上下 UD 固定角度（1/25/50/75/100 五段，滑动即生效）", 12, _MUTED))
+        row, self.angle_ud_bar, self.angle_ud_value = self._slider_row(
+            "UD", 0, 100, lambda _progress: self._send_angle("ud", self.angle_ud_bar))
         angle_card.addView(row)
 
-        angle_card.addView(self._text("左右 LR：上限 / 下限", 12, _MUTED))
-        row = self._row(4)
-        self.angle_lr_up = self._input("上限")
-        row.addView(self.angle_lr_up)
-        self.angle_lr_down = self._input("下限")
-        row.addView(self.angle_lr_down)
-        row.addView(self._button("下发", self.on_angle_lr, _SOFT, _INK, 13, 36))
+        angle_card.addView(self._text("左右 LR 固定角度（1/25/50/75/100 五段，滑动即生效）", 12, _MUTED))
+        row, self.angle_lr_bar, self.angle_lr_value = self._slider_row(
+            "LR", 0, 100, lambda _progress: self._send_angle("lr", self.angle_lr_bar))
         angle_card.addView(row)
 
         row = self._row(1)
@@ -2403,6 +2922,30 @@ class _Page:
             self.btn_swing_ud.setTextColor(_color("#FFFFFF" if state["up_down"] else _INK))
             self.btn_swing_lr.setBackground(_rounded(self.context, _ACCENT if state["left_right"] else _SOFT, 10))
             self.btn_swing_lr.setTextColor(_color("#FFFFFF" if state["left_right"] else _INK))
+            props = state.get("props") or {}
+            on_map = {
+                "against_cool": bool(props.get("42/00")),
+                "auto_against_cool": bool(props.get("26/02")),
+                "no_wind_sense": bool(props.get("18/00")),
+                "prevent_super_cool": bool(props.get("49/00")),
+                "self_clean": bool(props.get("39/00")),
+                "sleep": bool(state.get("sleep")),
+                "turbo": bool(state.get("turbo")),
+                "eco": bool(state.get("eco")),
+                "elec_heat": bool(state.get("elec_heat")),
+                "natural_wind": bool(state.get("natural_wind")),
+                "buzzer": bool(state.get("buzzer", True)),
+                "power_save": bool(state.get("power_save")),
+            }
+            for name, button in (getattr(self, "_feature_buttons", None) or {}).items():
+                active = bool(on_map.get(name))
+                button.setBackground(_rounded(self.context, _ACCENT if active else _SOFT, 10))
+                button.setTextColor(_color("#FFFFFF" if active else _INK))
+                if name == "against_cool":
+                    # 0x42 是 1/2 两档枚举：按钮上显示回读值，点一下切到另一档
+                    showing = props.get("42/00")
+                    button.setText("防直吹 %s" % ("?" if showing is None else showing))
+            force_sync = time.monotonic() < getattr(self, "_angle_sync", 0.0)
             angle_parts = []
             for key in ("ud", "lr"):
                 angle = state.get("angle_" + key) or {}
@@ -2410,6 +2953,7 @@ class _Page:
                     angle_parts.append("%s 范围 %s/%s" % (key.upper(), angle.get("up"), angle.get("down")))
                 if angle.get("cur") is not None:
                     angle_parts.append("%s 当前 %s" % (key.upper(), angle.get("cur")))
+                    self._sync_angle_bar(key, angle, force_sync)
             self.angle_view.setText(" · ".join(angle_parts) if angle_parts else "未获取到角度回包（点查询角度）")
             timing = state.get("timing") or {}
             kind = timing.get("kind") or ""
@@ -2550,38 +3094,46 @@ class _Page:
 
         _ENGINE.request(mutate, "左右摆风")
 
-    def _read_angle(self, kind, up_view, down_view):
-        """读两个输入框的角度值，按属性帧下发固定风向角度。"""
+    def on_feature(self, name):
+        """点一个美居功能开关；未连接只提示，不影响主流程。"""
+        if (_ENGINE.snapshot().get("connection") or "idle") != "connected":
+            _toast(self.context, "未连接设备，先点连接空调")
+            return
+        ok, label = _send_feature(name)
+        if not ok:
+            _toast(self.context, label)
+
+    def _send_angle(self, kind, bar):
+        """读滑动条的角度值，吸附到 5 档后按属性帧下发。
+
+        0xB0 属性帧空调不回包（只有蜂鸣），所以走 fire_and_forget：只发一帧不重传，
+        过一秒用 0xB1 查一次该属性刷新回显，避免误报“业务无回包”。
+        """
         try:
-            up_text = str(up_view.getText().toString() or "").strip()
-            down_text = str(down_view.getText().toString() or "").strip()
+            raw = int(bar.getProgress())
         except Exception as error:
-            _log("angle input", error)
+            _log("angle slider", error)
             return
-        if not up_text or not down_text:
-            _toast(self.context, "请输入上限和下限角度")
+        if (_ENGINE.snapshot().get("connection") or "idle") != "connected":
+            _toast(self.context, "未连接设备，先点连接空调")
             return
-        try:
-            up = int(float(up_text))
-            down = int(float(down_text))
-        except Exception:
-            _toast(self.context, "角度不合法")
-            return
-        up = max(0, min(255, up))
-        down = max(0, min(255, down))
-        _ENGINE.request(None, "固定风向 %s %d/%d" % (kind.upper(), up, down),
-                        lambda order: build_angle_payload(kind, up, down, 1, order))
-
-    def on_angle_ud(self):
-        self._read_angle("ud", self.angle_ud_up, self.angle_ud_down)
-
-    def on_angle_lr(self):
-        self._read_angle("lr", self.angle_lr_up, self.angle_lr_down)
+        value = snap_angle(raw)
+        prop = (0x09, 0x00) if kind == "ud" else (0x0A, 0x00)
+        _ENGINE.request(None, "固定风向 %s %d" % (kind.upper(), value),
+                        lambda order: build_angle_payload(kind, value, order),
+                        fire_and_forget=True, query_props=[prop])
+        _toast(self.context, "%s 固定角度 %d" % (kind.upper(), value))
 
     def on_query_angle(self):
-        """手动发一次 0xB1 属性查询，拿设备端固定风向角度（失败只提示，不动主流程）。"""
-        if not _ENGINE.send_raw(build_property_query()):
-            _toast(self.context, "未连接设备")
+        """手动发起角度属性查询（逐个属性发 0xB1；未连接只提示，不动主流程）。"""
+        connection = _ENGINE.snapshot().get("connection") or "idle"
+        if connection != "connected":
+            _ENGINE.note("未连接设备（%s），无法查询角度" % connection)
+            _toast(self.context, "未连接设备，先点连接空调")
+            return
+        self._angle_sync = time.monotonic() + 5.0
+        _ENGINE.queue_angle_query()
+        _ENGINE.note("已发起角度查询")
 
     def on_refresh(self):
         _ENGINE.request(None, "查询")
@@ -2979,23 +3531,39 @@ def swing(up_down=None, left_right=None, wait=15.0):
     return _wait_state(wait)
 
 
-def wind_angle(kind="ud", up=None, down=None, remember=1, wait=15.0):
-    """RPC：下发固定风向角度。kind=ud/lr，up/down 为角度值（0-255），remember=1 让设备记住。"""
+def wind_angle(kind="ud", value=None, wait=15.0):
+    """RPC：下发固定风向角度。kind=ud/lr，value 吸附到 1/25/50/75/100 五档。
+
+    0xB0 属性帧设备不回包（只蜂鸣），所以发一帧不重传，再用 0xB1 查回读值确认。
+    """
     kind = str(kind or "ud").lower()
     if kind not in ("ud", "lr"):
         return _rpc({"ok": False, "error": "未知方向: %s" % kind})
-    if up is None or down is None:
-        return _rpc({"ok": False, "error": "必须同时给 up/down 角度"})
-    up = max(0, min(255, int(up)))
-    down = max(0, min(255, int(down)))
-    _ENGINE.request(None, "固定风向 %s %d/%d" % (kind.upper(), up, down),
-                    lambda order: build_angle_payload(kind, up, down, remember, order))
-    return _wait_state(wait)
+    if value is None:
+        return _rpc({"ok": False, "error": "必须给角度值 value"})
+    value = snap_angle(value)
+    prop = (0x09, 0x00) if kind == "ud" else (0x0A, 0x00)
+    _ENGINE.request(None, "固定风向 %s %d" % (kind.upper(), value),
+                    lambda order: build_angle_payload(kind, value, order),
+                    fire_and_forget=True, query_props=[prop])
+    deadline = time.time() + float(wait or 15.0)
+    while time.time() < deadline:
+        time.sleep(0.3)
+        angle = _ENGINE.snapshot().get("angle_" + kind) or {}
+        if angle.get("cur") is not None and int(angle["cur"]) == value:
+            return _rpc({"ok": True, "angle": value, "state": _ENGINE.snapshot()})
+    return _rpc({"ok": False, "error": "下发后没读到角度回包", "angle": value,
+                 "state": _ENGINE.snapshot()})
 
-def query_angle(wait=6.0):
-    """RPC：主动查询固定风向角度（0xB1 属性查询 0x09/0x0A/0x79/0x7A）。"""
-    if not _ENGINE.send_raw(build_property_query()):
-        return _rpc({"ok": False, "error": "未连接设备或写入失败", "state": _ENGINE.snapshot()})
+def query_angle(wait=8.0):
+    """RPC：主动查询固定风向角度（逐个属性发 0xB1：0x79/0x7A/0x09/0x0A）。"""
+    snapshot = _ENGINE.snapshot()
+    if snapshot.get("connection") != "connected":
+        return _rpc({"ok": False, "error": "未连接设备", "state": snapshot})
+    _ENGINE.queue_angle_query()
+    page = _ACTIVE.get("page")
+    if page is not None:
+        page._angle_sync = time.monotonic() + 5.0
     deadline = time.time() + float(wait or 6.0)
     while time.time() < deadline:
         time.sleep(0.3)
@@ -3006,6 +3574,71 @@ def query_angle(wait=6.0):
                 return _rpc({"ok": True, "state": snapshot})
     return _rpc({"ok": False, "error": "等待角度回包超时", "state": _ENGINE.snapshot()})
 
+
+
+def _send_feature(name, on=None):
+    """下发一个美居功能开关；返回 (ok, 标签)。
+
+    - 属性类（防直吹 0x42、无风感 0x18、自清洁 0x39、自动防直吹 0x26/02、
+      防过冷 0x49）走 0xB0 单属性帧；
+    - 其余走 0x40 控制帧（舒睡/强劲/省电/节能/电辅热/自然风/蜂鸣）。
+    on 为 None 时按当前状态取反。
+    """
+    name = str(name or "")
+    label = FEATURE_LABELS.get(name, name)
+    if name in PROP_FEATURES:
+        ident, sub = PROP_FEATURES[name]
+        key = "%02X/%02X" % (ident, sub)
+        current = (_ENGINE.snapshot().get("props") or {}).get(key)
+        if name == "against_cool":
+            # 实测 0x42 只接受 1/2（写 0、3 设备直接忽略）；1 和 2 对应哪一档还没定论，
+            # 所以 on 传 1/2 就原样下发，不传则在两档之间切换，界面显示回读值。
+            value = (2 if int(current or 0) == 1 else 1) if on is None else int(on)
+            if value not in (1, 2):
+                return False, "防直吹只支持 1/2 两档"
+            label = "防直吹=%d" % value
+        else:
+            value = (0 if int(current or 0) else 1) if on is None else (1 if on else 0)
+            label = "%s %s" % (label, "开" if value else "关")
+        _ENGINE.request(None, label,
+                        lambda order, i=ident, s=sub, v=value: build_prop_payload(i, s, v, order),
+                        fire_and_forget=True, query_props=[(ident, sub)])
+        return True, label
+    field = FRAME_FEATURES.get(name)
+    if field is None:
+        return False, "未知功能: %s" % name
+    with _ENGINE.lock:
+        current = int(getattr(_ENGINE.ac, field) or 0)
+    if on is None:
+        target = 0 if current else 1
+    else:
+        target = 1 if on else 0
+
+    def mutate(ac):
+        setattr(ac, field, target)
+
+    _ENGINE.request(mutate, "%s %s" % (label, "开" if target else "关"))
+    try:
+        _ENGINE.set_local(name, bool(target))
+    except Exception as error:
+        _log("feature local", error)
+    return True, label
+
+
+def feature(name, on=None, wait=0.0):
+    """RPC：美居功能开关。name 见 FEATURE_LABELS，on 省略则取反。
+
+    wait>0 时等设备回包再返回；默认 0 直接返回（属性帧设备不一定回包）。
+    """
+    try:
+        ok, label = _send_feature(name, on)
+        if not ok:
+            return _rpc({"ok": False, "error": label})
+        if float(wait or 0) > 0:
+            return _wait_state(wait)
+        return _rpc({"ok": True, "action": label, "state": _ENGINE.snapshot()})
+    except Exception as error:
+        return _rpc({"ok": False, "error": "%s: %s" % (type(error).__name__, error)})
 
 
 def timing(kind, minutes=0, wait=15.0):
