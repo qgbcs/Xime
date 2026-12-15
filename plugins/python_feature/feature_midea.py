@@ -28,6 +28,7 @@ _ACTIVE = {}
 _MAIN_HANDLER = [None]
 _COLOR_CACHE = {}
 _DENSITY = {}
+_SCAN_SECONDS = 10.0   # 单次扫描时长：到点自动停止，避免长时间扫描被系统降频
 
 
 # ============================================================ 基础工具
@@ -1059,6 +1060,8 @@ class BleLink:
         self._bridge_ok = None
         self._poll_stop = False
         self._poller = None
+        self._scan_deadline = 0.0
+        self._scan_publish = 0.0
 
     # ---------------- 权限
     def missing_permissions(self):
@@ -1123,6 +1126,7 @@ class BleLink:
                     if not line:
                         break
                     self.engine.feed(bytes.fromhex(str(line)))
+                self._scan_tick()
             except Exception as error:
                 _log("ble poll", error)
                 time.sleep(0.3)
@@ -1137,6 +1141,7 @@ class BleLink:
             return False
         self.stop_scan()
         self.devices.clear()
+        self.engine.set_devices(self.device_list())
         self.engine.set_scanning(True)
         try:
             accepted = bool(_bridge("startScan", self.context))
@@ -1148,12 +1153,38 @@ class BleLink:
             return False
         self.scanning = True
         self.closed = False
+        self._scan_deadline = time.time() + _SCAN_SECONDS
+        self._scan_publish = 0.0
+        self.engine.set_scan_left(_SCAN_SECONDS)
+        self.engine.note("开始扫描（%d 秒）" % int(_SCAN_SECONDS))
         self._ensure_poller()
         return True
 
+    def _scan_tick(self):
+        """扫描倒计时：每 0.5 秒把剩余秒数推到界面，到点自动停止，避免长扫描被系统降频。"""
+        if not self.scanning:
+            return
+        now = time.time()
+        left = self._scan_deadline - now
+        if left <= 0:
+            self.scanning = False
+            self.engine.set_scanning(False)
+            self.engine.set_scan_left(0)
+            try:
+                _bridge("stopScan")
+            except Exception as error:
+                _log("stopScan", error)
+            self.engine.note("扫描结束：发现 %d 台设备" % len(self.devices))
+            return
+        if now - self._scan_publish >= 0.5:
+            self._scan_publish = now
+            self.engine.set_scan_left(int(left + 0.999))
+
     def stop_scan(self):
         self.scanning = False
+        self._scan_deadline = 0.0
         self.engine.set_scanning(False)
+        self.engine.set_scan_left(0)
         if _BRIDGE.get("cls") is None:
             return
         try:
@@ -1348,6 +1379,7 @@ class Engine:
         self.logs = []
         self.devices = []
         self.scanning = False
+        self.scan_left = 0
         self._recv = b""
         self._next_send = 0.0
         self._tries = 0
@@ -1404,6 +1436,7 @@ class Engine:
             data = dict(self._state)
             data["logs"] = list(self.logs[-14:])
             data["scanning"] = self.scanning
+            data["scan_left"] = self.scan_left
             data["devices"] = list(self.devices)
             return data
 
@@ -1428,6 +1461,12 @@ class Engine:
     def set_scanning(self, flag):
         with self.lock:
             self.scanning = bool(flag)
+        self._publish()
+
+    def set_scan_left(self, seconds):
+        """扫描剩余秒数（界面实时倒计时）。"""
+        with self.lock:
+            self.scan_left = int(seconds or 0)
         self._publish()
 
     def set_timing(self, kind, minutes):
@@ -2154,8 +2193,11 @@ class _Page:
                                                  else (_WARN if connection == "connecting" else _MUTED)))
             if state["devices"]:
                 self._render_devices(state["devices"])
-            self.scan_hint.setText("扫描中…" if state["scanning"]
-                                   else ("发现 %d 台" % len(state["devices"]) if state["devices"] else ""))
+            if state["scanning"]:
+                self.scan_hint.setText("扫描中… 已发现 %d 台（剩 %d 秒）" % (
+                    len(state["devices"]), int(state.get("scan_left") or 0)))
+            else:
+                self.scan_hint.setText("发现 %d 台" % len(state["devices"]) if state["devices"] else "")
             auto = _load_auto()
             self.auto_hint.setText("自动连接：" + (
                 ("%s %s" % (auto.get("name") or "", auto["address"])).strip() if auto else "未设置（点设备 ☆）"))
@@ -2472,8 +2514,15 @@ def _auto_connect(context):
             for attempt in range(3):
                 if _ACTIVE.get("page") is None:
                     return
-                scanning = False
                 found = None
+                # 每轮重试先停掉上一轮（可能已被系统降频/退化）的扫描，再重新开始：
+                # 实测长时间不停的扫描会越来越慢，空调广播会整段漏掉。
+                try:
+                    if _ENGINE.ble is not None:
+                        _ENGINE.ble.stop_scan()
+                except Exception as error:
+                    _log("auto stop scan", error)
+                time.sleep(0.6)
                 deadline = time.time() + 20.0
                 while time.time() < deadline:
                     snapshot = _ENGINE.snapshot()
@@ -2482,11 +2531,10 @@ def _auto_connect(context):
                     found = _find_device(snapshot["devices"], address)
                     if found is not None:
                         break
-                    if not scanning:
-                        scanning = _start_scan(context)
-                        if not scanning:
+                    if not snapshot["scanning"]:
+                        if not _start_scan(context):
                             time.sleep(1.0)
-                    time.sleep(0.5)
+                    time.sleep(0.3)
                 if found is None:
                     _ENGINE.note("自动连接：没扫到 %s（第 %d 次）" % (address, attempt + 1))
                     continue
@@ -2516,8 +2564,8 @@ def _start_scan(context):
     if _ENGINE.ble is None:
         _ENGINE.attach(context, _refresh_page)
     ok = _ENGINE.ble.start_scan() if _ENGINE.ble is not None else False
-    if ok:
-        _ENGINE.note("开始扫描")
+    if not ok:
+        _ENGINE.note("扫描未能启动，请检查蓝牙开关与权限")
     return ok
 
 
