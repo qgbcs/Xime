@@ -2954,7 +2954,13 @@ class _Page:
                 if angle.get("cur") is not None:
                     angle_parts.append("%s 当前 %s" % (key.upper(), angle.get("cur")))
                     self._sync_angle_bar(key, angle, force_sync)
-            self.angle_view.setText(" · ".join(angle_parts) if angle_parts else "未获取到角度回包（点查询角度）")
+            hint = " · ".join(angle_parts) if angle_parts else "未获取到角度回包（点查询角度）"
+            swinging = [name for name, on in (("上下", state.get("up_down")),
+                                              ("左右", state.get("left_right"))) if on]
+            if swinging:
+                # 摆风态下设备会把 wind_swing_*_angle 归零，回读 0 属于正常，避免误判查询无效
+                hint += "（%s摆风中，固定角度由设备归零，回读 0 属正常）" % "、".join(swinging)
+            self.angle_view.setText(hint)
             timing = state.get("timing") or {}
             kind = timing.get("kind") or ""
             if kind == "off":
