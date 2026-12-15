@@ -699,9 +699,14 @@ def parse_status_frame(frame):
     status["wind_name"] = WIND_NAMES.get(at(3), str(at(3)))
     status["swing_lr"] = 0
     status["swing_ud"] = 0
+    status["wind_lr"] = 0
+    status["wind_ud"] = 0
     if (240 & at(7)) == 48:
-        status["swing_lr"] = 1 if at(7) & 0x03 else 0
-        status["swing_ud"] = 1 if at(7) & 0x0C else 0
+        # S[7] 低 4 位：bit0-1 左右导风板代码，bit2-3 上下导风板代码，3=摆动
+        status["wind_lr"] = at(7) & 0x03
+        status["wind_ud"] = (at(7) >> 2) & 0x03
+        status["swing_lr"] = 1 if status["wind_lr"] else 0
+        status["swing_ud"] = 1 if status["wind_ud"] else 0
     status["strong"] = 1 if 32 & at(8) else 0
     status["elec_heat"] = 1 if 8 & at(9) else 0
     status["eco"] = 1 if 16 & at(9) else 0
@@ -1357,6 +1362,8 @@ class Engine:
             "fan": "auto",
             "up_down": False,
             "left_right": False,
+            "wind_ud": 0,
+            "wind_lr": 0,
             "indoor": None,
             "outdoor": None,
             "error": None,
@@ -1668,6 +1675,8 @@ class Engine:
                 "fan": wind_name,
                 "up_down": bool(status.get("swing_ud")),
                 "left_right": bool(status.get("swing_lr")),
+                "wind_ud": int(status.get("wind_ud") or 0),
+                "wind_lr": int(status.get("wind_lr") or 0),
                 "indoor": status.get("temp_in"),
                 "outdoor": status.get("temp_out"),
                 "error": None,
@@ -1950,6 +1959,26 @@ class _Page:
         view.setLayoutParams(LinearLayout.LayoutParams(0, -2, 1.0))
         return view
 
+    def _input(self, hint, size=15, weight=1.4):
+        """数字输入框（Chaquopy 里直接 new EditText）。"""
+        from android.text import InputType
+        from android.view import Gravity
+        from android.widget import EditText
+        from android.widget import LinearLayout
+        view = EditText(self.context)
+        view.setHint(str(hint))
+        view.setTextSize(float(size))
+        view.setTextColor(_color(_INK))
+        view.setHintTextColor(_color(_MUTED))
+        view.setGravity(Gravity.CENTER_VERTICAL)
+        view.setSingleLine(True)
+        view.setInputType(InputType.TYPE_CLASS_NUMBER)
+        view.setBackground(_rounded(self.context, _SOFT, 10))
+        view.setPadding(_dp(self.context, 10), _dp(self.context, 4),
+                        _dp(self.context, 10), _dp(self.context, 4))
+        view.setLayoutParams(LinearLayout.LayoutParams(0, _dp(self.context, 40), weight))
+        return view
+
     def _build(self):
         from android.view import ViewGroup
         from android.widget import LinearLayout, ScrollView, TextView
@@ -2093,6 +2122,14 @@ class _Page:
 
         row = self._row(8)
         row.addView(self._button("取消定时", lambda: self.on_timing("clear", 0), _SOFT, _INK))
+        timing_card.addView(row)
+
+        timing_card.addView(self._text("自定义分钟（1-1440）", 12, _MUTED))
+        row = self._row(6)
+        self.timing_input = self._input("输入分钟数")
+        row.addView(self.timing_input)
+        row.addView(self._button("定时关", lambda: self.on_timing_custom("off"), _SOFT, _INK, 13, 36))
+        row.addView(self._button("定时开", lambda: self.on_timing_custom("on"), _SOFT, _INK, 13, 36))
         timing_card.addView(row)
         body.addView(timing_card)
 
@@ -2299,6 +2336,28 @@ class _Page:
         label = {"off": "%d 分钟后关机" % minutes,
                  "on": "%d 分钟后开机" % minutes}.get(kind, "取消定时")
         _ENGINE.request(mutate, label)
+
+    def on_timing_custom(self, kind):
+        """读取自定义分钟输入框，按 kind=off/on 下发设备端定时。"""
+        try:
+            text = str(self.timing_input.getText().toString() or "").strip()
+        except Exception as error:
+            _log("timing input", error)
+            return
+        if not text:
+            _toast(self.context, "请输入分钟数")
+            return
+        try:
+            minutes = int(float(text))
+        except Exception:
+            _toast(self.context, "分钟数不合法")
+            return
+        if minutes < 1:
+            _toast(self.context, "分钟数至少 1")
+            return
+        if minutes > 1440:
+            minutes = 1440
+        self.on_timing(kind, minutes)
 
     # ---------------- 返回键
     def _on_key(self, _view, key_code, event):
