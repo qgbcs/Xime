@@ -670,16 +670,63 @@ def build_angle_payload(kind, up, down, remember=1, order=1):
     return build_property_frame([block], order)
 
 
+# 固定风向角度相关属性 id：0x09/0x0A 为单个固定角度，0x79/0x7A 为上限/下限/记忆
+ANGLE_QUERY_PROPS = ((0x09, 0x00), (0x0A, 0x00), (0x79, 0x00), (0x7A, 0x00))
+
+
+def build_property_query(props=None, order=None):
+    """0xB1 属性查询帧：body = B1 | N | (id,sub)*N | seq | crc，外层 cType=0x03。
+
+    与 lua 插件 jsonToData 的 query 分支一致：seq 取 1-254，CRC8 只覆盖到 seq 之前，
+    外层再做一次 makeSum。设备只用这个帧回固定风向角度，0xC0 固定状态帧里没有角度。
+    """
+    props = list(ANGLE_QUERY_PROPS if props is None else props)
+    if order is None:
+        order = secrets.randbelow(254) + 1
+    body = bytearray()
+    body.append(0xB1)
+    body.append(len(props) & 0xFF)
+    for ident, sub in props:
+        body.append(int(ident) & 0xFF)
+        body.append(int(sub) & 0xFF)
+    cursor = len(body)
+    body.append(int(order) & 0xFF)
+    body.append(_crc8854(body, cursor))
+    total = len(body) + 12
+    frame = bytearray(total)
+    frame[0] = 0xAA
+    frame[1] = len(body) + 11
+    frame[2] = 0xAC
+    frame[8] = 2
+    frame[9] = 3
+    frame[10:10 + len(body)] = body
+    frame[total - 1] = _make_sum(frame[1:], total - 2)
+    return bytes(frame)
+
+
 def parse_angle_blocks(frame):
-    """从业务帧里扫 0x79/0x7A 属性块，返回 {"ud": {...}, "lr": {...}}（扫不到就是空字典）。"""
+    """从业务帧里扫角度属性块，返回 {"ud": {...}, "lr": {...}}（扫不到就是空字典）。
+
+    块结构统一为 [id, sub, len, data...]：
+    - 0x79/0x7A：len=3，data=[上限, 下限, 记忆]（固定风向角度范围）
+    - 0x09/0x0A：len=1，data=[角度]（当前固定角度）
+    """
     angles = {}
     body = frame[10:] if len(frame) > 10 else b""
     for block_id, key in ((0x79, "ud"), (0x7A, "lr")):
         for index in range(2, max(2, len(body) - 5)):
             if body[index] != block_id or body[index + 1] != 0 or body[index + 2] != 3:
                 continue
-            angles[key] = {"up": int(body[index + 3]), "down": int(body[index + 4]),
-                           "remember": int(body[index + 5])}
+            angles.setdefault(key, {})
+            angles[key].update({"up": int(body[index + 3]), "down": int(body[index + 4]),
+                                "remember": int(body[index + 5])})
+            break
+    for block_id, key in ((0x09, "ud"), (0x0A, "lr")):
+        for index in range(2, max(2, len(body) - 3)):
+            if body[index] != block_id or body[index + 1] != 0 or body[index + 2] != 1:
+                continue
+            angles.setdefault(key, {})
+            angles[key]["cur"] = int(body[index + 3])
             break
     return angles
 
@@ -1423,6 +1470,7 @@ class Engine:
         self._next_send = 0.0
         self._tries = 0
         self._deadline = 0.0
+        self._angle_due = 0.0
         self._state = {
             "connection": "idle",             # idle / connecting / connected
             "address": "",
@@ -1758,6 +1806,8 @@ class Engine:
             self.op = None
         self.note("握手完成，已连接")
         self._publish()
+        # 0xC0 固定状态帧不含角度，握手后隔 2 秒主动查一次 0xB1 属性帧（失败只降级）
+        self._angle_due = time.monotonic() + 2.0
         self._start_op({"kind": "query", "label": "初始查询"})
 
     def _apply_status(self, status):
@@ -1833,6 +1883,21 @@ class Engine:
         self.order = self.order % 255 + 1
         return self.order
 
+    def send_raw(self, payload):
+        """直接写一帧业务数据：不进 op 队列、不重传，失败只记日志（不污染主流程）。"""
+        try:
+            with self.lock:
+                hs = self.hs
+                phase = self.phase
+            if hs is None or phase != "biz" or self.ble is None:
+                return False
+            frame = hs.build_biz(payload)
+            _trace("TX(raw) %s" % _hex(frame))
+            return bool(self.ble.write(frame))
+        except Exception as error:
+            _log("send raw", error)
+            return False
+
     def _send_op(self):
         with self.lock:
             op = self.op
@@ -1895,6 +1960,9 @@ class Engine:
                 frame = getattr(self, "_c3_frame", None)
             if frame is not None and self.ble is not None:
                 self.ble.write(frame)
+        if phase == "biz" and self._angle_due and now >= self._angle_due:
+            self._angle_due = 0.0
+            self.send_raw(build_property_query())
         if op is not None and now >= op["next"]:
             if op["tries"] >= 4 or now >= op["deadline"]:
                 with self.lock:
@@ -2218,7 +2286,7 @@ class _Page:
         # 固定风向角度卡片（属性块 0x79/0x7A，与美居 app 下发一致）
         angle_card = self._card()
         angle_card.addView(self._text("固定风向角度（设备端）", 14, _INK, True))
-        self.angle_view = self._text("未获取到角度回包", 12, _MUTED)
+        self.angle_view = self._text("未获取到角度回包（点查询角度）", 12, _MUTED)
         self.angle_view.setPadding(0, _dp(context, 4), 0, 0)
         angle_card.addView(self.angle_view)
 
@@ -2238,6 +2306,10 @@ class _Page:
         self.angle_lr_down = self._input("下限")
         row.addView(self.angle_lr_down)
         row.addView(self._button("下发", self.on_angle_lr, _SOFT, _INK, 13, 36))
+        angle_card.addView(row)
+
+        row = self._row(1)
+        row.addView(self._button("查询角度", self.on_query_angle, _SOFT, _INK, 13, 36))
         angle_card.addView(row)
         body.addView(angle_card)
 
@@ -2335,8 +2407,10 @@ class _Page:
             for key in ("ud", "lr"):
                 angle = state.get("angle_" + key) or {}
                 if angle.get("up") is not None and angle.get("down") is not None:
-                    angle_parts.append("%s %s/%s" % (key.upper(), angle.get("up"), angle.get("down")))
-            self.angle_view.setText(" · ".join(angle_parts) if angle_parts else "未获取到角度回包")
+                    angle_parts.append("%s 范围 %s/%s" % (key.upper(), angle.get("up"), angle.get("down")))
+                if angle.get("cur") is not None:
+                    angle_parts.append("%s 当前 %s" % (key.upper(), angle.get("cur")))
+            self.angle_view.setText(" · ".join(angle_parts) if angle_parts else "未获取到角度回包（点查询角度）")
             timing = state.get("timing") or {}
             kind = timing.get("kind") or ""
             if kind == "off":
@@ -2503,6 +2577,11 @@ class _Page:
 
     def on_angle_lr(self):
         self._read_angle("lr", self.angle_lr_up, self.angle_lr_down)
+
+    def on_query_angle(self):
+        """手动发一次 0xB1 属性查询，拿设备端固定风向角度（失败只提示，不动主流程）。"""
+        if not _ENGINE.send_raw(build_property_query()):
+            _toast(self.context, "未连接设备")
 
     def on_refresh(self):
         _ENGINE.request(None, "查询")
@@ -2912,6 +2991,21 @@ def wind_angle(kind="ud", up=None, down=None, remember=1, wait=15.0):
     _ENGINE.request(None, "固定风向 %s %d/%d" % (kind.upper(), up, down),
                     lambda order: build_angle_payload(kind, up, down, remember, order))
     return _wait_state(wait)
+
+def query_angle(wait=6.0):
+    """RPC：主动查询固定风向角度（0xB1 属性查询 0x09/0x0A/0x79/0x7A）。"""
+    if not _ENGINE.send_raw(build_property_query()):
+        return _rpc({"ok": False, "error": "未连接设备或写入失败", "state": _ENGINE.snapshot()})
+    deadline = time.time() + float(wait or 6.0)
+    while time.time() < deadline:
+        time.sleep(0.3)
+        snapshot = _ENGINE.snapshot()
+        for key in ("ud", "lr"):
+            angle = snapshot.get("angle_" + key) or {}
+            if angle.get("up") is not None or angle.get("cur") is not None:
+                return _rpc({"ok": True, "state": snapshot})
+    return _rpc({"ok": False, "error": "等待角度回包超时", "state": _ENGINE.snapshot()})
+
 
 
 def timing(kind, minutes=0, wait=15.0):

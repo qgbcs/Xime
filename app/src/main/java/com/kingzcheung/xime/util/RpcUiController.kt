@@ -44,6 +44,8 @@ object RpcUiController {
     private const val SUPPORT_INTENT_KEY = "settings.support_intent"
     private const val SUPPORT_INTENT_PREFS = "rpc_ui_settings"
     private const val SUPPORT_INTENT_PREF_KEY = "support_intent"
+    /** 持久化的 UI 覆盖键前缀：ui_override:<target>#<prop>（与设置页快捷入口共用 prefs）。 */
+    private const val UI_OVERRIDE_PREF_PREFIX = "ui_override:"
     private val DEFAULT_SUPPORT_INTENT =
         """
 {
@@ -163,6 +165,58 @@ object RpcUiController {
                 put(MEMORY_LOG_KEY, current[MEMORY_LOG_KEY].orEmpty())
                 if (savedSupportIntent != null) put(SUPPORT_INTENT_KEY, savedSupportIntent)
             }
+        }
+        restoreUiOverrides(appContext.applicationContext)
+    }
+
+    private fun uiOverridePrefs(context: Context) =
+        context.getSharedPreferences(SUPPORT_INTENT_PREFS, Context.MODE_PRIVATE)
+
+    private fun persistUiOverride(context: Context, target: String, prop: String, value: String): Boolean =
+        uiOverridePrefs(context).edit()
+            .putString(UI_OVERRIDE_PREF_PREFIX + target + "#" + prop, value)
+            .commit()
+
+    private fun removePersistedUiOverride(context: Context, target: String, prop: String): Boolean =
+        uiOverridePrefs(context).edit()
+            .remove(UI_OVERRIDE_PREF_PREFIX + target + "#" + prop)
+            .commit()
+
+    private fun removePersistedUiTarget(context: Context, target: String) {
+        val prefs = uiOverridePrefs(context)
+        val editor = prefs.edit()
+        prefs.all.keys
+            .filter { it.startsWith(UI_OVERRIDE_PREF_PREFIX + target + "#") }
+            .forEach { editor.remove(it) }
+        editor.commit()
+    }
+
+    private fun clearPersistedUiOverrides(context: Context) {
+        val prefs = uiOverridePrefs(context)
+        val editor = prefs.edit()
+        prefs.all.keys
+            .filter { it.startsWith(UI_OVERRIDE_PREF_PREFIX) }
+            .forEach { editor.remove(it) }
+        editor.commit()
+    }
+
+    /** 启动时回放持久化覆盖：逐条按白名单与值校验，坏数据直接丢弃；异常只降级不阻塞启动。 */
+    private fun restoreUiOverrides(appContext: Context) {
+        try {
+            uiOverridePrefs(appContext).all.forEach { (prefKey, rawValue) ->
+                if (!prefKey.startsWith(UI_OVERRIDE_PREF_PREFIX)) return@forEach
+                val value = rawValue as? String ?: return@forEach
+                val composite = prefKey.removePrefix(UI_OVERRIDE_PREF_PREFIX)
+                val index = composite.lastIndexOf('#')
+                if (index <= 0) return@forEach
+                val target = composite.substring(0, index)
+                val prop = composite.substring(index + 1)
+                if (prop !in (UI_TARGET_PROPS[target] ?: return@forEach)) return@forEach
+                if (validateUiValue(prop, value) != null) return@forEach
+                UiOverrides.set(target, prop, value)
+            }
+        } catch (error: Throwable) {
+            // 边缘功能：持久化恢复失败只降级
         }
     }
 
@@ -595,9 +649,14 @@ object RpcUiController {
         context?.let { SettingsPreferences.setClipboardClearAllVisible(it, visible) }
     }
 
-    /** RPC：向指定 UI 槽位下发属性，如 RpcUiController.uiSet('ime.menu.feedback','label','问题反馈')。 */
+    /**
+     * RPC：向指定 UI 槽位下发属性，如 RpcUiController.uiSet('ime.menu.feedback','label','问题反馈')。
+     * persist 默认 true：同时写入 SharedPreferences，进程重启后由 initialize() 回放；
+     * 只需本次进程生效时传 False；持久化失败只降级为内存生效（persisted=false），绝不报错。
+     */
     @JvmStatic
-    fun uiSet(target: String, prop: String, value: String): String {
+    @JvmOverloads
+    fun uiSet(target: String, prop: String, value: String, persist: Boolean = true): String {
         val allowed = UI_TARGET_PROPS[target] ?: return errorResult("unknown_target:$target")
         if (prop !in allowed) return errorResult("unknown_prop:$target#$prop")
         validateUiValue(prop, value)?.let { return errorResult(it) }
@@ -613,18 +672,33 @@ object RpcUiController {
                 UiOverrides.set(UiOverrides.TARGET_CANDIDATE_LOGO, "badge", value)
             }
         }
-        return JSONObject()
+        var persisted = false
+        var persistError: String? = null
+        if (persist) {
+            val appContext = context
+            if (appContext == null) {
+                persistError = "controller_not_initialized"
+            } else if (persistUiOverride(appContext, target, prop, value)) {
+                persisted = true
+            } else {
+                persistError = "persist_failed"
+            }
+        }
+        val result = JSONObject()
             .put("ok", true)
             .put("target", target)
             .put("prop", prop)
             .put("value", value)
-            .toString()
+            .put("persisted", persisted)
+        if (persistError != null) result.put("persist_error", persistError)
+        return result.toString()
     }
 
-    /** RPC：清除单个 UI 覆盖属性，恢复默认表现。 */
+    /** RPC：清除单个 UI 覆盖属性（内存 + 持久化），恢复默认表现。 */
     @JvmStatic
     fun uiClear(target: String, prop: String): String {
         UiOverrides.clear(target, prop)
+        context?.let { removePersistedUiOverride(it, target, prop) }
         if (target == UiOverrides.TARGET_CLIPBOARD_CLEAR_ALL && prop == "visible") {
             persistClipboardClearAllVisible(true)
         }
@@ -632,10 +706,11 @@ object RpcUiController {
         return JSONObject().put("ok", true).put("target", target).put("prop", prop).toString()
     }
 
-    /** RPC：清除某个 UI 槽位的全部覆盖属性。 */
+    /** RPC：清除某个 UI 槽位的全部覆盖属性（内存 + 持久化）。 */
     @JvmStatic
     fun uiClearTarget(target: String): String {
         UiOverrides.clearTarget(target)
+        context?.let { removePersistedUiTarget(it, target) }
         if (target == UiOverrides.TARGET_CLIPBOARD_CLEAR_ALL) {
             persistClipboardClearAllVisible(true)
         }
@@ -645,18 +720,26 @@ object RpcUiController {
         return JSONObject().put("ok", true).put("target", target).toString()
     }
 
-    /** RPC：清除所有 UI 覆盖。 */
+    /** RPC：清除所有 UI 覆盖（内存 + 持久化）。 */
     @JvmStatic
     fun uiClearAll(): String {
         UiOverrides.clearAll()
+        context?.let { clearPersistedUiOverrides(it) }
         persistClipboardClearAllVisible(true)
         return JSONObject().put("ok", true).toString()
     }
 
-    /** RPC：查询当前所有已生效的 UI 覆盖。 */
+    /** RPC：查询当前生效的 UI 覆盖；persisted 列出跨重启仍会回放的 target#prop。 */
     @JvmStatic
     fun uiList(): String {
         val targets = JSONObject()
+        val persisted = JSONArray()
+        val persistedKeys = context?.let { prefs ->
+            uiOverridePrefs(prefs).all.keys
+                .filter { it.startsWith(UI_OVERRIDE_PREF_PREFIX) }
+                .map { it.removePrefix(UI_OVERRIDE_PREF_PREFIX) }
+                .toSet()
+        }.orEmpty()
         UiOverrides.snapshot().forEach { (composite, value) ->
             val index = composite.lastIndexOf('#')
             if (index <= 0) return@forEach
@@ -664,8 +747,13 @@ object RpcUiController {
             val prop = composite.substring(index + 1)
             val node = targets.optJSONObject(target) ?: JSONObject().also { targets.put(target, it) }
             node.put(prop, value)
+            if (composite in persistedKeys) persisted.put(composite)
         }
-        return JSONObject().put("ok", true).put("targets", targets).toString()
+        return JSONObject()
+            .put("ok", true)
+            .put("targets", targets)
+            .put("persisted", persisted)
+            .toString()
     }
 
     /** RPC：打开独立的 Python 自绘反馈页面。 */

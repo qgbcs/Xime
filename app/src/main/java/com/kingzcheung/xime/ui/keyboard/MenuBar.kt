@@ -406,10 +406,12 @@ private fun parseDynamicMenuItems(
     for (index in 0 until array.length()) {
         val item = array.optJSONObject(index) ?: continue
         if (!item.optBoolean("visible", true)) continue
-        val label = item.optString("label").trim().takeIf { it.isNotEmpty() } ?: continue
-        val glyph = item.optString("icon").trim().takeIf { it.isNotEmpty() }
-            ?: label.firstOrNull()?.toString() ?: "·"
         val order = item.optDouble("order", 45.0).toFloat()
+        val rawLabel = item.optString("label").trim()
+        val rawGlyph = item.optString("icon").trim()
+        // label/icon 均可空：二者都空时用「·」占位，避免 RPC 项被静默丢弃
+        val label = rawLabel.ifEmpty { rawGlyph.ifEmpty { "·" } }
+        val glyph = rawGlyph.ifEmpty { label.firstOrNull()?.toString() ?: "·" }
         val module = item.optString("module").trim()
         val action = item.optString("action").trim()
         val onClick: () -> Unit = when {
