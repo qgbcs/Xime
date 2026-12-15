@@ -574,30 +574,19 @@ def build_control_frame(state):
         frame[15] = (state.timing_off_switch << 7) | (state.timing_off_hour << 2) | (3 & state.timing_off_minute)
         frame[16] = ((state.timing_on_minute % 15) << 4) | (state.timing_off_minute % 15)
     else:
-        minutes = state.timing_on_minute
-        if state.timing_on_switch == 1 and minutes != 0:
-            frame[14] = 128
-            if minutes % 15 != 0:
-                frame[14] |= (minutes // 15) & 127
-                frame[16] |= ((15 - minutes % 15) & 15) << 4
-            else:
-                frame[14] |= (minutes // 15) & 127
-                frame[16] = 255
+        # 相对分钟模式：14/15 字节 = 开关位 + (小时*4+步长)，步长 15 分钟一档；
+        # 16 字节高/低半字节分别是“开/关”的分钟余数（15-余数，15 表示 0 分钟）。
+        on_minutes = state.timing_on_minute if state.timing_on_switch == 1 else 0
+        off_minutes = state.timing_off_minute if state.timing_off_switch == 1 else 0
+        if on_minutes > 0:
+            frame[14] = 128 | ((on_minutes // 15) & 127)
         else:
             frame[14] = 127
-            frame[16] = 255
-        minutes = state.timing_off_minute
-        if state.timing_off_switch == 1 and minutes != 0:
-            frame[15] = 128
-            if minutes % 15 != 0:
-                frame[15] |= (minutes // 15) & 127
-                frame[16] |= (15 - minutes % 15) & 15
-            else:
-                frame[15] |= (minutes // 15) & 127
-                frame[16] = 255
+        if off_minutes > 0:
+            frame[15] = 128 | ((off_minutes // 15) & 127)
         else:
             frame[15] = 127
-            frame[16] = 255
+        frame[16] = (((15 - on_minutes % 15) & 15) << 4) | ((15 - off_minutes % 15) & 15)
     if state.cosy_wind == 0:
         frame[17] = 48 | ((state.right_left_right & 1) << 0) | ((state.left_left_right & 1) << 1) \
             | ((state.right_up_down & 1) << 2) | ((state.left_up_down & 1) << 3)
@@ -645,6 +634,54 @@ def build_control_frame(state):
     frame[1] = 36
     frame[36] = _make_sum(frame[1:], 35)
     return bytes(frame)
+
+
+def build_property_frame(blocks, order=1):
+    """0xB0 属性控制帧：只带指定属性块（固定风向角度用 0x79/0x7A 块）。
+
+    帧尾是 序号 + CRC8（CRC 只覆盖到序号之前，与 lua 插件 crc8_854(body, 0, cursor) 一致），
+    外层再做一次 makeSum。
+    """
+    body = bytearray()
+    body.append(0xB0)
+    body.append(len(blocks) & 0xFF)
+    for block in blocks:
+        body.extend(bytearray(block))
+    cursor = len(body)
+    body.append(order & 0xFF)
+    body.append(_crc8854(body, cursor))
+    total = len(body) + 12
+    frame = bytearray(total)
+    frame[0] = 0xAA
+    frame[1] = len(body) + 11
+    frame[2] = 0xAC
+    frame[8] = 2
+    frame[9] = 2
+    frame[10:10 + len(body)] = body
+    frame[total - 1] = _make_sum(frame[1:], total - 2)
+    return bytes(frame)
+
+
+def build_angle_payload(kind, up, down, remember=1, order=1):
+    """固定风向角度下发帧：UD 用 0x79 块，LR 用 0x7A 块，数据为 [上限, 下限, 记忆]。"""
+    block_id = 0x7A if str(kind or "").lower() == "lr" else 0x79
+    block = [block_id, 0x00, 0x03, int(up) & 0xFF, int(down) & 0xFF,
+             1 if int(remember or 0) else 0]
+    return build_property_frame([block], order)
+
+
+def parse_angle_blocks(frame):
+    """从业务帧里扫 0x79/0x7A 属性块，返回 {"ud": {...}, "lr": {...}}（扫不到就是空字典）。"""
+    angles = {}
+    body = frame[10:] if len(frame) > 10 else b""
+    for block_id, key in ((0x79, "ud"), (0x7A, "lr")):
+        for index in range(2, max(2, len(body) - 5)):
+            if body[index] != block_id or body[index + 1] != 0 or body[index + 2] != 3:
+                continue
+            angles[key] = {"up": int(body[index + 3]), "down": int(body[index + 4]),
+                           "remember": int(body[index + 5])}
+            break
+    return angles
 
 
 def build_query_frame(order, sound=0):
@@ -1402,6 +1439,8 @@ class Engine:
             "outdoor": None,
             "error": None,
             "timing": {"kind": "", "minutes": 0},
+            "angle_ud": {"up": None, "down": None, "remember": None},
+            "angle_lr": {"up": None, "down": None, "remember": None},
         }
 
     # ---------------- 生命周期
@@ -1687,12 +1726,22 @@ class Engine:
                     self._state["connection"] = "idle"
         elif kind == "biz":
             body = info.get("biz_body") or b""
+            angles = {}
+            try:
+                angles = parse_angle_blocks(body)
+            except Exception as error:
+                _log("parse angle", error)
+            if angles:
+                self._apply_angle(angles)
+            status = None
             try:
                 status = parse_status_frame(body)
             except Exception as error:
-                _log("parse status", error)
-                return
-            self._apply_status(status)
+                if not angles:
+                    _log("parse status", error)
+                    return
+            if status is not None:
+                self._apply_status(status)
             with self.lock:
                 op = self.op
                 if op is not None:
@@ -1741,9 +1790,17 @@ class Engine:
             })
         self._publish()
 
+    def _apply_angle(self, angles):
+        """记录设备回传的固定风向角度（属性帧 0x79/0x7A），解析失败不影响主流程。"""
+        with self.lock:
+            for key in ("ud", "lr"):
+                if key in angles:
+                    self._state["angle_" + key] = dict(angles[key])
+        self._publish()
+
     # ---------------- 业务操作
-    def request(self, mutate, label):
-        self.put(("op", {"mutate": mutate, "label": label}))
+    def request(self, mutate, label, payload_builder=None):
+        self.put(("op", {"mutate": mutate, "label": label, "payload_builder": payload_builder}))
 
     def _start_op(self, spec):
         with self.lock:
@@ -1756,6 +1813,9 @@ class Engine:
             try:
                 if spec.get("kind") == "query":
                     payload = build_query_frame(self._next_order(), 0)
+                elif spec.get("payload_builder") is not None:
+                    # 属性帧（固定风向角度等）：直接构造 0xB0 帧，不经过 0x40 控制帧
+                    payload = spec["payload_builder"](self._next_order())
                 else:
                     mutate = spec.get("mutate")
                     if mutate is not None:
@@ -2155,6 +2215,32 @@ class _Page:
         control.addView(row)
         body.addView(control)
 
+        # 固定风向角度卡片（属性块 0x79/0x7A，与美居 app 下发一致）
+        angle_card = self._card()
+        angle_card.addView(self._text("固定风向角度（设备端）", 14, _INK, True))
+        self.angle_view = self._text("未获取到角度回包", 12, _MUTED)
+        self.angle_view.setPadding(0, _dp(context, 4), 0, 0)
+        angle_card.addView(self.angle_view)
+
+        angle_card.addView(self._text("上下 UD：上限 / 下限", 12, _MUTED))
+        row = self._row(4)
+        self.angle_ud_up = self._input("上限")
+        row.addView(self.angle_ud_up)
+        self.angle_ud_down = self._input("下限")
+        row.addView(self.angle_ud_down)
+        row.addView(self._button("下发", self.on_angle_ud, _SOFT, _INK, 13, 36))
+        angle_card.addView(row)
+
+        angle_card.addView(self._text("左右 LR：上限 / 下限", 12, _MUTED))
+        row = self._row(4)
+        self.angle_lr_up = self._input("上限")
+        row.addView(self.angle_lr_up)
+        self.angle_lr_down = self._input("下限")
+        row.addView(self.angle_lr_down)
+        row.addView(self._button("下发", self.on_angle_lr, _SOFT, _INK, 13, 36))
+        angle_card.addView(row)
+        body.addView(angle_card)
+
         # 定时卡片（设备端协议定时：空调自己倒计时）
         timing_card = self._card()
         timing_card.addView(self._text("定时（设备端）", 14, _INK, True))
@@ -2245,6 +2331,12 @@ class _Page:
             self.btn_swing_ud.setTextColor(_color("#FFFFFF" if state["up_down"] else _INK))
             self.btn_swing_lr.setBackground(_rounded(self.context, _ACCENT if state["left_right"] else _SOFT, 10))
             self.btn_swing_lr.setTextColor(_color("#FFFFFF" if state["left_right"] else _INK))
+            angle_parts = []
+            for key in ("ud", "lr"):
+                angle = state.get("angle_" + key) or {}
+                if angle.get("up") is not None and angle.get("down") is not None:
+                    angle_parts.append("%s %s/%s" % (key.upper(), angle.get("up"), angle.get("down")))
+            self.angle_view.setText(" · ".join(angle_parts) if angle_parts else "未获取到角度回包")
             timing = state.get("timing") or {}
             kind = timing.get("kind") or ""
             if kind == "off":
@@ -2383,6 +2475,34 @@ class _Page:
             ac.right_left_right = target
 
         _ENGINE.request(mutate, "左右摆风")
+
+    def _read_angle(self, kind, up_view, down_view):
+        """读两个输入框的角度值，按属性帧下发固定风向角度。"""
+        try:
+            up_text = str(up_view.getText().toString() or "").strip()
+            down_text = str(down_view.getText().toString() or "").strip()
+        except Exception as error:
+            _log("angle input", error)
+            return
+        if not up_text or not down_text:
+            _toast(self.context, "请输入上限和下限角度")
+            return
+        try:
+            up = int(float(up_text))
+            down = int(float(down_text))
+        except Exception:
+            _toast(self.context, "角度不合法")
+            return
+        up = max(0, min(255, up))
+        down = max(0, min(255, down))
+        _ENGINE.request(None, "固定风向 %s %d/%d" % (kind.upper(), up, down),
+                        lambda order: build_angle_payload(kind, up, down, 1, order))
+
+    def on_angle_ud(self):
+        self._read_angle("ud", self.angle_ud_up, self.angle_ud_down)
+
+    def on_angle_lr(self):
+        self._read_angle("lr", self.angle_lr_up, self.angle_lr_down)
 
     def on_refresh(self):
         _ENGINE.request(None, "查询")
@@ -2777,6 +2897,20 @@ def swing(up_down=None, left_right=None, wait=15.0):
         ac.right_left_right = lr
 
     _ENGINE.request(mutate, "摆风 ud=%d lr=%d" % (ud, lr))
+    return _wait_state(wait)
+
+
+def wind_angle(kind="ud", up=None, down=None, remember=1, wait=15.0):
+    """RPC：下发固定风向角度。kind=ud/lr，up/down 为角度值（0-255），remember=1 让设备记住。"""
+    kind = str(kind or "ud").lower()
+    if kind not in ("ud", "lr"):
+        return _rpc({"ok": False, "error": "未知方向: %s" % kind})
+    if up is None or down is None:
+        return _rpc({"ok": False, "error": "必须同时给 up/down 角度"})
+    up = max(0, min(255, int(up)))
+    down = max(0, min(255, int(down)))
+    _ENGINE.request(None, "固定风向 %s %d/%d" % (kind.upper(), up, down),
+                    lambda order: build_angle_payload(kind, up, down, remember, order))
     return _wait_state(wait)
 
 
