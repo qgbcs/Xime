@@ -2621,10 +2621,12 @@ class _Page:
         view.setLayoutParams(LinearLayout.LayoutParams(0, _dp(self.context, 40), weight))
         return view
 
-    def _slider_row(self, text, value, maximum=100, on_commit=None):
+    def _slider_row(self, text, value, maximum=100, on_commit=None, steps=None):
         """一行滑动条：左侧标签，中间 SeekBar，右侧实时数值。
 
-        on_commit 不为空时，松手（onStopTrackingTouch）就带着当前进度回调，用来
+        传 steps（如固定风向的 5 档）时 SeekBar 的 max 取档位下标，滑到哪就只有
+        哪几档、不能无极滑动，右侧显示与回调都用档位实际下发值。
+        on_commit 不为空时，松手（onStopTrackingTouch）就带着当前档位回调，用来
         “滑动直接生效”；拖动过程中的 onProgressChanged 只刷新数字，避免拖一次发一串帧。
         返回 (row, seek, value_view)。
         """
@@ -2635,18 +2637,34 @@ class _Page:
         label.setLayoutParams(LinearLayout.LayoutParams(_dp(self.context, 32), -2))
         row.addView(label)
         seek = SeekBar(self.context)
-        seek.setMax(int(maximum))
-        seek.setProgress(int(value))
+        if steps:
+            steps = tuple(int(item) for item in steps)
+            seek.setMax(len(steps) - 1)
+            index = min(range(len(steps)), key=lambda item: abs(steps[item] - int(value)))
+            seek.setProgress(index)
+            shown = steps[index]
+        else:
+            seek.setMax(int(maximum))
+            seek.setProgress(int(value))
+            shown = int(value)
         seek.setLayoutParams(LinearLayout.LayoutParams(0, _dp(self.context, 34), 1.0))
         row.addView(seek)
-        value_view = self._text(str(int(value)), 14, _INK, True)
+        value_view = self._text(str(shown), 14, _INK, True)
         value_view.setGravity(Gravity.CENTER)
         value_view.setMinWidth(_dp(self.context, 40))
         row.addView(value_view)
+
+        def _step_value(progress):
+            """SeekBar 进度换成下发值：有档位时取档位值，否则就是进度本身。"""
+            if not steps:
+                return int(progress)
+            return steps[min(max(int(progress), 0), len(steps) - 1)]
+
         try:
             seek.setOnSeekBarChangeListener(
-                _seek_class()(lambda progress: value_view.setText(str(int(progress))),
-                              on_commit))
+                _seek_class()(lambda progress: value_view.setText(str(_step_value(progress))),
+                              (lambda progress: on_commit(_step_value(progress)))
+                              if on_commit is not None else None))
         except Exception as error:
             _log("seek listener", error)
         return row, seek, value_view
@@ -2670,8 +2688,9 @@ class _Page:
         bar = self.angle_ud_bar if key == "ud" else self.angle_lr_bar
         view = self.angle_ud_value if key == "ud" else self.angle_lr_value
         try:
-            bar.setProgress(int(cur))
-            view.setText(str(int(cur)))
+            step = snap_angle(cur)
+            bar.setProgress(ANGLE_STEPS.index(step))
+            view.setText(str(step))
         except Exception as error:
             _log("angle sync", error)
 
@@ -2817,14 +2836,16 @@ class _Page:
 
         self._angle_sync = 0.0
         self._angle_seen = {}
-        angle_card.addView(self._text("上下 UD 固定角度（1/25/50/75/100 五段，滑动即生效）", 12, _MUTED))
+        angle_card.addView(self._text("上下 UD 固定角度（1/25/50/75/100 五档，松手即生效）", 12, _MUTED))
         row, self.angle_ud_bar, self.angle_ud_value = self._slider_row(
-            "UD", 0, 100, lambda _progress: self._send_angle("ud", self.angle_ud_bar))
+            "UD", ANGLE_STEPS[0], 100,
+            lambda progress: self._send_angle("ud", progress), steps=ANGLE_STEPS)
         angle_card.addView(row)
 
-        angle_card.addView(self._text("左右 LR 固定角度（1/25/50/75/100 五段，滑动即生效）", 12, _MUTED))
+        angle_card.addView(self._text("左右 LR 固定角度（1/25/50/75/100 五档，松手即生效）", 12, _MUTED))
         row, self.angle_lr_bar, self.angle_lr_value = self._slider_row(
-            "LR", 0, 100, lambda _progress: self._send_angle("lr", self.angle_lr_bar))
+            "LR", ANGLE_STEPS[0], 100,
+            lambda progress: self._send_angle("lr", progress), steps=ANGLE_STEPS)
         angle_card.addView(row)
 
         row = self._row(1)
@@ -3109,21 +3130,16 @@ class _Page:
         if not ok:
             _toast(self.context, label)
 
-    def _send_angle(self, kind, bar):
-        """读滑动条的角度值，吸附到 5 档后按属性帧下发。
+    def _send_angle(self, kind, value):
+        """按 5 档固定角度下发属性帧（value 已是档位值：1/25/50/75/100）。
 
         0xB0 属性帧空调不回包（只有蜂鸣），所以走 fire_and_forget：只发一帧不重传，
         过一秒用 0xB1 查一次该属性刷新回显，避免误报“业务无回包”。
         """
-        try:
-            raw = int(bar.getProgress())
-        except Exception as error:
-            _log("angle slider", error)
-            return
         if (_ENGINE.snapshot().get("connection") or "idle") != "connected":
             _toast(self.context, "未连接设备，先点连接空调")
             return
-        value = snap_angle(raw)
+        value = snap_angle(value)
         prop = (0x09, 0x00) if kind == "ud" else (0x0A, 0x00)
         _ENGINE.request(None, "固定风向 %s %d" % (kind.upper(), value),
                         lambda order: build_angle_payload(kind, value, order),

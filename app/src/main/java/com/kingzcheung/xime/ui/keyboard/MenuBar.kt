@@ -415,7 +415,7 @@ private fun parseDynamicMenuItems(
         val module = item.optString("module").trim()
         val action = item.optString("action").trim()
         val onClick: () -> Unit = when {
-            module.isNotEmpty() -> ({ FeedbackActivity.start(context, module) })
+            module.isNotEmpty() -> ({ FeedbackActivity.start(context, module, label) })
             action == "clipboard" -> callbacks.onClipboard
             action == "quicksend" -> callbacks.onQuickSend
             action == "schema" -> callbacks.onSchemaList
@@ -424,7 +424,7 @@ private fun parseDynamicMenuItems(
             action == "customize" -> callbacks.onToolbarCustomize
             action == "reload" -> callbacks.onReloadConfig
             action.startsWith("python:") -> ({
-                FeedbackActivity.start(context, action.removePrefix("python:").trim())
+                FeedbackActivity.start(context, action.removePrefix("python:").trim(), label)
             })
             else -> callbacks.onFeedback
         }

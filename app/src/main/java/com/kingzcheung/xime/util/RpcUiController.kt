@@ -761,10 +761,7 @@ object RpcUiController {
     fun openFeedback(): String {
         val appContext = context ?: return errorResult("controller_not_initialized")
         return try {
-            appContext.startActivity(
-                Intent(appContext, FeedbackActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
+            FeedbackActivity.start(appContext)
             JSONObject().put("ok", true).toString()
         } catch (error: Throwable) {
             errorResult("open_feedback_failed:${error.message}")

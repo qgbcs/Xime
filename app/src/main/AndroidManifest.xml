@@ -407,11 +407,16 @@
             </intent-filter>
         </activity>
 
-        <!-- 独立反馈页：界面由 feature_feedback.py 用原生 View 自绘，adjustResize 避免键盘遮挡输入栏 -->
+        <!-- 独立功能页：界面由 Python 模块用原生 View 自绘，adjustResize 避免键盘遮挡输入栏。
+             每个模块独立 taskAffinity + documentLaunchMode=always，同一模块的任务由
+             FeedbackActivity.start() 自己前置复用，不再和设置页挤在同一个任务里 -->
         <activity
             android:name=".ui.feedback.FeedbackActivity"
+            android:autoRemoveFromRecents="true"
+            android:documentLaunchMode="always"
             android:exported="false"
             android:label="问题反馈"
+            android:taskAffinity="${applicationId}.feature"
             android:theme="@android:style/Theme.Material.Light.NoActionBar"
             android:windowSoftInputMode="adjustResize" />
 
@@ -525,18 +530,21 @@
             android:noHistory="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
-        <!-- 关屏：普通点击执行；长按应用图标走 App Shortcuts 菜单 -->
+        <!-- 关屏：普通点击执行；长按应用图标走 App Shortcuts 菜单。
+             独立 taskAffinity，避免关屏设置页成为设置页所在任务的根 -->
         <activity
             android:name=".ui.shortcut.ScreenOffActivity"
             android:excludeFromRecents="true"
             android:exported="true"
             android:noHistory="true"
+            android:taskAffinity="${applicationId}.shortcut"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <activity
             android:name=".ui.shortcut.ScreenOffConfigActivity"
             android:exported="true"
             android:label="@string/screen_off_settings"
+            android:taskAffinity="${applicationId}.shortcut"
             android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar"
             android:windowSoftInputMode="adjustResize" />
 
