@@ -1215,6 +1215,7 @@ class BleLink:
                 "advertisData": _build_advertis_data(payload, address),
             }
             self.engine.set_devices(self.device_list())
+            self.engine.offer_auto_connect(address)
         except Exception as error:
             _log("scan parse", error)
 
@@ -1380,6 +1381,7 @@ class Engine:
         self.devices = []
         self.scanning = False
         self.scan_left = 0
+        self._auto_stamp = 0.0
         self._recv = b""
         self._next_send = 0.0
         self._tries = 0
@@ -1478,6 +1480,23 @@ class Engine:
         with self.lock:
             self.devices = list(devices)
         self._publish()
+
+    def offer_auto_connect(self, address):
+        """扫描到“已保存的自动连接设备”时立即发起连接，不用手动点连接。"""
+        try:
+            with self.lock:
+                if self._state["connection"] != "idle":
+                    return
+                if time.time() - self._auto_stamp < 5.0:
+                    return
+                auto = _load_auto()
+                if not auto or str(auto.get("address") or "").upper() != str(address).upper():
+                    return
+                self._auto_stamp = time.time()
+            self.note("扫描到自动连接设备 %s，立即连接" % address)
+            self.put(("connect", address))
+        except Exception as error:
+            _log("offer auto connect", error)
 
     def begin_handshake(self, item):
         with self.lock:
@@ -2561,6 +2580,9 @@ def _auto_connect(context):
 
 
 def _start_scan(context):
+    if _ENGINE.snapshot()["connection"] != "idle":
+        _ENGINE.note("已连接，扫描会打断当前连接；如需重新扫描请先点“断开”")
+        return False
     if _ENGINE.ble is None:
         _ENGINE.attach(context, _refresh_page)
     ok = _ENGINE.ble.start_scan() if _ENGINE.ble is not None else False
