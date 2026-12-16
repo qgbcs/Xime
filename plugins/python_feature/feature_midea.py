@@ -2733,8 +2733,29 @@ class _Page:
             view.setText(str(cur))
             if cur in ANGLE_STEPS:
                 bar.setProgress(ANGLE_STEPS.index(cur))
+            elif cur <= 0:
+                # 设备把固定角度归零（未设置）时把旋钮放回最左，避免数字 0 而旋钮停在旧档位
+                bar.setProgress(0)
         except Exception as error:
             _log("angle sync", error)
+
+    def _angle_value_view(self, key):
+        return self.angle_ud_value if key == "ud" else self.angle_lr_value
+
+    def _angle_value_text(self, key):
+        try:
+            return str(self._angle_value_view(key).getText())
+        except Exception:
+            return ""
+
+    def _set_angle_value(self, key, text):
+        """写滑动条右侧数字（摆风时写“摆风”，不再把旧档位当成当前值）。"""
+        view = self._angle_value_view(key)
+        try:
+            if str(view.getText()) != text:
+                view.setText(text)
+        except Exception as error:
+            _log("angle value", error)
 
     def _build(self):
         from android.view import ViewGroup
@@ -3012,24 +3033,34 @@ class _Page:
             angle_parts = []
             for key in ("ud", "lr"):
                 angle = state.get("angle_" + key) or {}
+                swinging = bool(state.get("up_down") if key == "ud" else state.get("left_right"))
                 if angle.get("up") is not None and angle.get("down") is not None:
                     angle_parts.append("%s 范围 %s/%s" % (key.upper(), angle.get("up"), angle.get("down")))
+                if swinging:
+                    # 摆风优先：此时设备回读的固定角度不是真实停位；拖固定角度会先把摆风关掉，
+                    # 关掉后下一帧就自然回到“固定角度”。右侧数字改显“摆风”，不再显示旧档位。
+                    self._set_angle_value(key, "摆风")
+                    current = angle.get("cur")
+                    if current is None:
+                        angle_parts.append("%s 自动摆风" % key.upper())
+                    else:
+                        angle_parts.append("%s 当前 %s（自动摆风）" % (key.upper(), int(current)))
+                    continue
                 if angle.get("cur") is not None:
                     current = int(angle.get("cur"))
-                    swinging = bool(state.get("up_down") if key == "ud" else state.get("left_right"))
-                    if swinging:
-                        # 摆风中设备会把固定角度归零（或保留上次固定值），都不是真实摆角
-                        note = "自动摆风"
+                    if current in ANGLE_STEPS:
+                        note = "固定角度"
                     elif current == 0:
                         # 停掉摆风后设备把固定角度归零，不回报导风板实际停在哪
                         note = "未设定固定角度"
-                    elif current not in ANGLE_STEPS:
-                        note = "非标准档位"
                     else:
-                        note = ""
-                    angle_parts.append("%s 当前 %s%s" % (
-                        key.upper(), current, "（%s）" % note if note else ""))
-                    self._sync_angle_bar(key, angle, force_sync)
+                        note = "非标准档位"
+                    angle_parts.append("%s 当前 %s（%s）" % (key.upper(), current, note))
+                    # 刚从“摆风”文案回来时强制刷一次，保证数字跟着回读值恢复
+                    self._sync_angle_bar(key, angle, force_sync or self._angle_value_text(key) == "摆风")
+                elif self._angle_value_text(key) == "摆风":
+                    # 摆风已停但没有回读值时，不要把“摆风”留在数字上
+                    self._set_angle_value(key, "0")
             hint = " · ".join(angle_parts) if angle_parts else "未获取到角度回包（点查询角度）"
             self.angle_view.setText(hint)
             timing = state.get("timing") or {}
@@ -3117,23 +3148,33 @@ class _Page:
             _log("toggle auto", error)
         self.render()
 
+    def _local(self, key, value):
+        """本地乐观更新：按钮/数字立刻跟手，设备回包后仍以状态帧为准。"""
+        try:
+            _ENGINE.set_local(key, value)
+        except Exception as error:
+            _log("local state", error)
+
     def on_power(self):
         state = _ENGINE.snapshot()
         target = not bool(state["power"])
         _ENGINE.request(lambda ac: setattr(ac, "run_status", 1 if target else 0),
                         "开机" if target else "关机")
+        self._local("power", target)
 
     def on_mode(self, name):
         code = MODE_BY_NAME.get(name)
         if code is None:
             return
         _ENGINE.request(lambda ac: setattr(ac, "mode", code), "模式 %s" % MODE_LABELS.get(name, name))
+        self._local("mode", name)
 
     def on_fan(self, name):
         code = WIND_BY_NAME.get(name)
         if code is None:
             return
         _ENGINE.request(lambda ac: setattr(ac, "wind_speed", code), "风速 %s" % WIND_LABELS.get(name, name))
+        self._local("fan", name)
 
     def on_temp_delta(self, delta):
         state = _ENGINE.snapshot()
@@ -3144,6 +3185,7 @@ class _Page:
             ac.temp_set2 = target
 
         _ENGINE.request(mutate, "温度 %.1f" % target)
+        self._local("temperature", target)
 
     def on_swing_ud(self):
         state = _ENGINE.snapshot()
@@ -3157,6 +3199,7 @@ class _Page:
             ac.right_left_right = lr
 
         _ENGINE.request(mutate, "上下摆风")
+        self._local("up_down", bool(target))
 
     def on_swing_lr(self):
         state = _ENGINE.snapshot()
@@ -3170,6 +3213,7 @@ class _Page:
             ac.right_left_right = target
 
         _ENGINE.request(mutate, "左右摆风")
+        self._local("left_right", bool(target))
 
     def on_feature(self, name):
         """点一个美居功能开关；未连接只提示，不影响主流程。"""
@@ -3181,20 +3225,16 @@ class _Page:
             _toast(self.context, label)
 
     def _send_angle(self, kind, value):
-        """按 5 档固定角度下发属性帧（value 已是档位值：1/25/50/75/100）。
+        """滑动条松手：下发固定角度（与 RPC wind_angle 共用 api._fixed_angle）。
 
-        0xB0 属性帧空调不回包（只有蜂鸣），所以走 fire_and_forget：只发一帧不重传，
-        过一秒用 0xB1 查一次该属性刷新回显，避免误报“业务无回包”。
+        该方向正在摆风时，_fixed_angle 先关摆风再写角度，并把摆风状态本地乐观关掉，
+        所以上方“上下/左右摆风”按钮会立刻取消选中，角度卡片回到“固定角度”。
         """
-        if (_ENGINE.snapshot().get("connection") or "idle") != "connected":
-            _toast(self.context, "未连接设备，先点连接空调")
+        ok, error = _fixed_angle(kind, value)
+        if not ok:
+            _toast(self.context, "未连接设备，先点连接空调" if "未连接" in str(error) else str(error))
             return
-        value = snap_angle(value)
-        prop = (0x09, 0x00) if kind == "ud" else (0x0A, 0x00)
-        _ENGINE.request(None, "固定风向 %s %d" % (kind.upper(), value),
-                        lambda order: build_angle_payload(kind, value, order),
-                        fire_and_forget=True, query_props=[prop])
-        _toast(self.context, "%s 固定角度 %d" % (kind.upper(), value))
+        _toast(self.context, "%s 固定角度 %d" % (kind.upper(), snap_angle(value)))
 
     def on_query_angle(self):
         """手动发起角度属性查询（逐个属性发 0xB1；未连接只提示，不动主流程）。"""
@@ -3206,6 +3246,8 @@ class _Page:
         self._angle_sync = time.monotonic() + 5.0
         _ENGINE.queue_angle_query()
         _ENGINE.note("已发起角度查询")
+        # 数值没变化时界面不会有任何动静，给一条 Toast 让“查询”有可见反馈
+        _toast(self.context, "已发起角度查询")
 
     def on_refresh(self):
         _ENGINE.request(None, "查询")
@@ -3422,6 +3464,20 @@ def _refresh_page():
 
 # ============================================================ 对外入口
 
+def _apply_task_label(context, label="空调"):
+    """把最近任务卡片标题固定成页面名（默认“空调”）。
+
+    FeedbackActivity.onCreate 先按已固定的桌面图标反查标签，而旧的“制热27℃/制冷26℃”
+    动作图标目标仍是 FeedbackActivity + python_module=feature_midea，也在匹配范围里，
+    任务卡就被挂成动作名。这里建完页面直接覆盖标题，不必重编 APK。
+    """
+    try:
+        from android.app import ActivityManager
+        context.setTaskDescription(ActivityManager.TaskDescription(str(label)))
+    except Exception as error:
+        _log("task label", error)
+
+
 def build_view(context):
     """FeedbackActivity.onCreate 主线程调用：只建 View，扫描/握手全在后台。"""
     shortcut_args = _shortcut_args_from_intent(context)
@@ -3446,6 +3502,7 @@ def build_view(context):
     _ENGINE.start()
     _ENGINE.attach(context, _refresh_page)
     page.render()
+    _apply_task_label(context)   # 旧桌面动作图标会把最近任务标题顶成“制热27℃”，这里改回页面名
     _auto_connect(context)   # 打开即按已配置设备自动扫描并连接（未配置则只提示）
     return page.root
 
@@ -3632,21 +3689,76 @@ def swing(up_down=None, left_right=None, wait=15.0):
     return _wait_state(wait)
 
 
+def _fixed_angle(kind, value):
+    """下发固定角度（UI 滑动条与 RPC wind_angle 共用）。返回 (ok, error)。
+
+    该方向正在摆风时，先发 0x40 控制帧关摆风，并把摆风状态本地乐观关掉（按钮立刻
+    取消选中），等 op 清空（0x40 回包）后再发 0xB0 角度帧，避免设备把刚写的角度归零。
+    0xB0 属性帧设备不回包（只蜂鸣），所以角度帧只写一帧不重传，再用 0xB1 刷回读。
+    """
+    kind = str(kind or "").lower()
+    if kind not in ("ud", "lr"):
+        return False, "未知方向: %s" % kind
+    snapshot = _ENGINE.snapshot()
+    if (snapshot.get("connection") or "idle") != "connected":
+        return False, "未连接设备"
+    value = snap_angle(value)
+    prop = (0x09, 0x00) if kind == "ud" else (0x0A, 0x00)
+
+    def send():
+        _ENGINE.request(None, "固定风向 %s %d" % (kind.upper(), value),
+                        lambda order: build_angle_payload(kind, value, order),
+                        fire_and_forget=True, query_props=[prop])
+
+    swinging = bool(snapshot.get("up_down") if kind == "ud" else snapshot.get("left_right"))
+    if not swinging:
+        send()
+        return True, ""
+
+    def stop_swing(ac):
+        if kind == "ud":
+            ac.left_up_down = 0
+            ac.right_up_down = 0
+        else:
+            ac.left_left_right = 0
+            ac.right_left_right = 0
+
+    _ENGINE.request(stop_swing, "固定角度：关闭 %s 摆风" % kind.upper())
+    try:
+        _ENGINE.set_local("up_down" if kind == "ud" else "left_right", False)
+    except Exception as error:
+        _log("swing local", error)
+
+    def later():
+        """等关摆风的 0x40 回包（op 清空）后再写角度，最多等 8 秒。"""
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            try:
+                with _ENGINE.lock:
+                    if _ENGINE.op is None:
+                        break
+            except Exception:
+                break
+            time.sleep(0.15)
+        send()
+
+    threading.Thread(target=later, name="midea-angle", daemon=True).start()
+    return True, ""
+
+
 def wind_angle(kind="ud", value=None, wait=15.0):
     """RPC：下发固定风向角度。kind=ud/lr，value 吸附到 1/25/50/75/100 五档。
 
+    该方向正摆风时先关摆风再写角度（与 UI 滑动条同一入口 _fixed_angle），
     0xB0 属性帧设备不回包（只蜂鸣），所以发一帧不重传，再用 0xB1 查回读值确认。
     """
     kind = str(kind or "ud").lower()
-    if kind not in ("ud", "lr"):
-        return _rpc({"ok": False, "error": "未知方向: %s" % kind})
     if value is None:
         return _rpc({"ok": False, "error": "必须给角度值 value"})
+    ok, error = _fixed_angle(kind, value)
+    if not ok:
+        return _rpc({"ok": False, "error": error})
     value = snap_angle(value)
-    prop = (0x09, 0x00) if kind == "ud" else (0x0A, 0x00)
-    _ENGINE.request(None, "固定风向 %s %d" % (kind.upper(), value),
-                    lambda order: build_angle_payload(kind, value, order),
-                    fire_and_forget=True, query_props=[prop])
     deadline = time.time() + float(wait or 15.0)
     while time.time() < deadline:
         time.sleep(0.3)
@@ -3735,6 +3847,13 @@ def _send_feature(name, on=None):
         _ENGINE.request(None, label,
                         lambda order, i=ident, s=sub, v=value: build_prop_payload(i, s, v, order),
                         fire_and_forget=True, query_props=[(ident, sub)])
+        # 属性帧不回包，先本地乐观翻转，按钮立刻跟手；0xB1 回读到了再以设备值为准。
+        try:
+            props = dict(_ENGINE.snapshot().get("props") or {})
+            props[key] = int(value)
+            _ENGINE.set_local("props", props)
+        except Exception as error:
+            _log("feature local", error)
         return True, label
     field = FRAME_FEATURES.get(name)
     if field is None:

@@ -9,6 +9,20 @@ from .ui import _ENGINE, _apply_timing  # @pkg
 
 # ============================================================ 对外入口
 
+def _apply_task_label(context, label="空调"):
+    """把最近任务卡片标题固定成页面名（默认“空调”）。
+
+    FeedbackActivity.onCreate 先按已固定的桌面图标反查标签，而旧的“制热27℃/制冷26℃”
+    动作图标目标仍是 FeedbackActivity + python_module=feature_midea，也在匹配范围里，
+    任务卡就被挂成动作名。这里建完页面直接覆盖标题，不必重编 APK。
+    """
+    try:
+        from android.app import ActivityManager
+        context.setTaskDescription(ActivityManager.TaskDescription(str(label)))
+    except Exception as error:
+        _log("task label", error)
+
+
 def build_view(context):
     """FeedbackActivity.onCreate 主线程调用：只建 View，扫描/握手全在后台。"""
     shortcut_args = _shortcut_args_from_intent(context)
@@ -33,6 +47,7 @@ def build_view(context):
     _ENGINE.start()
     _ENGINE.attach(context, _refresh_page)
     page.render()
+    _apply_task_label(context)   # 旧桌面动作图标会把最近任务标题顶成“制热27℃”，这里改回页面名
     _auto_connect(context)   # 打开即按已配置设备自动扫描并连接（未配置则只提示）
     return page.root
 
@@ -219,21 +234,76 @@ def swing(up_down=None, left_right=None, wait=15.0):
     return _wait_state(wait)
 
 
+def _fixed_angle(kind, value):
+    """下发固定角度（UI 滑动条与 RPC wind_angle 共用）。返回 (ok, error)。
+
+    该方向正在摆风时，先发 0x40 控制帧关摆风，并把摆风状态本地乐观关掉（按钮立刻
+    取消选中），等 op 清空（0x40 回包）后再发 0xB0 角度帧，避免设备把刚写的角度归零。
+    0xB0 属性帧设备不回包（只蜂鸣），所以角度帧只写一帧不重传，再用 0xB1 刷回读。
+    """
+    kind = str(kind or "").lower()
+    if kind not in ("ud", "lr"):
+        return False, "未知方向: %s" % kind
+    snapshot = _ENGINE.snapshot()
+    if (snapshot.get("connection") or "idle") != "connected":
+        return False, "未连接设备"
+    value = snap_angle(value)
+    prop = (0x09, 0x00) if kind == "ud" else (0x0A, 0x00)
+
+    def send():
+        _ENGINE.request(None, "固定风向 %s %d" % (kind.upper(), value),
+                        lambda order: build_angle_payload(kind, value, order),
+                        fire_and_forget=True, query_props=[prop])
+
+    swinging = bool(snapshot.get("up_down") if kind == "ud" else snapshot.get("left_right"))
+    if not swinging:
+        send()
+        return True, ""
+
+    def stop_swing(ac):
+        if kind == "ud":
+            ac.left_up_down = 0
+            ac.right_up_down = 0
+        else:
+            ac.left_left_right = 0
+            ac.right_left_right = 0
+
+    _ENGINE.request(stop_swing, "固定角度：关闭 %s 摆风" % kind.upper())
+    try:
+        _ENGINE.set_local("up_down" if kind == "ud" else "left_right", False)
+    except Exception as error:
+        _log("swing local", error)
+
+    def later():
+        """等关摆风的 0x40 回包（op 清空）后再写角度，最多等 8 秒。"""
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            try:
+                with _ENGINE.lock:
+                    if _ENGINE.op is None:
+                        break
+            except Exception:
+                break
+            time.sleep(0.15)
+        send()
+
+    threading.Thread(target=later, name="midea-angle", daemon=True).start()
+    return True, ""
+
+
 def wind_angle(kind="ud", value=None, wait=15.0):
     """RPC：下发固定风向角度。kind=ud/lr，value 吸附到 1/25/50/75/100 五档。
 
+    该方向正摆风时先关摆风再写角度（与 UI 滑动条同一入口 _fixed_angle），
     0xB0 属性帧设备不回包（只蜂鸣），所以发一帧不重传，再用 0xB1 查回读值确认。
     """
     kind = str(kind or "ud").lower()
-    if kind not in ("ud", "lr"):
-        return _rpc({"ok": False, "error": "未知方向: %s" % kind})
     if value is None:
         return _rpc({"ok": False, "error": "必须给角度值 value"})
+    ok, error = _fixed_angle(kind, value)
+    if not ok:
+        return _rpc({"ok": False, "error": error})
     value = snap_angle(value)
-    prop = (0x09, 0x00) if kind == "ud" else (0x0A, 0x00)
-    _ENGINE.request(None, "固定风向 %s %d" % (kind.upper(), value),
-                    lambda order: build_angle_payload(kind, value, order),
-                    fire_and_forget=True, query_props=[prop])
     deadline = time.time() + float(wait or 15.0)
     while time.time() < deadline:
         time.sleep(0.3)
@@ -322,6 +392,13 @@ def _send_feature(name, on=None):
         _ENGINE.request(None, label,
                         lambda order, i=ident, s=sub, v=value: build_prop_payload(i, s, v, order),
                         fire_and_forget=True, query_props=[(ident, sub)])
+        # 属性帧不回包，先本地乐观翻转，按钮立刻跟手；0xB1 回读到了再以设备值为准。
+        try:
+            props = dict(_ENGINE.snapshot().get("props") or {})
+            props[key] = int(value)
+            _ENGINE.set_local("props", props)
+        except Exception as error:
+            _log("feature local", error)
         return True, label
     field = FRAME_FEATURES.get(name)
     if field is None:
