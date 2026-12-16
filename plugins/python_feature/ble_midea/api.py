@@ -1,7 +1,7 @@
 # @pkg 模块：对外入口：build_view / RPC 接口
-from .ac import FEATURE_LABELS, FRAME_FEATURES, MODE_BY_NAME, PROP_FEATURES, WIND_BY_NAME, build_angle_payload, build_prop_payload, build_screen_toggle, snap_angle  # @pkg
-from .auto import _auto_connect, _config_path, _load_auto, _refresh_page, _save_auto, _start_scan  # @pkg
-from .base import _ACTIVE, _log, _post, json, threading, time  # @pkg
+from .ac import FEATURE_LABELS, FRAME_FEATURES, MODE_BY_NAME, MODE_COOL, MODE_HEAT, PROP_FEATURES, WIND_BY_NAME, build_angle_payload, build_prop_payload, build_screen_toggle, snap_angle  # @pkg
+from .auto import _auto_connect, _config_path, _find_device, _load_auto, _refresh_page, _save_auto, _start_scan  # @pkg
+from .base import _ACTIVE, _log, _post, _toast, json, threading, time  # @pkg
 from .page import _Page, _install_back_handler  # @pkg
 from .ui import _ENGINE, _apply_timing  # @pkg
 # @pkg 分隔线（组装时整行剔除）
@@ -11,6 +11,21 @@ from .ui import _ENGINE, _apply_timing  # @pkg
 
 def build_view(context):
     """FeedbackActivity.onCreate 主线程调用：只建 View，扫描/握手全在后台。"""
+    shortcut_args = _shortcut_args_from_intent(context)
+    if shortcut_args is not None:
+        # 桌面动作图标：不建页面，直接后台执行并 finish，Toast 文案由 Python 决定。
+        try:
+            app_context = context.getApplicationContext()
+        except Exception:
+            app_context = context
+        threading.Thread(target=_run_shortcut_headless, args=(app_context, shortcut_args),
+                         name="midea-shortcut", daemon=True).start()
+        try:
+            context.finish()
+        except Exception as error:
+            _log("shortcut finish", error)
+        from android.view import View
+        return View(context)
     page = _Page(context)
     _ACTIVE.clear()
     _ACTIVE["page"] = page
@@ -377,6 +392,197 @@ def _wait_state(wait):
         if logs and "错误" in logs[-1]:
             return _rpc({"ok": False, "error": logs[-1], "state": snapshot})
     return _rpc({"ok": False, "error": "等待超时", "state": _ENGINE.snapshot()})
+
+
+# ============================================================ 桌面动作快捷方式
+
+_SHORTCUT_MODES = {"heat": ("制热", MODE_HEAT), "cool": ("制冷", MODE_COOL)}
+
+
+def _shortcut_target(args):
+    """把快捷方式参数翻译成一次控制帧的 mutate；未知动作返回 (None, "")。"""
+    action = str(args.get("action") or "").lower()
+    if action == "off":
+        return (lambda ac: setattr(ac, "run_status", 0)), "关机"
+    if action not in _SHORTCUT_MODES:
+        return None, ""
+    label, mode = _SHORTCUT_MODES[action]
+    temp = max(16.0, min(30.0, float(args.get("temp") or 26.0)))
+    elec = 1 if args.get("elec_heat") else 0
+
+    def mutate(ac):
+        ac.run_status = 1
+        ac.mode = mode
+        ac.temp_set = temp
+        ac.temp_set2 = temp
+        ac.elec_heat = elec
+
+    detail = "%s %.1f%s" % (label, temp, " + 电辅热" if elec else "")
+    return mutate, detail
+
+
+def _shortcut_connect(context, wait_scan=20.0, wait_connect=25.0):
+    """无页面时的连接流程：已连接直接复用，否则扫描→连接→等握手。返回错误文本。"""
+    if _ENGINE.snapshot().get("connection") == "connected":
+        return ""
+    auto = _load_auto() or {}
+    address = str(auto.get("address") or "").strip().upper()
+    if not address:
+        return "未配置自动连接空调（先打开空调页并点设备右侧 ☆）"
+    _ENGINE.attach(context, _refresh_page)
+    if _ENGINE.ble is None:
+        return "蓝牙不可用"
+    try:
+        _ENGINE.ble.start_scan()
+    except Exception as error:
+        return "扫描启动失败: %s: %s" % (type(error).__name__, error)
+    found = False
+    deadline = time.time() + float(wait_scan)
+    while time.time() < deadline:
+        time.sleep(0.4)
+        snapshot = _ENGINE.snapshot()
+        if snapshot.get("connection") != "idle":
+            break
+        if _find_device(snapshot.get("devices") or [], address):
+            found = True
+            break
+    snapshot = _ENGINE.snapshot()
+    if snapshot.get("connection") == "idle":
+        if not found:
+            try:
+                _ENGINE.ble.stop_scan()
+            except Exception:
+                pass
+            return "扫描 %.0f 秒未发现 %s" % (float(wait_scan), address)
+        _ENGINE.put(("connect", address))
+    if _ENGINE.snapshot().get("connection") != "connected":
+        deadline = time.time() + float(wait_connect)
+        while time.time() < deadline:
+            time.sleep(0.3)
+            snapshot = _ENGINE.snapshot()
+            if snapshot.get("connection") == "connected":
+                break
+            if snapshot.get("connection") == "idle" and snapshot.get("error"):
+                return str(snapshot.get("error"))
+    if _ENGINE.snapshot().get("connection") != "connected":
+        return "连接空调超时"
+    time.sleep(1.0)
+    return ""
+
+
+def run_shortcut_action(context, args_json="{}"):
+    """桌面动作图标入口：ShortcutActionActivity 调用，签名 func(appContext, argsJson)。
+
+    动作：heat=制热（可选电辅热）、cool=制冷、off=关机，均按一次控制帧下发。
+    Toast 文案由 Python 自己弹：成功明确到“制热27度”，失败把错误原文一起显示。
+    返回值以 "error" 开头时 Kotlin 侧会再记一条“执行失败：<原文>”，保证异常可见。
+    边缘功能：任何异常都只返回错误文本，不影响 MQTT/HTTP 主流程。
+    """
+    message = "快捷动作"
+    done = threading.Event()
+
+    def announce(text):
+        """动作收尾：先放行慢提示线程，再弹唯一的一条结果 Toast。"""
+        done.set()
+        _toast(context, text)
+
+    try:
+        args = json.loads(args_json or "{}")
+        if not isinstance(args, dict):
+            args = {}
+        action = str(args.get("action") or "").lower()
+        message = _shortcut_message(action, args)
+        mutate, detail = _shortcut_target(args)
+        if mutate is None:
+            announce("未知动作: %s" % action)
+            return "error\n未知动作: %s" % action
+        # 后台应用的 Toast 有系统限流（一个时间窗只放行一条），所以正常只弹最终结果；
+        # 连接/回包超过 8 秒才补一条“连接中”，避免吃掉结果吐司的名额。
+        threading.Thread(target=_slow_toast, args=(context, done, "%s 连接中…" % message),
+                         name="midea-slow-toast", daemon=True).start()
+        _ENGINE.start()
+        _ENGINE.attach(context, _refresh_page)
+        error = _shortcut_connect(context)
+        if error:
+            _ENGINE.note("快捷动作失败: %s" % error)
+            announce("%s 失败：%s" % (message, error))
+            return "error\n%s 失败：%s" % (message, error)
+        _ENGINE.request(mutate, "快捷: %s" % detail)
+        payload = json.loads(_wait_state(15.0))
+        if payload.get("ok"):
+            announce(message)
+            return "ok %s" % message
+        reason = payload.get("error") or "等待回包超时"
+        announce("%s 失败：%s" % (message, reason))
+        return "error\n%s 失败：%s" % (message, reason)
+    except Exception as error:
+        announce("%s 失败：%s: %s" % (message, type(error).__name__, error))
+        return "error\n%s 失败：%s: %s" % (message, type(error).__name__, error)
+
+
+def _slow_toast(context, done, text, delay=8.0):
+    """动作完成前超时才提示一次，正常路径不占用 Toast 限流名额。"""
+    try:
+        if not done.wait(float(delay)):
+            _toast(context, text)
+    except Exception as error:
+        _log("slow toast", error)
+
+
+_SHORTCUT_ARG_EXTRA = "python_args"
+
+
+def _shortcut_args_from_intent(context):
+    """FeedbackActivity 带 python_args 启动时返回参数串；普通打开页面返回 None。"""
+    try:
+        intent = context.getIntent()
+        if intent is None:
+            return None
+        raw = intent.getStringExtra(_SHORTCUT_ARG_EXTRA)
+        return str(raw) if raw else None
+    except Exception as error:
+        _log("shortcut args", error)
+        return None
+
+
+def _shortcut_message(action, args):
+    """Toast 用的动作描述：制热27度 / 制冷26度 / 空调已关闭。"""
+    if action == "off":
+        return "空调已关闭"
+    temp = int(round(float(args.get("temp") or 26)))
+    if action == "heat":
+        return "制热%d度" % temp
+    return "制冷%d度" % temp
+
+
+def _run_shortcut_headless(context, args_json):
+    """桌面图标点击执行：自己连空调、下发一帧，并把结果/错误文本透传到 Toast。"""
+    message = "快捷动作"
+    try:
+        args = json.loads(args_json or "{}")
+        if not isinstance(args, dict):
+            args = {}
+        action = str(args.get("action") or "").lower()
+        message = _shortcut_message(action, args)
+        mutate, detail = _shortcut_target(args)
+        if mutate is None:
+            _toast(context, "未知动作: %s" % action)
+            return
+        _ENGINE.start()
+        _ENGINE.attach(context, _refresh_page)
+        error = _shortcut_connect(context)
+        if error:
+            _ENGINE.note("快捷动作失败: %s" % error)
+            _toast(context, "%s 失败：%s" % (message, error))
+            return
+        _ENGINE.request(mutate, "快捷: %s" % detail)
+        payload = json.loads(_wait_state(15.0))
+        if payload.get("ok"):
+            _toast(context, message)
+        else:
+            _toast(context, "%s 失败：%s" % (message, payload.get("error") or "等待回包超时"))
+    except Exception as error:
+        _toast(context, "%s 失败：%s: %s" % (message, type(error).__name__, error))
 
 
 def open_midea(wait=8.0):

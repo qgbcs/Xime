@@ -853,6 +853,25 @@ def screen_off_create_shortcut(label="关屏", icon=None):
                           ensure_ascii=False)
 
 
+def create_action_shortcut(label="快捷动作", icon=None, module="", func="",
+                           args="{}", icon_text=None):
+    """RPC：固定“点击执行 Python 动作”的桌面快捷方式。
+
+    module/func: 目标 Python 模块与函数，签名 func(applicationContext, argsJson)。
+    icon 为空时按 icon_text（默认 label）生成数字/文字图标，如 27 / 26 / 关。
+    """
+    try:
+        if RpcUiController is None:
+            raise RuntimeError("RpcUiController unavailable")
+        return RpcUiController.createActionShortcut(
+            str(label or "快捷动作"), None if icon is None else str(icon),
+            str(module or ""), str(func or ""), str(args or "{}"),
+            None if icon_text is None else str(icon_text))
+    except Exception:
+        return json.dumps({"ok": False, "error": traceback.format_exc(limit=3)},
+                          ensure_ascii=False)
+
+
 def screen_off_set_key(value):
     """RPC：把 client_private_key 写入手机 files/rpc.json（不回显密钥）。"""
     try:

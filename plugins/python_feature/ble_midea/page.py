@@ -282,7 +282,7 @@ class _Page:
 
         # 美居功能卡片：防直吹等属性帧开关 + 0x40 控制帧开关
         feature_card = self._card()
-        feature_card.addView(self._text("美居功能", 14, _INK, True))
+        feature_card.addView(self._text("功能", 14, _INK, True))
         self._feature_buttons = {}
         row = None
         for index, key in enumerate(FEATURE_ORDER):

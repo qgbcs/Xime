@@ -4,12 +4,14 @@ import android.app.Activity
 import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ShortcutManager
 import android.net.Uri
 import android.os.Bundle
 import android.view.View
 import android.widget.TextView
 import com.chaquo.python.Python
 import com.kingzcheung.xime.util.UiOverrides
+import java.lang.ref.WeakReference
 
 /**
  * 独立页面宿主：界面全部由 Python 模块用原生 View 搭建。
@@ -24,6 +26,9 @@ class FeedbackActivity : Activity() {
         const val EXTRA_LABEL = "python_module_label"
         private const val DEFAULT_MODULE = "feature_feedback"
         private const val DEFAULT_LABEL = "问题反馈"
+
+        /** 同一模块当前存活的页面（弱引用）：桌面图标被重复点击时只保留一个。 */
+        private val live = HashMap<String, WeakReference<FeedbackActivity>>()
 
         /**
          * 打开 Python 功能页。module 同时写进 data 作为任务标识：
@@ -55,15 +60,61 @@ class FeedbackActivity : Activity() {
             ?: intent?.getStringExtra(EXTRA_MODULE)?.takeIf { it.isNotBlank() }
             ?: DEFAULT_MODULE
 
-    /** 最近任务卡片标题取菜单项文案，多任务切换时能区分不同功能页。 */
+    /** 最近任务卡片标题优先取显式 label，其次桌面图标名，最后按模块兜底。 */
     private fun applyTaskDescription() {
-        val label = intent?.getStringExtra(EXTRA_LABEL)?.takeIf { it.isNotBlank() } ?: DEFAULT_LABEL
+        val module = moduleName()
+        val label = intent?.getStringExtra(EXTRA_LABEL)?.takeIf { it.isNotBlank() }
+            ?: shortcutLabel(module)
+            ?: fallbackLabel(module)
         setTaskDescription(ActivityManager.TaskDescription(label))
+    }
+
+    /** 从已固定的桌面图标反查该模块的短标签（如 a空调），失败只返回 null。 */
+    private fun shortcutLabel(module: String): String? = runCatching {
+        getSystemService(ShortcutManager::class.java)
+            ?.getShortcuts(ShortcutManager.FLAG_MATCH_PINNED)
+            ?.firstOrNull { info ->
+                val target = info.intent ?: return@firstOrNull false
+                // 只认“打开页面”的图标；动作图标（ShortcutActionActivity）不参与标题匹配
+                val pageTarget = target.component?.className?.let { name ->
+                    name == FeedbackActivity::class.java.name || name.endsWith("MideaEntryActivity")
+                } ?: false
+                pageTarget && target.getStringExtra(EXTRA_MODULE) == module
+            }
+            ?.shortLabel?.toString()?.takeIf { it.isNotBlank() }
+    }.getOrNull()
+
+    /** 没有任何标签信息时的模块默认标题。 */
+    private fun fallbackLabel(module: String): String = when (module) {
+        "feature_midea" -> "空调"
+        "feature_filebrowser" -> "文件"
+        else -> DEFAULT_LABEL
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         applyTaskDescription()
+        // 同一模块只保留一个页面：桌面图标被重复点击时前置旧任务并退出，
+        // 避免 documentLaunchMode=always 每次都开一张新的“问题反馈”任务卡。
+        val module = moduleName()
+        val previous = live[module]?.get()
+        if (savedInstanceState == null && previous != null && previous !== this) {
+            val manager = getSystemService(ActivityManager::class.java)
+            val moved: Boolean = runCatching {
+                manager?.moveTaskToFront(previous.taskId, 0)
+                true
+            }.getOrDefault(false)
+            if (!moved) {
+                runCatching {
+                    manager?.appTasks
+                        ?.firstOrNull { it.taskInfo?.taskId == previous.taskId }
+                        ?.moveToFront()
+                }
+            }
+            finish()
+            return
+        }
+        live[module] = WeakReference(this)
         // 打开页面即视为已读：清掉候选栏与菜单项共享的红点
         UiOverrides.clearBadgeChain()
         val content = try {
@@ -96,6 +147,7 @@ class FeedbackActivity : Activity() {
         } catch (error: Throwable) {
             // Python 侧页面已随 Activity 销毁，解绑失败不影响退出
         }
+        if (live[moduleName()]?.get() === this) live.remove(moduleName())
         super.onDestroy()
     }
 

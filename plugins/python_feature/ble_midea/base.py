@@ -134,11 +134,17 @@ def _post(fn):
 
 
 def _toast(context, text):
-    try:
-        from android.widget import Toast
-        Toast.makeText(context, str(text), Toast.LENGTH_SHORT).show()
-    except Exception as error:
-        _log("toast", error)
+    """Toast 一律投递到主线程：后台上来的调用（如桌面动作图标）没有 Looper，
+    直接 makeText 会抛 RuntimeException；代理类复用交给 _post 处理。
+    """
+    def show():
+        try:
+            from android.widget import Toast
+            Toast.makeText(context, str(text), Toast.LENGTH_SHORT).show()
+        except Exception as error:
+            _log("toast", error)
+
+    _post(show)
 
 
 def _hex(data):

@@ -1105,6 +1105,112 @@ object RpcUiController {
     }
 
     /**
+     * RPC：固定一个“点击执行 Python 动作”的桌面快捷方式。
+     *
+     * iconPath 为空时用 iconText（默认 label）现场画一张数字/文字图标，
+     * 例如 27 / 26 / 关。id 由 module+func+args 派生，重复调用只更新标签与
+     * 图标，不会无限堆积重复图标。
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun createActionShortcut(
+        label: String,
+        iconPath: String?,
+        module: String,
+        func: String,
+        argsJson: String? = "{}",
+        iconText: String? = null,
+    ): String {
+        val appContext = context ?: return errorResult("controller_not_initialized")
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O) {
+            return errorResult("shortcut_requires_android_8")
+        }
+        val name = label.trim().ifBlank { "快捷动作" }
+        val moduleName = module.trim()
+        val funcName = func.trim()
+        if (moduleName.isBlank() || funcName.isBlank()) {
+            return errorResult("missing_python_module_or_func")
+        }
+        val args = argsJson?.takeIf { it.isNotBlank() } ?: "{}"
+        val target = Intent(
+            appContext,
+            com.kingzcheung.xime.ui.shortcut.ShortcutActionActivity::class.java
+        ).apply {
+            action = Intent.ACTION_VIEW
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            putExtra(com.kingzcheung.xime.ui.shortcut.ShortcutActionActivity.EXTRA_MODULE, moduleName)
+            putExtra(com.kingzcheung.xime.ui.shortcut.ShortcutActionActivity.EXTRA_FUNC, funcName)
+            putExtra(com.kingzcheung.xime.ui.shortcut.ShortcutActionActivity.EXTRA_ARGS, args)
+        }
+        val customBitmap = iconPath?.takeIf { it.isNotBlank() }
+            ?.let { path -> runCatching { BitmapFactory.decodeFile(path) }.getOrNull() }
+        val text = iconText?.takeIf { it.isNotBlank() } ?: name
+        val icon = if (customBitmap != null) {
+            Icon.createWithBitmap(customBitmap)
+        } else {
+            Icon.createWithBitmap(buildTextIcon(text))
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("$moduleName|$funcName|$args".toByteArray())
+            .take(4)
+            .joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+        val shortcutId = "xime_action_" + digest
+        return try {
+            val manager = appContext.getSystemService(ShortcutManager::class.java)
+                ?: return errorResult("shortcut_manager_unavailable")
+            if (!manager.isRequestPinShortcutSupported) {
+                return errorResult("pin_shortcut_not_supported")
+            }
+            val shortcut = ShortcutInfo.Builder(appContext, shortcutId)
+                .setShortLabel(name)
+                .setLongLabel(name)
+                .setIcon(icon)
+                .setIntent(target)
+                .build()
+            // 同 id 已存在时先原地更新，避免每次调用都新增一个图标
+            runCatching { manager.updateShortcuts(listOf(shortcut)) }
+            val requested = manager.requestPinShortcut(shortcut, null)
+            JSONObject()
+                .put("ok", requested)
+                .put("requested", requested)
+                .put("id", shortcutId)
+                .put("label", name)
+                .put("module", moduleName)
+                .put("func", funcName)
+                .put("args", args)
+                .put("icon", if (customBitmap != null) "custom" else "text:$text")
+                .put("need_confirm", true)
+                .toString()
+        } catch (error: Exception) {
+            errorResult("create_action_shortcut_failed:" +
+                (error.message ?: error.javaClass.simpleName))
+        }
+    }
+
+    /** 画一张纯文字图标：深色圆角底 + 居中粗体文字，用做 27/26/关 这类数字图标。 */
+    private fun buildTextIcon(text: String): Bitmap {
+        val size = 192
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        paint.color = Color.parseColor("#1F2937")
+        canvas.drawRoundRect(0f, 0f, size.toFloat(), size.toFloat(), 36f, 36f, paint)
+        paint.color = Color.WHITE
+        paint.typeface = android.graphics.Typeface.DEFAULT_BOLD
+        paint.textAlign = Paint.Align.CENTER
+        paint.textSize = when (text.length) {
+            0, 1 -> 110f
+            2 -> 96f
+            3 -> 74f
+            else -> 56f
+        }
+        val metrics = paint.fontMetrics
+        val baseline = size / 2f - (metrics.ascent + metrics.descent) / 2f
+        canvas.drawText(text, size / 2f, baseline, paint)
+        return bitmap
+    }
+
+    /**
      * RPC：给已固定到桌面的 xime 快捷方式统一加前缀（默认 a），
      * 例如 关屏 -> a关屏、空调 -> a空调、报时 -> a报时。
      * 用 updateShortcuts 原地改标签，桌面位置与点击行为不变；单个失败只记录。
@@ -1131,10 +1237,6 @@ object RpcUiController {
                 else -> continue
             }
             val label = prefix + base
-            if (info.shortLabel?.toString() == label) {
-                skipped.put(JSONObject().put("id", id).put("label", label))
-                continue
-            }
             try {
                 payload.add(buildRenamedShortcut(appContext, id, label))
             } catch (error: Exception) {
@@ -1192,10 +1294,8 @@ object RpcUiController {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     putExtra(FeedbackActivity.EXTRA_MODULE, module)
                 })
-                val appIcon = appContext.applicationInfo.icon
-                if (appIcon != 0) {
-                    builder.setIcon(Icon.createWithResource(appContext.packageName, appIcon))
-                }
+                val mideaIcon = com.kingzcheung.xime.R.drawable.ic_shortcut_midea
+                builder.setIcon(Icon.createWithResource(appContext.packageName, mideaIcon))
             }
         }
         return builder.build()
