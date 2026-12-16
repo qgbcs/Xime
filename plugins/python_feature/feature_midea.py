@@ -3478,6 +3478,19 @@ def _apply_task_label(context, label="空调"):
         _log("task label", error)
 
 
+def _apply_orientation(context):
+    """把空调页锁定为竖屏（系统开了自动旋转也不跟随）。
+
+    纯 Python 侧调 Activity.setRequestedOrientation，不需要改 Manifest、不重编 APK；
+    只作用于本模块自己的 FeedbackActivity 实例，不影响设置页/输入法；失败只记日志。
+    """
+    try:
+        from android.content.pm import ActivityInfo
+        context.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT)
+    except Exception as error:
+        _log("orientation", error)
+
+
 def build_view(context):
     """FeedbackActivity.onCreate 主线程调用：只建 View，扫描/握手全在后台。"""
     shortcut_args = _shortcut_args_from_intent(context)
@@ -3503,6 +3516,7 @@ def build_view(context):
     _ENGINE.attach(context, _refresh_page)
     page.render()
     _apply_task_label(context)   # 旧桌面动作图标会把最近任务标题顶成“制热27℃”，这里改回页面名
+    _apply_orientation(context)  # 空调页固定竖屏，不跟随系统自动旋转
     _auto_connect(context)   # 打开即按已配置设备自动扫描并连接（未配置则只提示）
     return page.root
 
