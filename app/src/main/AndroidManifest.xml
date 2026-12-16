@@ -528,6 +528,7 @@
             android:excludeFromRecents="true"
             android:exported="true"
             android:noHistory="true"
+            android:taskAffinity="${applicationId}.shortcut"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <!-- 桌面“动作”图标宿主：无界面，读 python_module/python_func/python_args
