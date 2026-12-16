@@ -267,6 +267,7 @@ class _Page:
     def __init__(self, context):
         self.context = context
         self._closed = False
+        self.results = []
         self._build()
 
     # ---------------- 基础控件
@@ -368,14 +369,17 @@ class _Page:
         threading.Thread(target=worker, name="dpm-" + op[:20], daemon=True).start()
 
     def _job(self, op, fn, *args, **opts):
-        """后台执行一次 DPM 调用；完成后刷新日志与状态卡。"""
+        """后台执行一次 DPM 调用；完成后刷新日志、状态卡，并回填卡片内结果条。"""
         refresh = bool(opts.pop("refresh_status", False))
+        slot = opts.pop("slot", None)
         extra = dict((key, value) for key, value in opts.items()
                      if value not in (None, "", [], {}))
 
         def worker():
             try:
-                _call(op, fn, *args, **extra)
+                payload = _call(op, fn, *args, **extra)
+                if slot is not None:
+                    self._fill_slot(slot, op, payload)
                 if refresh:
                     self._refresh_status_inline()
             finally:
@@ -383,6 +387,33 @@ class _Page:
                 _post(self.render_status)
 
         threading.Thread(target=worker, name="dpm-job", daemon=True).start()
+
+    def _result_slot(self, card):
+        """卡片内结果条：查询类按钮的详情紧贴按钮行下方，不用去日志卡翻。"""
+        from android.view import View
+        view = self._text("", 11, _MUTED)
+        view.setPadding(_dp(self.context, 2), _dp(self.context, 3),
+                        _dp(self.context, 2), 0)
+        view.setVisibility(View.GONE)
+        card.addView(view)
+        self.results.append(view)
+        return view
+
+    def _fill_slot(self, slot, op, payload):
+        """把一次调用的完整结果回填到结果条（主线程，超长截断防卡顿）。"""
+        def apply():
+            try:
+                ok = bool(isinstance(payload, dict) and payload.get("ok"))
+                text = "%s → %s" % (op, _dump(payload))
+                if len(text) > 1400:
+                    text = text[:1400] + " …"
+                slot.setText(text)
+                slot.setTextColor(_color(_OK if ok else _BAD))
+                slot.setVisibility(0)
+            except Exception as error:
+                _log("render result", error)
+
+        _post(apply)
 
     def _refresh_status_inline(self):
         payload = _call("status", _admin().status)
@@ -421,13 +452,13 @@ class _Page:
 
         # 状态卡
         status_card = self._section("设备所有者状态", "status() / is_authorized()，打开页面自动刷新")
-        self.status_view = self._text("查询中…", 12, _MUTED)
-        self.status_view.setPadding(0, _dp(context, 4), 0, 0)
-        status_card.addView(self.status_view)
         row = self._row(6)
         row.addView(self._button("刷新状态", self.on_status, _ACCENT, "#FFFFFF"))
         row.addView(self._button("清空日志", self.on_clear_log))
         status_card.addView(row)
+        self.status_view = self._text("查询中…", 12, _MUTED)
+        self.status_view.setPadding(0, _dp(context, 4), 0, 0)
+        status_card.addView(self.status_view)
         body.addView(status_card)
 
         # 应用冻结 / 挂起
@@ -446,6 +477,7 @@ class _Page:
         row.addView(self._button("查询冻结态", self.on_is_hidden))
         row.addView(self._button("查询挂起态", self.on_is_suspended))
         app_card.addView(row)
+        self.app_result = self._result_slot(app_card)
         body.addView(app_card)
 
         # 权限
@@ -464,6 +496,7 @@ class _Page:
         row.addView(self._button("恢复默认", self.on_reset_permission))
         row.addView(self._button("查询状态", self.on_permission_state))
         perm_card.addView(row)
+        self.perm_result = self._result_slot(perm_card)
         row = self._row(6)
         row.addView(self._button("全部授予", lambda: self.on_policy(1), _SOFT, _WARN))
         row.addView(self._button("恢复询问", lambda: self.on_policy(0)))
@@ -486,6 +519,7 @@ class _Page:
         row.addView(self._button("允许卸载", lambda: self.on_block_uninstall(False)))
         row.addView(self._button("查询阻止", self.on_is_uninstall_blocked))
         pm_card.addView(row)
+        self.pm_result = self._result_slot(pm_card)
         body.addView(pm_card)
 
         # 设备控制
@@ -532,6 +566,7 @@ class _Page:
         row.addView(self._button("查询是否允许", self.on_kiosk_check))
         row.addView(self._button("清除白名单", self.on_kiosk_clear))
         kiosk_card.addView(row)
+        self.kiosk_result = self._result_slot(kiosk_card)
         row = self._row(6)
         self.feature_input = self._input("特性位 bitmask", "0", numeric=True)
         row.addView(self.feature_input)
@@ -550,6 +585,7 @@ class _Page:
         row.addView(self._button("解除限制", lambda: self.on_restriction(False)))
         row.addView(self._button("查询全部", self.on_restrictions))
         restr_card.addView(row)
+        self.restr_result = self._result_slot(restr_card)
         body.addView(restr_card)
 
         # Settings
@@ -603,6 +639,7 @@ class _Page:
         row.addView(self._button("读取 WiFi MAC", self.on_wifi_mac))
         row.addView(self._button("请求 BugReport", self.on_bug_report))
         net_card.addView(row)
+        self.net_result = self._result_slot(net_card)
         body.addView(net_card)
 
         # 通用反射
@@ -620,6 +657,7 @@ class _Page:
         row = self._row(6)
         row.addView(self._button("调用方法", self.on_reflect))
         call_card.addView(row)
+        self.call_result = self._result_slot(call_card)
         body.addView(call_card)
 
         # 日志
@@ -697,11 +735,11 @@ class _Page:
 
     def on_is_hidden(self):
         pkg = self._value(self.pkg_input)
-        self._job("is_hidden", _admin().is_hidden, pkg)
+        self._job("is_hidden", _admin().is_hidden, pkg, slot=self.app_result)
 
     def on_is_suspended(self):
         pkg = self._value(self.pkg_input)
-        self._job("is_suspended", _admin().is_suspended, pkg)
+        self._job("is_suspended", _admin().is_suspended, pkg, slot=self.app_result)
 
     # ---------------- 权限
     def on_grant(self):
@@ -718,7 +756,8 @@ class _Page:
 
     def on_permission_state(self):
         self._job("permission_state", _admin().permission_state,
-                  self._value(self.perm_pkg_input), self._value(self.perm_input))
+                  self._value(self.perm_pkg_input), self._value(self.perm_input),
+                  slot=self.perm_result)
 
     def on_policy(self, policy):
         self._job("set_permission_policy", _admin().set_permission_policy, policy)
@@ -738,7 +777,8 @@ class _Page:
 
     def on_is_uninstall_blocked(self):
         pkg = self._value(self.pkg_input)
-        self._job("is_uninstall_blocked", _admin().is_uninstall_blocked, pkg)
+        self._job("is_uninstall_blocked", _admin().is_uninstall_blocked, pkg,
+                  slot=self.pm_result)
 
     # ---------------- 设备控制
     def on_lock(self):
@@ -769,7 +809,8 @@ class _Page:
 
     def on_kiosk_check(self):
         pkg = self._value(self.kiosk_input).split(",")[0].strip()
-        self._job("is_lock_task_permitted", _admin().is_lock_task_permitted, pkg)
+        self._job("is_lock_task_permitted", _admin().is_lock_task_permitted, pkg,
+                  slot=self.kiosk_result)
 
     def on_kiosk_clear(self):
         self._job("clear_lock_task_packages", _admin().clear_lock_task_packages)
@@ -788,7 +829,7 @@ class _Page:
         self._job("set_user_restriction", _admin().set_user_restriction, key, disabled)
 
     def on_restrictions(self):
-        self._job("user_restrictions", _admin().user_restrictions)
+        self._job("user_restrictions", _admin().user_restrictions, slot=self.restr_result)
 
     # ---------------- Settings
     def on_setting(self, kind):
@@ -827,7 +868,7 @@ class _Page:
         self._job("clear_always_on_vpn", _admin().clear_always_on_vpn)
 
     def on_wifi_mac(self):
-        self._job("wifi_mac", _admin().wifi_mac)
+        self._job("wifi_mac", _admin().wifi_mac, slot=self.net_result)
 
     def on_bug_report(self):
         self._job("request_bug_report", _admin().request_bug_report)
@@ -840,7 +881,8 @@ class _Page:
         args = [item.strip() for item in raw_args.split(",") if item.strip() != ""]
         types = [item.strip() for item in raw_types.split(",") if item.strip() != ""]
         kwargs = {"types": types} if types else {}
-        self._job("call:" + method, _admin().call, method, *args, **kwargs)
+        self._job("call:" + method, _admin().call, method, *args,
+                  slot=self.call_result, **kwargs)
 
     def dispose(self):
         self._closed = True

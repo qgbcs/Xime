@@ -225,6 +225,7 @@ EVENTS = (
     "user_switched",
     "brightness_changed",
     "volume_changed",
+    "volume_key",
     "light_changed",
     "proximity_changed",
     "pressure_changed",

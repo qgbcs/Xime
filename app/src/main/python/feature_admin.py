@@ -559,6 +559,58 @@ def _guess_type(value):
     return "str"
 
 
+# ---------------------------------------------------------------- 组织名（通知栏“此设备归 XXX 所有”）
+
+_org_setters = {}
+
+
+def _org_setters_map():
+    """setOrganizationName / setDeviceOwnerOrganizationName 都是 @hide，只能反射拿。
+
+    设备固件通常只保留前者（后者在部分版本被裁掉），两个都找，谁存在用谁。
+    """
+    global _org_setters
+    if not _org_setters:
+        from java import jclass
+
+        cls = jclass("java.lang.Class").forName("android.app.admin.DevicePolicyManager")
+        for method in cls.getDeclaredMethods():
+            name = str(method.getName())
+            if name in ("setDeviceOwnerOrganizationName", "setOrganizationName"):
+                method.setAccessible(True)
+                _org_setters[name] = method
+    return _org_setters
+
+
+def organization_name(return_json=True, **kw):
+    """当前组织名；None 表示系统默认（通知栏显示“此设备归贵单位所有”）。"""
+    rj = _rj(return_json, kw)
+    try:
+        return _out({"ok": True, "op": "organization_name",
+                     "name": _dpm().getDeviceOwnerOrganizationName() or None}, rj)
+    except Exception as exc:
+        return _out({"ok": False, "op": "organization_name", "error": _fmt(exc)}, rj)
+
+
+def set_organization_name(name=None, return_json=True, **kw):
+    """改通知栏“此设备归 <name> 所有”；name 传 None/空串恢复系统默认“贵单位”。"""
+    rj = _rj(return_json, kw)
+
+    def fn(dpm):
+        text = None if name is None or str(name).strip() == "" else str(name)
+        previous = dpm.getDeviceOwnerOrganizationName() or None
+        setters = _org_setters_map()
+        if "setDeviceOwnerOrganizationName" in setters:
+            setters["setDeviceOwnerOrganizationName"].invoke(dpm, text)
+        elif "setOrganizationName" in setters:
+            setters["setOrganizationName"].invoke(dpm, _admin(), text)
+        else:
+            raise RuntimeError("DevicePolicyManager 没有可用的组织名 setter")
+        return {"name": dpm.getDeviceOwnerOrganizationName() or None, "previous": previous}
+
+    return _run("set_organization_name", "owner", fn, rj)
+
+
 # ---------------------------------------------------------------- 能力清单
 
 def capabilities(return_json=True, **kw):

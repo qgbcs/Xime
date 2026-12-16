@@ -1,6 +1,7 @@
 package com.kingzcheung.xime.service
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.graphics.Bitmap
@@ -10,8 +11,11 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.kingzcheung.xime.task.SystemEventMonitor
+import com.kingzcheung.xime.util.FileLogger
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -37,6 +41,8 @@ class XimeAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        // 系统重新绑定后 XML 里不带按键过滤 flag，按当前订阅重新补上。
+        applyKeyFilterForSubscription()
     }
 
     /**
@@ -56,6 +62,21 @@ class XimeAccessibilityService : AccessibilityService() {
         lastEventClass = event.className?.toString().orEmpty()
         lastEventAtMs.set(now)
         lastEventWindowId.set(event.windowId)
+    }
+
+    /**
+     * 音量键：只有 Python 侧订阅 volume_key 时 flag 才会被打开，未订阅时系统
+     * 根本不回调这里。永远返回 false，不消费按键，音量调节行为不变。
+     */
+    override fun onKeyEvent(event: KeyEvent): Boolean {
+        if (!SystemEventMonitor.hasSubscriber(SystemEventMonitor.EVENT_VOLUME_KEY)) return false
+        val keyCode = event.keyCode
+        if (keyCode != KeyEvent.KEYCODE_VOLUME_UP && keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) return false
+        SystemEventMonitor.notifyVolumeKey(
+            keyCode, event.action, event.eventTime, event.repeatCount,
+            event.deviceId, event.scanCode, event.metaState,
+        )
+        return false
     }
 
     override fun onInterrupt() = Unit
@@ -106,6 +127,12 @@ class XimeAccessibilityService : AccessibilityService() {
         private const val DEFAULT_SWIPE_MS = 300L
         private const val DEFAULT_DRAG_HOLD_MS = 600L
         private const val CALLBACK_EXTRA_MS = 1500L
+
+        private const val TAG = "XimeAccessibility"
+
+        /** 当前是否已向系统请求按键过滤；只在订阅变化时切换。 */
+        @Volatile
+        private var keyFilterRequested = false
 
         @JvmStatic
         fun isConnected(): Boolean = instance != null
@@ -400,6 +427,43 @@ class XimeAccessibilityService : AccessibilityService() {
                 eventsUntilMs = 0L
             }
             return true
+        }
+
+        /**
+         * 按 Python 订阅集合开/关按键过滤：没有 volume_key 订阅时撤销
+         * FLAG_REQUEST_FILTER_KEY_EVENTS，系统不会把任何按键回调进本进程。
+         */
+        @JvmStatic
+        fun syncKeyFilter() {
+            val svc = instance ?: return
+            val wanted = SystemEventMonitor.hasSubscriber(SystemEventMonitor.EVENT_VOLUME_KEY)
+            if (wanted == keyFilterRequested) return
+            keyFilterRequested = wanted
+            mainHandler.post { if (instance === svc) applyKeyFilter(svc, wanted) }
+        }
+
+        private fun applyKeyFilterForSubscription() {
+            val svc = instance ?: return
+            val wanted = SystemEventMonitor.hasSubscriber(SystemEventMonitor.EVENT_VOLUME_KEY)
+            keyFilterRequested = wanted
+            applyKeyFilter(svc, wanted)
+        }
+
+        private fun applyKeyFilter(service: AccessibilityService, enabled: Boolean) {
+            try {
+                val info = service.serviceInfo ?: return
+                val flags = if (enabled) {
+                    info.flags or AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
+                } else {
+                    info.flags and AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS.inv()
+                }
+                if (flags == info.flags) return
+                info.flags = flags
+                service.setServiceInfo(info)
+                FileLogger.i(TAG, "按键过滤${if (enabled) "开启" else "关闭"}")
+            } catch (t: Throwable) {
+                FileLogger.w(TAG, "按键过滤切换失败: ${t.javaClass.simpleName}")
+            }
         }
 
         /** 读取事件版本号与最近事件；监听关闭时 version 保持不变。 */

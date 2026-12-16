@@ -32,6 +32,7 @@ import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
 import android.view.Display
 import com.chaquo.python.Python
+import com.kingzcheung.xime.service.XimeAccessibilityService
 import com.kingzcheung.xime.util.FileLogger
 import org.json.JSONArray
 import org.json.JSONObject
@@ -62,6 +63,9 @@ object SystemEventMonitor {
 
     /** 通话状态事件名：响铃/接听/挂断；方向由状态序列推导（来电先响铃，去电直接 offhook）。 */
     private const val CALL_EVENT = "call_state_changed"
+
+    /** 音量键事件名：Android 没有按键广播，由辅助功能按键过滤产生。 */
+    const val EVENT_VOLUME_KEY = "volume_key"
 
     private val lock = Any()
     private val log = ArrayDeque<String>()
@@ -122,6 +126,13 @@ object SystemEventMonitor {
             LocationEventMonitor.syncRegisteredEvents(set)
         } catch (t: Throwable) {
             FileLogger.w(TAG, "转发 GPS 事件订阅失败: ${t.javaClass.simpleName}")
+        }
+        // 按键过滤按订阅动态开关：没有 volume_key 订阅时撤销 flag，系统不再把
+        // 任何按键回调进本进程（真正零开销）。失败只降级。
+        try {
+            XimeAccessibilityService.syncKeyFilter()
+        } catch (t: Throwable) {
+            FileLogger.w(TAG, "同步按键过滤失败: ${t.javaClass.simpleName}")
         }
     }
 
@@ -711,6 +722,47 @@ object SystemEventMonitor {
             o.put("error", t.javaClass.simpleName)
         }
         return o
+    }
+
+    /**
+     * 音量键（辅助功能按键过滤回调，主线程）：只做订阅判断与 O(1) 入队，
+     * payload 构造与 Python 投递都在事件线程上完成。
+     */
+    @JvmStatic
+    fun notifyVolumeKey(
+        keyCode: Int,
+        action: Int,
+        eventTime: Long,
+        repeatCount: Int,
+        deviceId: Int,
+        scanCode: Int,
+        metaState: Int,
+    ) {
+        if (!started || !registered.contains(EVENT_VOLUME_KEY)) return
+        val key = if (keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP) "volume_up" else "volume_down"
+        val actionName = if (action == android.view.KeyEvent.ACTION_DOWN) "down" else "up"
+        try {
+            handler.post {
+                try {
+                    append(
+                        EVENT_VOLUME_KEY,
+                        JSONObject()
+                            .put("ts", System.currentTimeMillis())
+                            .put("key", key)
+                            .put("action", actionName)
+                            .put("repeat", repeatCount)
+                            .put("event_ms", eventTime)
+                            .put("device_id", deviceId)
+                            .put("scan_code", scanCode)
+                            .put("meta_state", metaState),
+                    )
+                } catch (t: Throwable) {
+                    FileLogger.w(TAG, "volume_key 构造失败: ${t.javaClass.simpleName}")
+                }
+            }
+        } catch (t: Throwable) {
+            FileLogger.w(TAG, "volume_key 投递失败: ${t.javaClass.simpleName}")
+        }
     }
 
     /** 写环形缓冲；仅当 Python 侧有启用的事件任务订阅了该事件时才投递。 */
