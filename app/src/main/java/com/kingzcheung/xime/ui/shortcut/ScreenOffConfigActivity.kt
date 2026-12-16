@@ -4,11 +4,13 @@ import android.app.Activity
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.graphics.Typeface
 import android.text.InputType
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.chaquo.python.Python
@@ -27,6 +29,7 @@ class ScreenOffConfigActivity : Activity() {
     private lateinit var topicInput: EditText
     private lateinit var status: TextView
     private lateinit var autoButton: Button
+    private lateinit var codeView: TextView
 
     private fun py() = Python.getInstance().getModule("feature_shortcut")
 
@@ -72,6 +75,19 @@ class ScreenOffConfigActivity : Activity() {
             textSize = 13f
             setPadding(0, dp(8), 0, dp(8))
         }
+        val codeLabel = TextView(this).apply {
+            text = "执行代码"
+            textSize = 14f
+            setPadding(0, dp(12), 0, dp(4))
+        }
+        codeView = TextView(this).apply {
+            text = callCode()
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setBackgroundColor(0xFFF1F3F4.toInt())
+        }
         autoButton = Button(this).apply { text = "自动获取 IP" }
         val saveButton = Button(this).apply { text = "保存" }
         val testButton = Button(this).apply { text = "测试连接" }
@@ -89,7 +105,9 @@ class ScreenOffConfigActivity : Activity() {
         root.addView(ipInput)
         root.addView(buttonRow)
         root.addView(status)
-        setContentView(root)
+        root.addView(codeLabel)
+        root.addView(codeView)
+        setContentView(ScrollView(this).apply { addView(root) })
 
         saveButton.setOnClickListener { saveIp() }
         autoButton.setOnClickListener { autoDetectIp() }
@@ -106,6 +124,14 @@ class ScreenOffConfigActivity : Activity() {
     } catch (error: Throwable) {
         android.util.Log.e("xime-screen-off", "$method failed", error)
         ""
+    }
+
+    /** 取 Python 侧真实执行的代码原文，展示在设置页底部。 */
+    private fun callCode(): String = try {
+        py().callAttr("code_preview").toString()
+    } catch (error: Throwable) {
+        android.util.Log.e("xime-screen-off", "code_preview failed", error)
+        "code_preview 不可用：" + (error.message ?: error.javaClass.simpleName)
     }
 
     private fun saveIp() {

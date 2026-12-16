@@ -163,6 +163,47 @@ def _record(result, detail=""):
         pass
 
 
+def _record_torch(result):
+    try:
+        from java import jclass
+        controller = jclass("com.kingzcheung.xime.util.RpcUiController")
+        controller.setState("screen_off.torch", json.dumps(result, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+def turn_off_torch(appctx):
+    """关闭本机摄像头闪光灯（手电筒）。
+
+    用 CameraManager.setTorchMode(id, False) 逐颗关闭：
+    - 只处理 FLASH_INFO_AVAILABLE 的摄像头，其余跳过；
+    - 单颗失败只记录，不影响其他摄像头；
+    - 任何异常都降级返回，绝不阻塞关屏主流程。
+    """
+    result = {"ok": False, "cameras": {}}
+    try:
+        from android.content import Context
+        from android.hardware.camera2 import CameraCharacteristics
+
+        manager = appctx.getSystemService(Context.CAMERA_SERVICE)
+        if manager is None:
+            result["error"] = "camera_manager_unavailable"
+            return result
+        for cam_id in list(manager.getCameraIdList()):
+            try:
+                chars = manager.getCameraCharacteristics(cam_id)
+                if not chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE):
+                    continue
+                manager.setTorchMode(cam_id, False)
+                result["cameras"][str(cam_id)] = "off"
+            except Exception as error:
+                result["cameras"][str(cam_id)] = "%s: %s" % (type(error).__name__, error)
+        result["ok"] = True
+    except Exception as error:
+        result["error"] = "%s: %s" % (type(error).__name__, error)
+    return result
+
+
 def _url(host, path):
     return "http://%s:%d%s" % (host, DEFAULT_PORT, path)
 
@@ -174,24 +215,25 @@ def _http_get(host, path, timeout=6):
 
 
 def run_screen_off(appctx):
-    """桌面图标点击入口：后台发一次关屏 HTTP 请求，立即返回。"""
+    """桌面图标点击入口：先无阻塞发关屏 HTTP（不关心结果），再熄灭本机闪光灯。"""
     host = get_ip(appctx)
     if not host:
         _toast(appctx, "请先长按“关屏”图标设置 IP")
         return "no_ip"
     threading.Thread(target=_screen_off_worker, args=(appctx, host),
                      daemon=True).start()
+    torch = turn_off_torch(appctx)
+    _record_torch(torch)
     return "started"
 
 
 def _screen_off_worker(appctx, host):
+    """后台发一次关屏 HTTP：不等待、不关心成功，只留痕供排查。"""
     try:
         status, body = _http_get(host, SCREEN_OFF_PATH)
         _record("ok", "%s %s" % (status, body))
-        _toast(appctx, "已发送关屏指令")
     except Exception as error:
         _record("error", error)
-        _toast(appctx, "关屏失败：%s" % error)
 
 
 def _server():
@@ -388,3 +430,91 @@ def set_client_private_key(value):
         return "ok"
     except Exception as error:
         return "error: %s: %s" % (type(error).__name__, error)
+
+
+# Chaquopy 打进 APK 的只有 .pyc，inspect.getsource 读不到源码；
+# 这里保留等价原文兜底：site-packages 热更新存在时仍优先用真实源码。
+_WORKER_SNIPPET = '''def _screen_off_worker(appctx, host):
+    """后台发一次关屏 HTTP：不等待、不关心成功，只留痕供排查。"""
+    try:
+        status, body = _http_get(host, SCREEN_OFF_PATH)
+        _record("ok", "%s %s" % (status, body))
+    except Exception as error:
+        _record("error", error)
+'''
+
+_URL_SNIPPET = '''def _url(host, path):
+    return "http://%s:%d%s" % (host, DEFAULT_PORT, path)
+'''
+
+_HTTP_SNIPPET = '''def _http_get(host, path, timeout=6):
+    with urllib.request.urlopen(_url(host, path), timeout=timeout) as response:
+        body = response.read(300).decode("utf-8", "replace")
+        return int(response.status), body
+'''
+
+_TORCH_SNIPPET = '''def turn_off_torch(appctx):
+    """关闭本机摄像头闪光灯（手电筒）。"""
+    result = {"ok": False, "cameras": {}}
+    try:
+        from android.content import Context
+        from android.hardware.camera2 import CameraCharacteristics
+
+        manager = appctx.getSystemService(Context.CAMERA_SERVICE)
+        if manager is None:
+            result["error"] = "camera_manager_unavailable"
+            return result
+        for cam_id in list(manager.getCameraIdList()):
+            try:
+                chars = manager.getCameraCharacteristics(cam_id)
+                if not chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE):
+                    continue
+                manager.setTorchMode(cam_id, False)
+                result["cameras"][str(cam_id)] = "off"
+            except Exception as error:
+                result["cameras"][str(cam_id)] = "%s: %s" % (type(error).__name__, error)
+        result["ok"] = True
+    except Exception as error:
+        result["error"] = "%s: %s" % (type(error).__name__, error)
+    return result
+'''
+
+_SNIPPETS = {
+    "_screen_off_worker": _WORKER_SNIPPET,
+    "_url": _URL_SNIPPET,
+    "_http_get": _HTTP_SNIPPET,
+    "turn_off_torch": _TORCH_SNIPPET,
+}
+
+
+def _src_of(func):
+    """优先取运行中函数的源码；APK 内只有 .pyc 时回退到内置原文。"""
+    import inspect
+
+    try:
+        return inspect.getsource(func).rstrip()
+    except Exception:
+        name = getattr(func, "__name__", str(func))
+        return _SNIPPETS.get(name, "# 源码不可读（%s）" % name).rstrip()
+
+
+def code_preview():
+    """图标点击时真正执行的代码原文，供设置页原样展示。"""
+    parts = [
+        "# ① 无阻塞发送关屏 HTTP（不等待、不关心成功）",
+        "threading.Thread(target=_screen_off_worker, args=(appctx, host),",
+        "                 daemon=True).start()",
+        "",
+        _src_of(_screen_off_worker),
+        "",
+        "SCREEN_OFF_PATH = %r" % SCREEN_OFF_PATH,
+        'url = "http://%s:%d%s" % (host, ' + str(DEFAULT_PORT) + ', SCREEN_OFF_PATH)',
+        "",
+        _src_of(_url),
+        "",
+        _src_of(_http_get),
+        "",
+        "# ② 熄灭本机摄像头闪光灯",
+        _src_of(turn_off_torch),
+    ]
+    return "\n".join(parts)

@@ -563,6 +563,39 @@
                 android:resource="@xml/shortcuts_screen_off" />
         </activity-alias>
 
+        <!-- 应用列表入口：a空调 / a报时。别名只负责在抽屉里多一个图标，
+             点击行为与原来的桌面快捷方式保持一致；图标继承应用图标。 -->
+        <activity
+            android:name=".ui.shortcut.MideaEntryActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <activity-alias
+            android:name=".ui.shortcut.MideaAlias"
+            android:exported="true"
+            android:icon="@drawable/ic_shortcut_midea"
+            android:label="@string/midea_label"
+            android:targetActivity=".ui.shortcut.MideaEntryActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".ui.shortcut.TimeToastAlias"
+            android:exported="true"
+            android:icon="@drawable/ic_shortcut_time"
+            android:label="@string/time_toast_label"
+            android:targetActivity=".ui.shortcut.ShortcutToastActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
         <!-- 设备管理员/设备所有者组件（默认未激活）：
              只有执行 `adb shell dpm set-device-owner <包名>/.admin.XimeAdminReceiver`
              后才会生效。未激活时系统不会绑定它，APK 安装/升级/使用与普通安装一致。 -->

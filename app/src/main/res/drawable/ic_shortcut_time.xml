@@ -1,0 +1,16 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 报时：表盘 + 指针 -->
+    <path
+        android:fillColor="#F29900"
+        android:pathData="M12,2.5 A9.5,9.5 0 1 0 12,21.5 A9.5,9.5 0 1 0 12,2.5 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M11.1,6.4 L12.9,6.4 L12.9,12 L11.1,12 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M12,11.1 L16.2,11.1 L16.2,12.9 L12,12.9 Z" />
+</vector>

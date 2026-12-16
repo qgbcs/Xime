@@ -1104,6 +1104,103 @@ object RpcUiController {
         }
     }
 
+    /**
+     * RPC：给已固定到桌面的 xime 快捷方式统一加前缀（默认 a），
+     * 例如 关屏 -> a关屏、空调 -> a空调、报时 -> a报时。
+     * 用 updateShortcuts 原地改标签，桌面位置与点击行为不变；单个失败只记录。
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun renameShortcuts(prefix: String = "a"): String {
+        val appContext = context ?: return errorResult("controller_not_initialized")
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O) {
+            return errorResult("shortcut_requires_android_8")
+        }
+        val manager = appContext.getSystemService(ShortcutManager::class.java)
+            ?: return errorResult("shortcut_manager_unavailable")
+        val updated = JSONArray()
+        val skipped = JSONArray()
+        val failed = JSONArray()
+        val payload = ArrayList<ShortcutInfo>()
+        for (info in manager.getShortcuts(ShortcutManager.FLAG_MATCH_PINNED)) {
+            val id = info.id
+            val base = when {
+                id.startsWith("xime_screen_off_") -> "关屏"
+                id.startsWith("xime_midea_") -> "空调"
+                id.startsWith("xime_time_toast_") -> "报时"
+                else -> continue
+            }
+            val label = prefix + base
+            if (info.shortLabel?.toString() == label) {
+                skipped.put(JSONObject().put("id", id).put("label", label))
+                continue
+            }
+            try {
+                payload.add(buildRenamedShortcut(appContext, id, label))
+            } catch (error: Exception) {
+                failed.put(JSONObject().put("id", id)
+                    .put("error", error.message ?: error.javaClass.simpleName))
+            }
+        }
+        if (payload.isNotEmpty()) {
+            try {
+                val ok = manager.updateShortcuts(payload)
+                for (item in payload) {
+                    val row = JSONObject().put("id", item.id).put("label", item.shortLabel)
+                    if (ok) updated.put(row) else failed.put(row)
+                }
+            } catch (error: Exception) {
+                for (item in payload) {
+                    failed.put(JSONObject().put("id", item.id)
+                        .put("error", error.message ?: error.javaClass.simpleName))
+                }
+            }
+        }
+        return JSONObject()
+            .put("ok", failed.length() == 0)
+            .put("updated", updated)
+            .put("skipped", skipped)
+            .put("failed", failed)
+            .toString()
+    }
+
+    /** 按快捷方式 id 前缀重建一份同 id、换标签的 ShortcutInfo（intent/图标与原创建逻辑一致）。 */
+    private fun buildRenamedShortcut(appContext: Context, id: String, label: String): ShortcutInfo {
+        val builder = ShortcutInfo.Builder(appContext, id)
+            .setShortLabel(label)
+            .setLongLabel(label)
+        when {
+            id.startsWith("xime_screen_off_") -> builder
+                .setIntent(Intent(appContext, com.kingzcheung.xime.ui.shortcut.ScreenOffActivity::class.java).apply {
+                    action = Intent.ACTION_VIEW
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                })
+                .setIcon(Icon.createWithResource(appContext.packageName, com.kingzcheung.xime.R.drawable.ic_screen_off))
+            id.startsWith("xime_time_toast_") -> builder
+                .setIntent(Intent(appContext, com.kingzcheung.xime.ui.shortcut.ShortcutToastActivity::class.java).apply {
+                    action = Intent.ACTION_VIEW
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                })
+                .setIcon(Icon.createWithBitmap(buildClockIcon()))
+            else -> {
+                val module = "feature_midea"
+                builder.setExtras(android.os.PersistableBundle().apply {
+                    putString(FeedbackActivity.EXTRA_MODULE, module)
+                })
+                builder.setIntent(Intent(appContext, FeedbackActivity::class.java).apply {
+                    action = Intent.ACTION_VIEW
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    putExtra(FeedbackActivity.EXTRA_MODULE, module)
+                })
+                val appIcon = appContext.applicationInfo.icon
+                if (appIcon != 0) {
+                    builder.setIcon(Icon.createWithResource(appContext.packageName, appIcon))
+                }
+            }
+        }
+        return builder.build()
+    }
+
     /** 默认图标：蓝色表盘（未指定自定义图标时使用）。 */
     private fun buildClockIcon(): Bitmap {
         val size = 192
