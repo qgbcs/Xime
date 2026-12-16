@@ -537,7 +537,7 @@
             android:excludeFromRecents="true"
             android:exported="true"
             android:noHistory="true"
-            android:taskAffinity="${applicationId}.shortcut"
+            android:taskAffinity="${applicationId}.shortcut_action"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <!-- 关屏：普通点击执行；长按应用图标走 App Shortcuts 菜单。
