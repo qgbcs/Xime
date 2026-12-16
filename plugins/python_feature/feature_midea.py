@@ -930,6 +930,35 @@ def build_query_frame(order, sound=0):
     return bytes(frame)
 
 
+def build_screen_toggle(order=1, buzzer_on=True):
+    """屏显（整机 LED 显示）切换帧，36 字节。
+
+    来源：美居插件 ac22040057 反编译 lua 的 jsonToData 里 KEY_SCREEN_DISPLAY 分支：
+    body 固定 [41 C1 00 FF 02 FF 02 02 ... random crc]，蜂鸣关时第二字节改 0x81。
+    帧内容与“开/关”无关（设备只认“切换”），所以要确定当前状态只能回读 0xC0 的
+    body[14] 高 3 位（0x07 = 熄屏，其余 = 亮屏）。
+    """
+    body = bytearray(25)
+    body[0] = 0x41
+    body[1] = 0xC1 if buzzer_on else 0x81
+    body[3] = 0xFF
+    body[4] = 0x02
+    body[5] = 0xFF
+    body[6] = 0x02
+    body[7] = 0x02
+    body[23] = int(order or 1) & 0xFF
+    body[24] = _crc8854(body, 23)
+    frame = bytearray(36)
+    frame[0] = 0xAA
+    frame[1] = 35
+    frame[2] = 0xAC
+    frame[8] = 0
+    frame[9] = 3
+    frame[10:35] = body
+    frame[35] = _make_sum(frame[1:], 34)
+    return bytes(frame)
+
+
 def parse_status_frame(frame):
     """解析 0xC0 状态回包（对应 Go 的 ParseStatusFrame）。"""
     if not frame or frame[0] != 0xAA:
@@ -1783,6 +1812,7 @@ class Engine:
             "power_save": False,
             "against_cool": False,
             "buzzer": True,
+            "screen": None,
             "props": {},
         }
 
@@ -2149,6 +2179,7 @@ class Engine:
                 "natural_wind": bool(status.get("natural_wind")),
                 "power_save": bool(status.get("power_save")),
                 "against_cool": bool(status.get("against_cool")),
+                "screen": int(status.get("screen") or 0),
                 "error": None,
             })
         self._publish()
@@ -2674,23 +2705,28 @@ class _Page:
 
         设备角度变了、或刚点过查询（force）时才写，避免后台状态刷新把用户
         正在拖动的位置拽回去。
+
+        回读值不在 5 档里（最常见是 0：摆风中或从未设过固定角度）时，右侧照实
+        显示原值、滑动条位置保持不动。以前用 snap_angle 把 0 吸附成 1 档，看上去
+        像“摆风开着 / 停摆之后变成 1 档”，属于错误显示。
         """
         cur = angle.get("cur")
         if cur is None:
             return
+        cur = int(cur)
         seen = getattr(self, "_angle_seen", None)
         if seen is None:
             seen = self._angle_seen = {}
-        changed = seen.get(key) != int(cur)
-        seen[key] = int(cur)
+        changed = seen.get(key) != cur
+        seen[key] = cur
         if not force and not changed:
             return
         bar = self.angle_ud_bar if key == "ud" else self.angle_lr_bar
         view = self.angle_ud_value if key == "ud" else self.angle_lr_value
         try:
-            step = snap_angle(cur)
-            bar.setProgress(ANGLE_STEPS.index(step))
-            view.setText(str(step))
+            view.setText(str(cur))
+            if cur in ANGLE_STEPS:
+                bar.setProgress(ANGLE_STEPS.index(cur))
         except Exception as error:
             _log("angle sync", error)
 
@@ -2973,14 +3009,22 @@ class _Page:
                 if angle.get("up") is not None and angle.get("down") is not None:
                     angle_parts.append("%s 范围 %s/%s" % (key.upper(), angle.get("up"), angle.get("down")))
                 if angle.get("cur") is not None:
-                    angle_parts.append("%s 当前 %s" % (key.upper(), angle.get("cur")))
+                    current = int(angle.get("cur"))
+                    swinging = bool(state.get("up_down") if key == "ud" else state.get("left_right"))
+                    if swinging:
+                        # 摆风中设备会把固定角度归零（或保留上次固定值），都不是真实摆角
+                        note = "自动摆风"
+                    elif current == 0:
+                        # 停掉摆风后设备把固定角度归零，不回报导风板实际停在哪
+                        note = "未设定固定角度"
+                    elif current not in ANGLE_STEPS:
+                        note = "非标准档位"
+                    else:
+                        note = ""
+                    angle_parts.append("%s 当前 %s%s" % (
+                        key.upper(), current, "（%s）" % note if note else ""))
                     self._sync_angle_bar(key, angle, force_sync)
             hint = " · ".join(angle_parts) if angle_parts else "未获取到角度回包（点查询角度）"
-            swinging = [name for name, on in (("上下", state.get("up_down")),
-                                              ("左右", state.get("left_right"))) if on]
-            if swinging:
-                # 摆风态下设备会把 wind_swing_*_angle 归零，回读 0 属于正常，避免误判查询无效
-                hint += "（%s摆风中，固定角度由设备归零，回读 0 属正常）" % "、".join(swinging)
             self.angle_view.setText(hint)
             timing = state.get("timing") or {}
             kind = timing.get("kind") or ""
@@ -3386,9 +3430,23 @@ def build_view(context):
 
 
 def release_page(context=None):
-    page = _ACTIVE.pop("page", None)
-    if page is not None:
-        page.dispose()
+    """FeedbackActivity.onDestroy 回调：只释放自己那个页面。
+
+    热更新后旧 Activity 的 onDestroy 会晚于新页面 build_view 到达，
+    无条件 pop 会把新页面的注册项删掉（RPC 侧误判“页面未打开”），
+    所以先比对 context，不是自己的页面就不动。
+    """
+    page = _ACTIVE.get("page")
+    if page is None:
+        return
+    if context is not None:
+        try:
+            if page.context is not context and not bool(context.equals(page.context)):
+                return
+        except Exception:
+            return
+    _ACTIVE.pop("page", None)
+    page.dispose()
 
 
 def close_page():
@@ -3595,6 +3653,37 @@ def query_angle(wait=8.0):
             if angle.get("up") is not None or angle.get("cur") is not None:
                 return _rpc({"ok": True, "state": snapshot})
     return _rpc({"ok": False, "error": "等待角度回包超时", "state": _ENGINE.snapshot()})
+
+
+def screen_led(wait=12.0):
+    """RPC：切换空调屏显（LED）开关。
+
+    协议只提供“切换”指令（0x41 C1 …，见 ac.build_screen_toggle），没有绝对值写入，
+    所以发一帧后立刻查询一次 0xC0，用回读的 screen 值（0x07 = 熄屏，其余 = 亮屏）判断结果。
+    """
+    snapshot = _ENGINE.snapshot()
+    if snapshot.get("connection") != "connected":
+        return _rpc({"ok": False, "error": "未连接设备", "state": snapshot})
+    before = snapshot.get("screen")
+    try:
+        payload = build_screen_toggle(_ENGINE._next_order(), bool(snapshot.get("buzzer", True)))
+    except Exception as error:
+        return _rpc({"ok": False, "error": "%s: %s" % (type(error).__name__, error)})
+    if not _ENGINE.send_raw(payload):
+        return _rpc({"ok": False, "error": "写入失败（链路不可用）", "state": _ENGINE.snapshot()})
+    time.sleep(0.5)
+    _ENGINE.request(None, "查询屏显")
+    deadline = time.time() + float(wait or 12.0)
+    while time.time() < deadline:
+        time.sleep(0.3)
+        snap = _ENGINE.snapshot()
+        logs = snap.get("logs") or []
+        if logs and ("操作完成" in logs[-1] or "错误" in logs[-1]):
+            value = snap.get("screen")
+            return _rpc({"ok": value is not None, "before": before, "screen": value,
+                         "screen_on": None if value is None else int(value) != 7, "state": snap})
+    return _rpc({"ok": False, "error": "等待回包超时",
+                 "screen": _ENGINE.snapshot().get("screen"), "state": _ENGINE.snapshot()})
 
 
 

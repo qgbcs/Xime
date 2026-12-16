@@ -452,6 +452,35 @@ def build_query_frame(order, sound=0):
     return bytes(frame)
 
 
+def build_screen_toggle(order=1, buzzer_on=True):
+    """屏显（整机 LED 显示）切换帧，36 字节。
+
+    来源：美居插件 ac22040057 反编译 lua 的 jsonToData 里 KEY_SCREEN_DISPLAY 分支：
+    body 固定 [41 C1 00 FF 02 FF 02 02 ... random crc]，蜂鸣关时第二字节改 0x81。
+    帧内容与“开/关”无关（设备只认“切换”），所以要确定当前状态只能回读 0xC0 的
+    body[14] 高 3 位（0x07 = 熄屏，其余 = 亮屏）。
+    """
+    body = bytearray(25)
+    body[0] = 0x41
+    body[1] = 0xC1 if buzzer_on else 0x81
+    body[3] = 0xFF
+    body[4] = 0x02
+    body[5] = 0xFF
+    body[6] = 0x02
+    body[7] = 0x02
+    body[23] = int(order or 1) & 0xFF
+    body[24] = _crc8854(body, 23)
+    frame = bytearray(36)
+    frame[0] = 0xAA
+    frame[1] = 35
+    frame[2] = 0xAC
+    frame[8] = 0
+    frame[9] = 3
+    frame[10:35] = body
+    frame[35] = _make_sum(frame[1:], 34)
+    return bytes(frame)
+
+
 def parse_status_frame(frame):
     """解析 0xC0 状态回包（对应 Go 的 ParseStatusFrame）。"""
     if not frame or frame[0] != 0xAA:

@@ -65,6 +65,7 @@ class Engine:
             "power_save": False,
             "against_cool": False,
             "buzzer": True,
+            "screen": None,
             "props": {},
         }
 
@@ -432,6 +433,7 @@ class Engine:
                 "natural_wind": bool(status.get("natural_wind")),
                 "power_save": bool(status.get("power_save")),
                 "against_cool": bool(status.get("against_cool")),
+                "screen": int(status.get("screen") or 0),
                 "error": None,
             })
         self._publish()

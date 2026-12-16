@@ -1,5 +1,5 @@
 # @pkg 模块：对外入口：build_view / RPC 接口
-from .ac import FEATURE_LABELS, FRAME_FEATURES, MODE_BY_NAME, PROP_FEATURES, WIND_BY_NAME, build_angle_payload, build_prop_payload, snap_angle  # @pkg
+from .ac import FEATURE_LABELS, FRAME_FEATURES, MODE_BY_NAME, PROP_FEATURES, WIND_BY_NAME, build_angle_payload, build_prop_payload, build_screen_toggle, snap_angle  # @pkg
 from .auto import _auto_connect, _config_path, _load_auto, _refresh_page, _save_auto, _start_scan  # @pkg
 from .base import _ACTIVE, _log, _post, json, threading, time  # @pkg
 from .page import _Page, _install_back_handler  # @pkg
@@ -23,9 +23,23 @@ def build_view(context):
 
 
 def release_page(context=None):
-    page = _ACTIVE.pop("page", None)
-    if page is not None:
-        page.dispose()
+    """FeedbackActivity.onDestroy 回调：只释放自己那个页面。
+
+    热更新后旧 Activity 的 onDestroy 会晚于新页面 build_view 到达，
+    无条件 pop 会把新页面的注册项删掉（RPC 侧误判“页面未打开”），
+    所以先比对 context，不是自己的页面就不动。
+    """
+    page = _ACTIVE.get("page")
+    if page is None:
+        return
+    if context is not None:
+        try:
+            if page.context is not context and not bool(context.equals(page.context)):
+                return
+        except Exception:
+            return
+    _ACTIVE.pop("page", None)
+    page.dispose()
 
 
 def close_page():
@@ -232,6 +246,37 @@ def query_angle(wait=8.0):
             if angle.get("up") is not None or angle.get("cur") is not None:
                 return _rpc({"ok": True, "state": snapshot})
     return _rpc({"ok": False, "error": "等待角度回包超时", "state": _ENGINE.snapshot()})
+
+
+def screen_led(wait=12.0):
+    """RPC：切换空调屏显（LED）开关。
+
+    协议只提供“切换”指令（0x41 C1 …，见 ac.build_screen_toggle），没有绝对值写入，
+    所以发一帧后立刻查询一次 0xC0，用回读的 screen 值（0x07 = 熄屏，其余 = 亮屏）判断结果。
+    """
+    snapshot = _ENGINE.snapshot()
+    if snapshot.get("connection") != "connected":
+        return _rpc({"ok": False, "error": "未连接设备", "state": snapshot})
+    before = snapshot.get("screen")
+    try:
+        payload = build_screen_toggle(_ENGINE._next_order(), bool(snapshot.get("buzzer", True)))
+    except Exception as error:
+        return _rpc({"ok": False, "error": "%s: %s" % (type(error).__name__, error)})
+    if not _ENGINE.send_raw(payload):
+        return _rpc({"ok": False, "error": "写入失败（链路不可用）", "state": _ENGINE.snapshot()})
+    time.sleep(0.5)
+    _ENGINE.request(None, "查询屏显")
+    deadline = time.time() + float(wait or 12.0)
+    while time.time() < deadline:
+        time.sleep(0.3)
+        snap = _ENGINE.snapshot()
+        logs = snap.get("logs") or []
+        if logs and ("操作完成" in logs[-1] or "错误" in logs[-1]):
+            value = snap.get("screen")
+            return _rpc({"ok": value is not None, "before": before, "screen": value,
+                         "screen_on": None if value is None else int(value) != 7, "state": snap})
+    return _rpc({"ok": False, "error": "等待回包超时",
+                 "screen": _ENGINE.snapshot().get("screen"), "state": _ENGINE.snapshot()})
 
 
 

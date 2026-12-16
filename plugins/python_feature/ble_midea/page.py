@@ -137,23 +137,28 @@ class _Page:
 
         设备角度变了、或刚点过查询（force）时才写，避免后台状态刷新把用户
         正在拖动的位置拽回去。
+
+        回读值不在 5 档里（最常见是 0：摆风中或从未设过固定角度）时，右侧照实
+        显示原值、滑动条位置保持不动。以前用 snap_angle 把 0 吸附成 1 档，看上去
+        像“摆风开着 / 停摆之后变成 1 档”，属于错误显示。
         """
         cur = angle.get("cur")
         if cur is None:
             return
+        cur = int(cur)
         seen = getattr(self, "_angle_seen", None)
         if seen is None:
             seen = self._angle_seen = {}
-        changed = seen.get(key) != int(cur)
-        seen[key] = int(cur)
+        changed = seen.get(key) != cur
+        seen[key] = cur
         if not force and not changed:
             return
         bar = self.angle_ud_bar if key == "ud" else self.angle_lr_bar
         view = self.angle_ud_value if key == "ud" else self.angle_lr_value
         try:
-            step = snap_angle(cur)
-            bar.setProgress(ANGLE_STEPS.index(step))
-            view.setText(str(step))
+            view.setText(str(cur))
+            if cur in ANGLE_STEPS:
+                bar.setProgress(ANGLE_STEPS.index(cur))
         except Exception as error:
             _log("angle sync", error)
 
@@ -437,14 +442,22 @@ class _Page:
                 if angle.get("up") is not None and angle.get("down") is not None:
                     angle_parts.append("%s 范围 %s/%s" % (key.upper(), angle.get("up"), angle.get("down")))
                 if angle.get("cur") is not None:
-                    angle_parts.append("%s 当前 %s" % (key.upper(), angle.get("cur")))
+                    current = int(angle.get("cur"))
+                    swinging = bool(state.get("up_down") if key == "ud" else state.get("left_right"))
+                    if swinging:
+                        # 摆风中设备会把固定角度归零（或保留上次固定值），都不是真实摆角
+                        note = "自动摆风"
+                    elif current == 0:
+                        # 停掉摆风后设备把固定角度归零，不回报导风板实际停在哪
+                        note = "未设定固定角度"
+                    elif current not in ANGLE_STEPS:
+                        note = "非标准档位"
+                    else:
+                        note = ""
+                    angle_parts.append("%s 当前 %s%s" % (
+                        key.upper(), current, "（%s）" % note if note else ""))
                     self._sync_angle_bar(key, angle, force_sync)
             hint = " · ".join(angle_parts) if angle_parts else "未获取到角度回包（点查询角度）"
-            swinging = [name for name, on in (("上下", state.get("up_down")),
-                                              ("左右", state.get("left_right"))) if on]
-            if swinging:
-                # 摆风态下设备会把 wind_swing_*_angle 归零，回读 0 属于正常，避免误判查询无效
-                hint += "（%s摆风中，固定角度由设备归零，回读 0 属正常）" % "、".join(swinging)
             self.angle_view.setText(hint)
             timing = state.get("timing") or {}
             kind = timing.get("kind") or ""
