@@ -969,6 +969,7 @@ class _Page:
         box.setOrientation(LinearLayout.VERTICAL)
         box.setPadding(_dp(context, 10), _dp(context, 6), _dp(context, 10), _dp(context, 12))
         scroll.addView(box)
+
         # 唯一置顶悬浮的一行：总数 + 当前显示数 + 最近一次操作反馈
         from android.text import TextUtils as _TextUtils
         self.pin_view = self._text("正在读取应用列表…", 11, _MUTED, True)
@@ -1036,13 +1037,13 @@ class _Page:
         self._paint_scope()
         self._paint_sort()
 
+        self.rows_rendered = 0
         self.apps_list = LinearLayout(context)
         self.apps_list.setOrientation(LinearLayout.VERTICAL)
         self.apps_list.setLayoutParams(LinearLayout.LayoutParams(-1, -2))
         box.addView(self.apps_list)
 
         # 分页：只有滚动到底才追加下一页，避免一次建 300 行把主线程卡死
-        self.rows_rendered = 0
         self.footer = self._wide_button("加载更多", self._append_page)
         box.addView(self.footer)
         self.apps_scroll = scroll
