@@ -272,28 +272,45 @@ def _shared_state(server):
         state = getattr(net, "_xime_shared_rpc", None)
         if state is not None:
             return state
-        original = net.message_callback
-        state = {"original": original, "pending": {}, "reply_topics": set()}
+        # chained=True：拦截层挂在命名 handler 链首（multi_mqtt 新接口），
+        # 回包帧返回 True 终止传播，PTY/SOCKS5/UI 后装只增不减，不会像
+        # "包裹 message_callback"那样把本拦截层挤出调用链；
+        # chained=False：老版本 manager 没有命名链，退回包裹链尾的旧行为。
+        state = {"original": None, "pending": {}, "reply_topics": set(),
+                 "chained": False}
 
         def _dispatch(topic, data, rx_broker):
+            # 回包 topic 上的帧只做 RPC 匹配，绝不转给 server.handle_message：
+            # 否则无 code 帧会被当成请求再回一包到同一 topic，自己收回又再
+            # 回包，形成 1:1 自激环，几分钟就把分发队列(10000)顶满。
             if topic in state["reply_topics"]:
-                if not isinstance(data, dict):
-                    return
-                req_id = data.get("req_id")
-                base = req_id.split("|", 1)[0] if isinstance(req_id, str) else req_id
-                with _SHARED_LOCK:
-                    pending = state["pending"].get(base)
-                if pending is not None and "code" not in data:
-                    pending["response"] = dict(data)
-                    pending["event"].set()
-                return
-            if state["original"] is not None:
+                if isinstance(data, dict):
+                    req_id = data.get("req_id")
+                    base = (req_id.split("|", 1)[0]
+                            if isinstance(req_id, str) else req_id)
+                    with _SHARED_LOCK:
+                        pending = state["pending"].get(base)
+                    if pending is not None and "code" not in data:
+                        pending["response"] = dict(data)
+                        pending["event"].set()
+                # 命名链里必须显式消费；老链尾返回 None 保持原语义。
+                return True if state["chained"] else None
+            original = state["original"]
+            if original is not None:
                 try:
-                    state["original"](topic, data, rx_broker)
+                    original(topic, data, rx_broker)
                 except Exception as error:
                     _log("handle_message", error)
+            return None
 
-        net.set_on_message(_dispatch)
+        add_handler = getattr(net, "add_message_handler", None)
+        if callable(add_handler):
+            # 命名前插：同名重复注册=原位替换，幂等且不排挤任何先装者。
+            add_handler("xime_shared_rpc", _dispatch, front=True)
+            state["chained"] = True
+        else:
+            state["original"] = net.message_callback
+            net.set_on_message(_dispatch)
         net._xime_shared_rpc = state
         return state
 

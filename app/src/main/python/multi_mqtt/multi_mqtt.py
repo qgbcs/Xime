@@ -106,7 +106,7 @@ BROKER_LIST = [
     ("mqtt.tyckr.io", 1883),                    # RTT: 436.0 ms | 建连:  596.2 ms (Tyckr)
     ("public-mqtt-broker.bevywise.com", 1883),  # RTT: 451.3 ms | 建连:  575.9 ms (Bevywise)
     ("demo.tbmq.io", 1883, ["demo", ""]),       # ThingsBoard TBMQ可以，下面4个全部不能用
-    ('public.runmqtt.com', 1883, ['ajbkvbp/device', 'kDrjvEmhsEyKvvJs']),# mqtt.pro https://runmqtt.com/zh-Hans/public-broker
+    ('public.runmqtt.com', 1883, ['ajbkvbp/device', 'RbnOqflnHBbDwvOv']),# mqtt.pro https://runmqtt.com/zh-Hans/public-broker
     ("mqtt.flespi.io", 1883,[b'\xe6\x97\xa6\xa7\xf9\xf5\x84\xa2\x94\x95\xc2\xa7\x84\xc8\xe6\x96\xf9\x99\xa6\x95\xe5\xe9\x84\xa8\xa2\xd3\xa6\xe5\x89\x88\xe5\x81\xa2\xc3\xd8\x87\x85\x85\xf3\x84\xf9\x82\xf8\xf0\xd1\x82\x89\x91\x93\xe5\xd1\xd7\x95\xe8\xc2\xf7\xd7\xe7\xe6\x85\xd6\x82\x97\xf5'.decode('cp500'), ""]),#github q5  Flespi，将 YOUR_FLESPI_TOKEN 替换为注册后获取的 Token[reference:2]
     # ("public.mqtt.pro", 1883, ["ajbkvbp/demo", "OCDWjjOSlSexcWRG"]),        # MQTT.pro 公共沙箱，凭据定期轮换[reference:1]
     # ("io.adafruit.com", 1883, ["nagecubic","aio_"+"EiZX7901W4K4INtv13RSH6jqkEKl"]),        # Adafruit IO，需注册获取 #改成"aio_"+" 不能直接push error: GH013: Repository rule violations found for refs/heads/master.  GITHUB PUSH PROTECTION
@@ -1042,6 +1042,18 @@ class MultiMQTTManager:
             dedup_ttl = max(dedup_ttl, self.timestamp_window + 30.0)
         self.dedup_cache = TTLCache(ttl_seconds=dedup_ttl, max_size=50000)
         self.message_callback = None
+        # [handler 链] 命名消息处理器：按注册顺序串行调用，返回 True 表示
+        # "本帧已被消费"，链上后续处理器（含链尾 message_callback）不再执行。
+        # 隧道/UI 等外挂功能一律用 front=True 前插 + 返回 True 消费自己的
+        # topic，绝不再"包裹 message_callback"——包裹式安装会让后装者把先装者
+        # （如快捷短语的回包监听）挤出调用链，历史自激/递归故障都源于此。
+        self._msg_handlers = OrderedDict()
+        self._msg_handlers_lock = threading.Lock()
+        # 队列满丢帧统计（边缘可观测性：任何异常都不得影响收包线程）
+        self._msg_drop_lock = threading.Lock()
+        self._msg_drop_pending = {}    # topic -> 本周期待聚合的丢弃数
+        self._msg_drop_last_log = {}   # topic -> 上次告警时刻
+        self.msg_drop_stats = {}       # topic -> 累计丢弃数
         self.subscribed_topics = set()
         self._stop_event = threading.Event()
         self._msg_err_log_state = {}
@@ -1054,8 +1066,64 @@ class MultiMQTTManager:
         self._periodic_interval = 60.0
 
     def set_on_message(self, callback):
-        """设置上层回调，签名: fn(topic, data_dict, rx_broker)"""
+        """设置链尾回调，签名: fn(topic, data_dict, rx_broker)
+
+        兼容入口：等价于"链尾"处理器。新代码请用 add_message_handler——
+        它可以前插，也可以返回 True 消费本帧以终止传播。
+        """
         self.message_callback = callback
+
+    def add_message_handler(self, name, fn, front=False):
+        """注册命名消息处理器 fn(topic, data, rx_broker) -> 是否已消费。
+
+        - 同名重复注册=原位替换（幂等：重复握手不会重复挂链）；
+        - front=True 插到链首（后来者更靠前），否则追加到链尾；
+        - fn 返回 True 表示本帧已被消费，链上后续处理器与链尾
+          message_callback 都不再收到该帧；
+        - 单个 handler 抛异常只记日志，不影响其他 handler 与主流程。
+        """
+        with self._msg_handlers_lock:
+            if name in self._msg_handlers:
+                self._msg_handlers[name] = fn     # 原位替换，保持既有顺序
+                return
+            if front:
+                items = list(self._msg_handlers.items())
+                self._msg_handlers.clear()
+                self._msg_handlers[name] = fn
+                self._msg_handlers.update(items)
+            else:
+                self._msg_handlers[name] = fn
+
+    def remove_message_handler(self, name):
+        """摘除命名处理器；返回是否真的摘掉了。"""
+        with self._msg_handlers_lock:
+            return self._msg_handlers.pop(name, None) is not None
+
+    def has_message_handler(self, name):
+        """是否已注册该名字的处理器。"""
+        with self._msg_handlers_lock:
+            return name in self._msg_handlers
+
+    def _dispatch_to_handlers(self, topic, data, host):
+        """按注册顺序派发给命名 handler，最后落到链尾 message_callback。
+
+        某个 handler 返回 True 即视为已消费并终止传播；handler 异常只记日志，
+        不打断其他 handler，也不影响分发线程。
+        """
+        with self._msg_handlers_lock:
+            handlers = list(self._msg_handlers.values())
+        for handler in handlers:
+            try:
+                if handler(topic, data, host) is True:
+                    return
+            except Exception:
+                logger.exception("消息处理器执行失败: %s topic=%s",
+                                 getattr(handler, "__name__", handler), topic)
+        if self.message_callback:
+            try:
+                self.message_callback(topic, data, host)
+            except Exception:
+                logger.exception("消息分发回调执行失败 [%s] topic=%s", host, topic)
 
     def set_periodic_task(self, fn, interval=60.0):
         """注册/清除周期任务 fn(now)，在 _dispatch_loop 中每隔 interval 秒执行一次。
@@ -1884,16 +1952,40 @@ class MultiMQTTManager:
                                 ),
                             }
             
-            if self.message_callback:
+            if self.message_callback or self._msg_handlers:
                 try:
                     self._msg_queue.put_nowait((msg.topic, data, host))
                 except queue.Full:
-                    logger.warning(
-                        "⚠️ [%s] 消息分发队列已满(%d)，丢弃消息 topic=%s",
-                        host, self.MSG_QUEUE_MAXSIZE, msg.topic,
-                    )
+                    self._note_msg_drop(msg.topic)
         except Exception as e:
             self._log_msg_error(host, e)
+
+    def _note_msg_drop(self, topic):
+        """分发队列满：按 topic 每秒聚合一条 WARNING，累计数进 msg_drop_stats。
+
+        纯边缘可观测性——队列满时按 topic 聚合，避免同一 topic 的自激把日志
+        刷爆；任何异常都吞掉，绝不影响收包线程与主流程。
+        """
+        try:
+            now = time.time()
+            with self._msg_drop_lock:
+                self.msg_drop_stats[topic] = self.msg_drop_stats.get(topic, 0) + 1
+                self._msg_drop_pending[topic] = (
+                    self._msg_drop_pending.get(topic, 0) + 1)
+                last = self._msg_drop_last_log.get(topic, 0.0)
+                if now - last < 1.0:
+                    return
+                dropped = self._msg_drop_pending.pop(topic, 0)
+                total = self.msg_drop_stats.get(topic, 0)
+                self._msg_drop_last_log[topic] = now
+            logger.warning(
+                "⚠️ 消息分发队列已满(%d)，%s内丢弃 %d 条 topic=%s（累计 %d；"
+                "该 topic 若由本机自己发布，说明存在自激环）",
+                self.MSG_QUEUE_MAXSIZE,
+                ("1s" if not last else "%.0fs" % (now - last)),
+                dropped, topic, total)
+        except Exception:
+            pass
 
     def _dispatch_loop(self):
         """
@@ -1956,11 +2048,7 @@ class MultiMQTTManager:
                 topic, data, host = item
                 if topic == PERIODIC_WAKEUP_TOPIC:
                     continue   # 唤醒哨兵：仅打断阻塞，不分发
-                try:
-                    if self.message_callback:
-                        self.message_callback(topic, data, host)
-                except Exception:
-                    logger.exception("消息分发回调执行失败 [%s] topic=%s", host, topic)
+                self._dispatch_to_handlers(topic, data, host)
 
             except queue.Empty:
                 pass

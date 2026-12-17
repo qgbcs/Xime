@@ -426,6 +426,12 @@ class MQTTServer:
                 request_topic = _resolve_request_topic()
         self.request_topic = request_topic
         self.reply_topic = reply_topic
+        # [防自激] 计数：本进程一旦（客户端侧或其他外挂功能）订阅了
+        # reply_topic，回包帧就会回流到本回调。这里只累计+限流日志，绝不回包。
+        self._reply_echo_lock = threading.Lock()
+        self.reply_echo_count = 0
+        self.reply_echo_dropped = 0
+        self._reply_echo_last_log = 0.0
         self._net_options = {}
 
         # 公钥解析统一由 MultiMQTTManager 内部完成（含 OpenSSH -> PEM 转换）。
@@ -757,6 +763,29 @@ class MQTTServer:
                 "⚠️ 回包发布 0 成功（全部 broker 不可达或换网未就绪）: "
                 "reply=%s req_id=%s", reply_topic, payload.get("req_id"))
 
+    def _note_reply_echo(self, topic, dropped=False):
+        """回包 topic 上回流的帧：累计+每秒最多一条 WARNING，绝不回包。
+
+        纯诊断记账（边缘功能），任何异常都吞掉，不影响主流程。
+        """
+        try:
+            now = time.time()
+            with self._reply_echo_lock:
+                self.reply_echo_count += 1
+                if dropped:
+                    self.reply_echo_dropped += 1
+                if now - self._reply_echo_last_log < 1.0:
+                    return
+                self._reply_echo_last_log = now
+                total = self.reply_echo_count
+            logger.warning(
+                "⚠️ 忽略回包 topic 上的帧（不回包，防自激）：topic=%s "
+                "已累计 %d 条。本进程订阅了 reply_topic=%s，若非客户端侧等"
+                "回包所需，请退订或改用设备独立 reply_topic。",
+                topic, total, self.reply_topic)
+        except Exception:
+            pass
+
     # ------------------------------------------------------------------
     # 消息处理：运行在 MultiMQTTManager 的 "MQTTMsgDispatch" 后台线程中。
     # 注意：
@@ -773,6 +802,16 @@ class MQTTServer:
                     topic,
                     type(data),
                 )
+                return
+
+            # [防自激护栏] 回包 topic 上的帧一律不是请求。
+            # 典型场景：手机端"快捷短语"等功能让本进程（客户端侧）订阅了
+            # reply_topic 等回包，回包帧经同一回调回流；若无条件按请求处理，
+            # 无 code 帧会再回一包到同一 topic → 自己收回 → 再回包，1:1 自
+            # 激环，几分钟就把分发队列(10000)顶满、全网 broker 刷满噪声。
+            # 这里只计数+限流日志：不回包、不影响 request_topic 主流程。
+            if topic == self.reply_topic and topic != self.request_topic:
+                self._note_reply_echo(topic)
                 return
 
             req_id = data.get("req_id")
@@ -821,6 +860,12 @@ class MQTTServer:
             logger.info(f"⚡req_id={req_id} 首发:{rx_broker},code={bool(code)},verify={verify_enabled}"    )
 
             if code is None:
+                # 只在"能指回别的 topic 的真实请求"时才回包：没有 req_id，
+                # 或请求声明的回包 topic 就是收到本帧的 topic，说明这帧来自
+                # 回包链路本身，回包只会把噪声放大成风暴——只计数。
+                if not req_id or reply_topic == topic:
+                    self._note_reply_echo(topic, dropped=True)
+                    return
                 response_data = {
                     "req_id": req_id,
                     "r": None,
