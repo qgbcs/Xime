@@ -12,6 +12,7 @@
 桌面图标由 RpcUiController.createActionShortcut 固定，目标函数是 shortcut_open()。
 """
 import json
+import os
 import threading
 import time
 
@@ -22,6 +23,12 @@ _ACTIVE = {}
 _MAIN_HANDLER = [None]
 _COLOR_CACHE = {}
 _DENSITY = {}
+_ICON_CACHE = {}
+_ICON_QUEUE = []
+_ICON_LOCK = threading.Lock()
+_ICON_WORKER = [None]
+_PREFS_NAME = "xime_dpm"
+_VIEW_STATE = {"page": "main"}
 
 _PAGE_BG = "#F7F8FA"
 _BAR_BG = "#FFFFFF"
@@ -88,6 +95,101 @@ def _note(op, args, ok, detail=""):
     if len(_LOG) > _LOG_LIMIT:
         del _LOG[:len(_LOG) - _LOG_LIMIT]
     return entry
+
+
+def _prefs(context):
+    from android.content import Context
+    return context.getSharedPreferences(_PREFS_NAME, Context.MODE_PRIVATE)
+
+
+def _show_icons(context):
+    """是否在应用列表显示原始图标（持久化开关，读失败按显示处理）。"""
+    try:
+        return bool(_prefs(context).getBoolean("show_icons", True))
+    except Exception as error:
+        _log("prefs read", error)
+        return True
+
+
+def _set_show_icons(context, value):
+    try:
+        _prefs(context).edit().putBoolean("show_icons", bool(value)).apply()
+        return True
+    except Exception as error:
+        _log("prefs write", error)
+        return False
+
+
+def _fmt_size(size):
+    try:
+        size = float(size)
+    except Exception:
+        return "?"
+    if size >= 1048576:
+        return "%.1fMB" % (size / 1048576.0)
+    if size >= 1024:
+        return "%.0fKB" % (size / 1024.0)
+    return "%dB" % int(size)
+
+
+def _fmt_time(ms):
+    try:
+        if not ms:
+            return "-"
+        return time.strftime("%Y-%m-%d", time.localtime(float(ms) / 1000.0))
+    except Exception:
+        return "-"
+
+
+def _drawable_to_bitmap(drawable, size):
+    from android.graphics import Bitmap, Canvas
+    bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    canvas = Canvas(bitmap)
+    drawable.setBounds(0, 0, size, size)
+    drawable.draw(canvas)
+    return bitmap
+
+
+def _icon_worker_loop():
+    """单线程后台解析图标：失败只记日志，绝不抛到界面。"""
+    while True:
+        with _ICON_LOCK:
+            item = _ICON_QUEUE.pop(0) if _ICON_QUEUE else None
+        if item is None:
+            time.sleep(0.2)
+            continue
+        pkg, context, image_view = item
+        try:
+            bitmap = _ICON_CACHE.get(pkg)
+            if bitmap is None:
+                pm = context.getPackageManager()
+                info = pm.getApplicationInfo(pkg, 0)
+                bitmap = _drawable_to_bitmap(info.loadIcon(pm), _dp(context, 40))
+                _ICON_CACHE[pkg] = bitmap
+            _post(lambda b=bitmap, v=image_view: v.setImageBitmap(b))
+        except BaseException as error:
+            _note("icon:" + str(pkg), "图标解析失败", ok=False, detail=str(error)[:200])
+
+
+def _enqueue_icon(pkg, context, image_view):
+    try:
+        with _ICON_LOCK:
+            _ICON_QUEUE.append((pkg, context, image_view))
+            if _ICON_WORKER[0] is None:
+                worker = threading.Thread(target=_icon_worker_loop, name="dpm-icon", daemon=True)
+                worker.start()
+                _ICON_WORKER[0] = worker
+    except BaseException as error:
+        _log("enqueue icon", error)
+
+
+def _java_list(value):
+    """把 java.util.List 转成 Python 列表（Chaquopy 的 List 不支持 len/迭代）。"""
+    try:
+        return [value.get(index) for index in range(int(value.size()))]
+    except Exception as error:
+        _log("java list", error)
+        return []
 
 
 def _handler():
@@ -190,6 +292,56 @@ def _runnable_class():
                         _log("runnable", error)
 
         cls = _PROXIES["runnable"] = RunnableProxy
+    return cls
+
+
+def _check_class():
+    cls = _PROXIES.get("check")
+    if cls is None:
+        from android.widget import CompoundButton
+        from java import dynamic_proxy
+
+        class CheckProxy(dynamic_proxy(CompoundButton.OnCheckedChangeListener)):
+            def __init__(self, fn=None):
+                super().__init__()
+                self.fn = fn
+
+            def onCheckedChanged(self, _button, checked):
+                if self.fn is not None:
+                    try:
+                        self.fn(bool(checked))
+                    except BaseException as error:
+                        _log("check", error)
+
+        cls = _PROXIES["check"] = CheckProxy
+    return cls
+
+
+def _textwatch_class():
+    cls = _PROXIES.get("textwatch")
+    if cls is None:
+        from android.text import TextWatcher
+        from java import dynamic_proxy
+
+        class WatchProxy(dynamic_proxy(TextWatcher)):
+            def __init__(self, fn=None):
+                super().__init__()
+                self.fn = fn
+
+            def beforeTextChanged(self, _text, _start, _count, _after):
+                pass
+
+            def onTextChanged(self, _text, _start, _before, _count):
+                pass
+
+            def afterTextChanged(self, editable):
+                if self.fn is not None:
+                    try:
+                        self.fn(str(editable))
+                    except BaseException as error:
+                        _log("textwatch", error)
+
+        cls = _PROXIES["textwatch"] = WatchProxy
     return cls
 
 
@@ -343,6 +495,26 @@ class _Page:
         view.setLayoutParams(LinearLayout.LayoutParams(0, _dp(self.context, 40), weight))
         return view
 
+    def _mini_button(self, text, on_click, fill=_SOFT, fg=_INK, width=60):
+        from android.view import Gravity
+        from android.widget import LinearLayout
+        view = self._text(text, 12, fg, True)
+        view.setGravity(Gravity.CENTER)
+        view.setBackground(_rounded(self.context, fill, 8))
+        view.setOnClickListener(_click_class()(on_click))
+        view.setClickable(True)
+        params = LinearLayout.LayoutParams(_dp(self.context, width), _dp(self.context, 30))
+        params.setMargins(0, _dp(self.context, 3), 0, 0)
+        view.setLayoutParams(params)
+        return view
+
+    def _icon_slot(self):
+        from android.widget import ImageView, LinearLayout
+        view = ImageView(self.context)
+        view.setBackground(_rounded(self.context, _SOFT, 9))
+        view.setLayoutParams(LinearLayout.LayoutParams(_dp(self.context, 40), _dp(self.context, 40)))
+        return view
+
     def _value(self, view):
         try:
             return str(view.getText()).strip()
@@ -441,6 +613,7 @@ class _Page:
         scroll.addView(body)
         root.addView(scroll)
         self.body = body
+        self.home_view = scroll
 
         head_bar = self._row(0)
         head_bar.setPadding(_dp(context, 4), _dp(context, 6), _dp(context, 4), 0)
@@ -741,6 +914,389 @@ class _Page:
         pkg = self._value(self.pkg_input)
         self._job("is_suspended", _admin().is_suspended, pkg, slot=self.app_result)
 
+    # ---------------- 应用管理（二级页）
+    def on_open_apps(self):
+        self._show_apps()
+
+    def _show_main(self):
+        _VIEW_STATE["page"] = "main"
+        try:
+            self.root.removeAllViews()
+            self.root.addView(self.home_view)
+        except Exception as error:
+            _log("show main", error)
+
+    def _show_apps(self):
+        from android.widget import CheckBox, LinearLayout, ScrollView
+
+        context = self.context
+        page = LinearLayout(context)
+        page.setOrientation(LinearLayout.VERTICAL)
+        page.setBackgroundColor(_color(_PAGE_BG))
+        page.setLayoutParams(LinearLayout.LayoutParams(-1, -1))
+        self.apps_page = page
+
+        scroll = ScrollView(context)
+        scroll.setLayoutParams(LinearLayout.LayoutParams(-1, -1))
+        box = LinearLayout(context)
+        box.setOrientation(LinearLayout.VERTICAL)
+        box.setPadding(_dp(context, 10), _dp(context, 6), _dp(context, 10), _dp(context, 12))
+        scroll.addView(box)
+        page.addView(scroll)
+
+        self._apps = []
+        self.app_rows = []
+        self.app_query = ""
+        self.apps_done = 0
+        self.apps_total = 0
+        self.app_scope = getattr(self, "app_scope", "all")
+        self.sort_key = getattr(self, "sort_key", "pkg")
+        self.sort_desc = getattr(self, "sort_desc", False)
+        _VIEW_STATE["page"] = "apps"
+
+        head = self._row(2)
+        head.addView(self._mini_button("返回", self._show_main, _SOFT, _INK, 54))
+        title = self._text("应用管理", 17, _INK, True)
+        title.setPadding(_dp(context, 10), 0, 0, 0)
+        head.addView(title)
+        self.apps_count = self._text("准备中…", 11, _MUTED)
+        head.addView(self._spacer(self.apps_count))
+        head.addView(self._mini_button("刷新", self.refresh_apps, _ACCENT, "#FFFFFF", 54))
+        box.addView(head)
+
+        tools = self._row(6)
+        self.search_input = self._input("搜索名称 / 包名", "", weight=1.0)
+        self.search_input.addTextChangedListener(_textwatch_class()(self.on_search))
+        tools.addView(self.search_input)
+        self.icon_check = CheckBox(context)
+        self.icon_check.setText("原始图标")
+        self.icon_check.setTextSize(12.0)
+        self.icon_check.setTextColor(_color(_INK))
+        self.icon_check.setChecked(_show_icons(context))
+        self.icon_check.setOnCheckedChangeListener(_check_class()(self.on_toggle_icons))
+        tools.addView(self.icon_check)
+        box.addView(tools)
+
+        scope_row = self._row(6)
+        self.scope_buttons = {}
+        for key, text in (("all", "全部"), ("system", "系统"), ("user", "普通")):
+            button = self._mini_button(text, lambda k=key: self.on_scope(k), _SOFT, _INK, 62)
+            self.scope_buttons[key] = button
+            scope_row.addView(button)
+        box.addView(scope_row)
+
+        sort_row = self._row(6)
+        self.sort_buttons = {}
+        for key, text in (("label", "名字"), ("pkg", "包名"), ("size", "大小"),
+                          ("install", "装时间"), ("update", "更时间")):
+            button = self._mini_button(text, lambda k=key: self.on_sort(k), _SOFT, _INK, 56)
+            self.sort_buttons[key] = button
+            sort_row.addView(button)
+        self.dir_button = self._mini_button("↓", self.on_sort_dir, _SOFT, _INK, 30)
+        sort_row.addView(self.dir_button)
+        box.addView(sort_row)
+        self._paint_scope()
+        self._paint_sort()
+
+        self.progress_view = self._text("正在读取应用列表…", 11, _MUTED)
+        self.progress_view.setPadding(0, _dp(context, 2), 0, _dp(context, 2))
+        box.addView(self.progress_view)
+
+        self.apps_list = LinearLayout(context)
+        self.apps_list.setOrientation(LinearLayout.VERTICAL)
+        self.apps_list.setLayoutParams(LinearLayout.LayoutParams(-1, -2))
+        box.addView(self.apps_list)
+
+        self.root.removeAllViews()
+        self.root.addView(page)
+        self.refresh_apps()
+
+    def refresh_apps(self):
+        try:
+            self.progress_view.setText("正在读取应用列表…")
+            self.apps_count.setText("加载中…")
+            self.apps_list.removeAllViews()
+        except Exception as error:
+            _log("refresh label", error)
+        self._apps = []
+        self.apps_done = 0
+        self.apps_total = 0
+
+        def worker():
+            pm = self.context.getPackageManager()
+            try:
+                raw = _java_list(pm.getInstalledApplications(0))
+            except BaseException as error:
+                _note("apps", "读取应用列表失败", ok=False, detail=str(error)[:300])
+                raw = []
+            try:
+                raw.sort(key=lambda info: str(info.packageName).lower())
+            except BaseException as error:
+                _log("sort apps", error)
+            self.apps_total = len(raw)
+            _post(self._render_progress)
+            batch = []
+            for info in raw:
+                item = self._app_info(info, pm)
+                self.apps_done += 1
+                if item is not None:
+                    self._apps.append(item)
+                    batch.append(item)
+                if len(batch) >= 4:
+                    chunk = batch
+                    batch = []
+                    _post(lambda c=chunk: self._append_rows(c))
+                if self.apps_done % 20 == 0:
+                    _post(self._render_progress)
+            if batch:
+                chunk = batch
+                _post(lambda c=chunk: self._append_rows(c))
+            _post(self._apply_view)
+            _note("apps", "扫描完成 %d 个应用" % len(self._apps), ok=True)
+            _post(self.render_log)
+
+        threading.Thread(target=worker, name="dpm-apps", daemon=True).start()
+
+    def _app_info(self, info, pm):
+        pkg = "?"
+        try:
+            pkg = str(info.packageName)
+            try:
+                label = str(info.loadLabel(pm))
+            except BaseException:
+                label = pkg
+            version_name, version_code = "", 0
+            first_install, last_update = 0, 0
+            try:
+                pi = pm.getPackageInfo(pkg, 0)
+                version_name = str(pi.versionName or "")
+                version_code = int(pi.versionCode)
+                first_install = int(pi.firstInstallTime or 0)
+                last_update = int(pi.lastUpdateTime or 0)
+            except BaseException as error:
+                _note("appinfo:" + pkg, "读取版本信息失败", ok=False, detail=str(error)[:160])
+            source = str(info.sourceDir or "")
+            try:
+                size = os.path.getsize(source)
+            except Exception:
+                size = 0
+            try:
+                system = bool(info.flags & 1)
+            except Exception:
+                system = False
+            return {
+                "pkg": pkg,
+                "label": label,
+                "ver": version_name,
+                "vercode": version_code,
+                "size": size,
+                "system": system,
+                "enabled": bool(info.enabled),
+                "target": int(info.targetSdkVersion),
+                "uid": int(info.uid),
+                "apk": source,
+                "install": first_install,
+                "update": last_update,
+            }
+        except BaseException as error:
+            _note("app:" + pkg, "读取应用信息失败", ok=False, detail=str(error)[:200])
+            return None
+
+    def _render_progress(self):
+        if self._closed:
+            return
+        try:
+            if self.apps_total and self.apps_done < self.apps_total:
+                self.progress_view.setText("加载应用中 %d/%d …" % (self.apps_done, self.apps_total))
+                self.apps_count.setText("%d 个" % len(self._apps))
+            else:
+                self.progress_view.setText("共 %d 个应用" % len(self._apps))
+                self.apps_count.setText("%d 个应用" % len(self._apps))
+        except Exception as error:
+            _log("render progress", error)
+
+    def _match(self, item):
+        query = (self.app_query or "").strip().lower()
+        if query and query not in item["label"].lower() and query not in item["pkg"].lower():
+            return False
+        scope = getattr(self, "app_scope", "all")
+        if scope == "system":
+            return bool(item["system"])
+        if scope == "user":
+            return not item["system"]
+        return True
+
+    def _append_rows(self, chunk):
+        if self._closed or getattr(self, "apps_list", None) is None:
+            return
+        for item in chunk:
+            if not self._match(item):
+                continue
+            try:
+                self.apps_list.addView(self._app_row(item))
+            except BaseException as error:
+                _note("row:" + str(item.get("pkg")), "构建应用行失败", ok=False,
+                      detail=str(error)[:200])
+        self._render_progress()
+
+    def _sorted_list(self):
+        apps = [item for item in list(self._apps) if self._match(item)]
+        key = getattr(self, "sort_key", "pkg")
+        desc = bool(getattr(self, "sort_desc", False))
+        try:
+            if key == "label":
+                apps.sort(key=lambda a: a["label"].lower(), reverse=desc)
+            elif key == "pkg":
+                apps.sort(key=lambda a: a["pkg"].lower(), reverse=desc)
+            else:
+                apps.sort(key=lambda a: a.get(key, 0) or 0, reverse=desc)
+        except Exception as error:
+            _log("sort apps", error)
+        return apps
+
+    def _apply_view(self):
+        if self._closed or getattr(self, "apps_list", None) is None:
+            return
+        try:
+            self.apps_list.removeAllViews()
+            for item in self._sorted_list():
+                try:
+                    self.apps_list.addView(self._app_row(item))
+                except BaseException as error:
+                    _note("row:" + str(item.get("pkg")), "构建应用行失败", ok=False,
+                          detail=str(error)[:200])
+            self._render_progress()
+        except Exception as error:
+            _log("apply view", error)
+
+    def _rebuild_rows(self):
+        self._apply_view()
+
+    def _paint_scope(self):
+        for key, button in getattr(self, "scope_buttons", {}).items():
+            active = key == getattr(self, "app_scope", "all")
+            try:
+                button.setBackground(_rounded(self.context, _ACCENT if active else _SOFT, 8))
+                button.setTextColor(_color("#FFFFFF" if active else _INK))
+            except Exception as error:
+                _log("paint scope", error)
+
+    def _paint_sort(self):
+        key_now = getattr(self, "sort_key", "pkg")
+        for key, button in getattr(self, "sort_buttons", {}).items():
+            active = key == key_now
+            try:
+                button.setBackground(_rounded(self.context, _ACCENT if active else _SOFT, 8))
+                button.setTextColor(_color("#FFFFFF" if active else _INK))
+            except Exception as error:
+                _log("paint sort", error)
+        try:
+            self.dir_button.setText("↓" if getattr(self, "sort_desc", False) else "↑")
+        except Exception as error:
+            _log("paint dir", error)
+
+    def on_scope(self, key):
+        self.app_scope = key
+        self._paint_scope()
+        self._apply_view()
+
+    def on_sort(self, key):
+        self.sort_key = key
+        self.sort_desc = key in ("size", "install", "update")
+        self._paint_sort()
+        self._apply_view()
+
+    def on_sort_dir(self):
+        self.sort_desc = not bool(getattr(self, "sort_desc", False))
+        self._paint_sort()
+        self._apply_view()
+
+    def _app_row(self, item):
+        from android.text import TextUtils
+        from android.view import Gravity
+        from android.widget import LinearLayout
+
+        card = LinearLayout(self.context)
+        card.setOrientation(LinearLayout.HORIZONTAL)
+        card.setBackground(_rounded(self.context, _BAR_BG, 12))
+        card.setPadding(_dp(self.context, 8), _dp(self.context, 8),
+                        _dp(self.context, 8), _dp(self.context, 8))
+        params = LinearLayout.LayoutParams(-1, -2)
+        params.setMargins(0, 0, 0, _dp(self.context, 6))
+        card.setLayoutParams(params)
+
+        icon = self._icon_slot()
+        card.addView(icon)
+        if _show_icons(self.context):
+            self._load_icon(item["pkg"], icon)
+
+        info = LinearLayout(self.context)
+        info.setOrientation(LinearLayout.VERTICAL)
+        info.setPadding(_dp(self.context, 8), 0, _dp(self.context, 6), 0)
+        info.setLayoutParams(LinearLayout.LayoutParams(0, -2, 1.0))
+
+        label = item["label"] + ("（系统）" if item["system"] else "")
+        info.addView(self._text(label, 13, _INK, True))
+        info.addView(self._text(item["pkg"], 10, _MUTED))
+        info.addView(self._text("v%s(%s) · %s · target %s · %s" % (
+            item["ver"] or "?", item["vercode"], _fmt_size(item["size"]),
+            item["target"], "启用" if item["enabled"] else "已停用"), 10, _MUTED))
+        info.addView(self._text("装 %s · 更 %s · uid %s" % (
+            _fmt_time(item["install"]), _fmt_time(item["update"]), item["uid"]), 10, _MUTED))
+        apk_view = self._text("apk " + item["apk"], 9, _MUTED)
+        apk_view.setSingleLine(True)
+        apk_view.setEllipsize(TextUtils.TruncateAt.MIDDLE)
+        info.addView(apk_view)
+        card.addView(info)
+
+        actions = LinearLayout(self.context)
+        actions.setOrientation(LinearLayout.VERTICAL)
+        actions.setGravity(Gravity.CENTER_HORIZONTAL)
+        pkg = item["pkg"]
+        actions.addView(self._mini_button("启用", lambda p=pkg: self.on_app_unhide(p), _SOFT, _OK, 56))
+        actions.addView(self._mini_button("禁用", lambda p=pkg: self.on_app_hide(p), _SOFT, _WARN, 56))
+        actions.addView(self._mini_button("卸载", lambda p=pkg: self.on_app_uninstall(p), _SOFT, _BAD, 56))
+        card.addView(actions)
+        return card
+
+    def _load_icon(self, pkg, view):
+        bitmap = _ICON_CACHE.get(pkg)
+        if bitmap is not None:
+            try:
+                view.setImageBitmap(bitmap)
+            except Exception as error:
+                _log("icon cache", error)
+            return
+        _enqueue_icon(pkg, self.context, view)
+
+    def on_search(self, text):
+        self.app_query = text or ""
+        if getattr(self, "apps_list", None) is None:
+            return
+        self._rebuild_rows()
+
+    def on_toggle_icons(self, checked):
+        ok = _set_show_icons(self.context, checked)
+        _note("icons", "显示原始图标=%s" % bool(checked), ok=ok)
+        _post(self.render_log)
+        if getattr(self, "apps_list", None) is not None:
+            self._rebuild_rows()
+
+    def on_app_unhide(self, pkg):
+        self._job("启用:" + pkg, _admin().unhide, pkg)
+
+    def on_app_hide(self, pkg):
+        self._job("禁用:" + pkg, _admin().hide, pkg)
+
+    def on_app_uninstall(self, pkg):
+        def second():
+            def do():
+                self._job("卸载:" + pkg, _admin().uninstall, pkg)
+
+            _confirm(self.context, "再次确认", "真的要卸载 %s 吗？数据会一并清除。" % pkg,
+                     do, "卸载")
+
+        _confirm(self.context, "卸载应用", "即将卸载 %s，是否继续？" % pkg, second, "继续")
     # ---------------- 权限
     def on_grant(self):
         self._job("grant", _admin().grant, self._value(self.perm_pkg_input),
@@ -896,7 +1452,11 @@ def build_view(context):
     _ACTIVE.clear()
     _ACTIVE["page"] = page
     page.render_log()
-    page.on_status()
+    if _VIEW_STATE.get("page") == "apps":
+        # Activity 被系统重建（如包变更触发的配置变化）时，回到之前停留的二级页
+        page._show_apps()
+    else:
+        page.on_status()
     return page.root
 
 
@@ -926,7 +1486,8 @@ def shortcut_open(application_context, args="{}"):
 
     intent = Intent(application_context, FeedbackActivity)
     intent.setData(Uri.parse("xime://feature/feature_dpm"))
-    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+    # CLEAR_TASK：热更新后强制重建页面，否则会复用上一次的旧 View
+    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK)
     intent.putExtra("python_module", "feature_dpm")
     intent.putExtra("python_module_label", "DPM")
     application_context.startActivity(intent)

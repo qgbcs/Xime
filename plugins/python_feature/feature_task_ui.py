@@ -393,10 +393,9 @@ def _rounded(context, fill, radius_dp, stroke=None, stroke_dp=0):
 
 
 def _lp(width, height, weight=0.0):
+    """布局参数：weight 只影响主轴，次轴高度必须保留，否则子视图会被压成 0 高。"""
     from android.widget import LinearLayout
-    if weight:
-        return LinearLayout.LayoutParams(width, 0, weight)
-    return LinearLayout.LayoutParams(width, height)
+    return LinearLayout.LayoutParams(width, height, weight)
 
 
 def _confirm(context, title, message, on_ok, ok_text="确定"):
@@ -1262,7 +1261,7 @@ def release_page(context=None):
 
 
 def shortcut_open(application_context, args="{}"):
-    """桌面图标目标：后台线程拉起 FeedbackActivity 的 feature_task 页面。
+    """桌面图标目标：后台线程拉起 FeedbackActivity 的 feature_task_ui 页面。
 
     ShortcutActionActivity 调用签名是 func(applicationContext, argsJson)，没有 Activity，
     所以必须自己拼 Intent 并加 FLAG_ACTIVITY_NEW_TASK。
@@ -1272,9 +1271,9 @@ def shortcut_open(application_context, args="{}"):
     from com.kingzcheung.xime.ui.feedback import FeedbackActivity
 
     intent = Intent(application_context, FeedbackActivity)
-    intent.setData(Uri.parse("xime://feature/feature_task"))
+    intent.setData(Uri.parse("xime://feature/feature_task_ui"))
     intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
-    intent.putExtra("python_module", "feature_task")
+    intent.putExtra("python_module", "feature_task_ui")
     intent.putExtra("python_module_label", "任务")
     application_context.startActivity(intent)
     return "opened"
