@@ -29,6 +29,7 @@ _ICON_LOCK = threading.Lock()
 _ICON_WORKER = [None]
 _PREFS_NAME = "xime_dpm"
 _VIEW_STATE = {"page": "main"}
+_PAGE_SIZE = 20
 
 _PAGE_BG = "#F7F8FA"
 _BAR_BG = "#FFFFFF"
@@ -345,6 +346,28 @@ def _textwatch_class():
     return cls
 
 
+def _scroll_class():
+    cls = _PROXIES.get("scroll")
+    if cls is None:
+        from android.view import View
+        from java import dynamic_proxy
+
+        class ScrollProxy(dynamic_proxy(View.OnScrollChangeListener)):
+            def __init__(self, fn=None):
+                super().__init__()
+                self.fn = fn
+
+            def onScrollChange(self, _view, _x, y, _old_x, _old_y):
+                if self.fn is not None:
+                    try:
+                        self.fn(int(y))
+                    except BaseException as error:
+                        _log("scroll", error)
+
+        cls = _PROXIES["scroll"] = ScrollProxy
+    return cls
+
+
 # ---------------------------------------------------------------- DPM 调用
 
 def _admin():
@@ -419,7 +442,6 @@ class _Page:
     def __init__(self, context):
         self.context = context
         self._closed = False
-        self.results = []
         self._build()
 
     # ---------------- 基础控件
@@ -508,6 +530,19 @@ class _Page:
         view.setLayoutParams(params)
         return view
 
+    def _wide_button(self, text, on_click, fill=_SOFT, fg=_INK):
+        from android.view import Gravity
+        from android.widget import LinearLayout
+        view = self._text(text, 12, fg, True)
+        view.setGravity(Gravity.CENTER)
+        view.setBackground(_rounded(self.context, fill, 10))
+        view.setOnClickListener(_click_class()(on_click))
+        view.setClickable(True)
+        params = LinearLayout.LayoutParams(-1, _dp(self.context, 34))
+        params.setMargins(0, _dp(self.context, 6), 0, 0)
+        view.setLayoutParams(params)
+        return view
+
     def _icon_slot(self):
         from android.widget import ImageView, LinearLayout
         view = ImageView(self.context)
@@ -541,17 +576,14 @@ class _Page:
         threading.Thread(target=worker, name="dpm-" + op[:20], daemon=True).start()
 
     def _job(self, op, fn, *args, **opts):
-        """后台执行一次 DPM 调用；完成后刷新日志、状态卡，并回填卡片内结果条。"""
+        """后台执行一次 DPM 调用；完成后刷新日志与状态卡。"""
         refresh = bool(opts.pop("refresh_status", False))
-        slot = opts.pop("slot", None)
         extra = dict((key, value) for key, value in opts.items()
                      if value not in (None, "", [], {}))
 
         def worker():
             try:
-                payload = _call(op, fn, *args, **extra)
-                if slot is not None:
-                    self._fill_slot(slot, op, payload)
+                _call(op, fn, *args, **extra)
                 if refresh:
                     self._refresh_status_inline()
             finally:
@@ -559,33 +591,6 @@ class _Page:
                 _post(self.render_status)
 
         threading.Thread(target=worker, name="dpm-job", daemon=True).start()
-
-    def _result_slot(self, card):
-        """卡片内结果条：查询类按钮的详情紧贴按钮行下方，不用去日志卡翻。"""
-        from android.view import View
-        view = self._text("", 11, _MUTED)
-        view.setPadding(_dp(self.context, 2), _dp(self.context, 3),
-                        _dp(self.context, 2), 0)
-        view.setVisibility(View.GONE)
-        card.addView(view)
-        self.results.append(view)
-        return view
-
-    def _fill_slot(self, slot, op, payload):
-        """把一次调用的完整结果回填到结果条（主线程，超长截断防卡顿）。"""
-        def apply():
-            try:
-                ok = bool(isinstance(payload, dict) and payload.get("ok"))
-                text = "%s → %s" % (op, _dump(payload))
-                if len(text) > 1400:
-                    text = text[:1400] + " …"
-                slot.setText(text)
-                slot.setTextColor(_color(_OK if ok else _BAD))
-                slot.setVisibility(0)
-            except Exception as error:
-                _log("render result", error)
-
-        _post(apply)
 
     def _refresh_status_inline(self):
         payload = _call("status", _admin().status)
@@ -625,13 +630,13 @@ class _Page:
 
         # 状态卡
         status_card = self._section("设备所有者状态", "status() / is_authorized()，打开页面自动刷新")
+        self.status_view = self._text("查询中…", 12, _MUTED)
+        self.status_view.setPadding(0, _dp(context, 4), 0, 0)
+        status_card.addView(self.status_view)
         row = self._row(6)
         row.addView(self._button("刷新状态", self.on_status, _ACCENT, "#FFFFFF"))
         row.addView(self._button("清空日志", self.on_clear_log))
         status_card.addView(row)
-        self.status_view = self._text("查询中…", 12, _MUTED)
-        self.status_view.setPadding(0, _dp(context, 4), 0, 0)
-        status_card.addView(self.status_view)
         body.addView(status_card)
 
         # 应用冻结 / 挂起
@@ -650,8 +655,14 @@ class _Page:
         row.addView(self._button("查询冻结态", self.on_is_hidden))
         row.addView(self._button("查询挂起态", self.on_is_suspended))
         app_card.addView(row)
-        self.app_result = self._result_slot(app_card)
         body.addView(app_card)
+
+        # 应用管理二级页
+        apps_card = self._section("应用管理（二级页）", "全部应用信息 + 原始图标开关，流式加载逐个显示")
+        row = self._row(6)
+        row.addView(self._button("打开应用列表", self.on_open_apps, _ACCENT, "#FFFFFF"))
+        apps_card.addView(row)
+        body.addView(apps_card)
 
         # 权限
         perm_card = self._section("运行时权限", "grant/deny/reset 需 DO；策略会影响全设备")
@@ -669,7 +680,6 @@ class _Page:
         row.addView(self._button("恢复默认", self.on_reset_permission))
         row.addView(self._button("查询状态", self.on_permission_state))
         perm_card.addView(row)
-        self.perm_result = self._result_slot(perm_card)
         row = self._row(6)
         row.addView(self._button("全部授予", lambda: self.on_policy(1), _SOFT, _WARN))
         row.addView(self._button("恢复询问", lambda: self.on_policy(0)))
@@ -692,7 +702,6 @@ class _Page:
         row.addView(self._button("允许卸载", lambda: self.on_block_uninstall(False)))
         row.addView(self._button("查询阻止", self.on_is_uninstall_blocked))
         pm_card.addView(row)
-        self.pm_result = self._result_slot(pm_card)
         body.addView(pm_card)
 
         # 设备控制
@@ -739,7 +748,6 @@ class _Page:
         row.addView(self._button("查询是否允许", self.on_kiosk_check))
         row.addView(self._button("清除白名单", self.on_kiosk_clear))
         kiosk_card.addView(row)
-        self.kiosk_result = self._result_slot(kiosk_card)
         row = self._row(6)
         self.feature_input = self._input("特性位 bitmask", "0", numeric=True)
         row.addView(self.feature_input)
@@ -758,7 +766,6 @@ class _Page:
         row.addView(self._button("解除限制", lambda: self.on_restriction(False)))
         row.addView(self._button("查询全部", self.on_restrictions))
         restr_card.addView(row)
-        self.restr_result = self._result_slot(restr_card)
         body.addView(restr_card)
 
         # Settings
@@ -812,7 +819,6 @@ class _Page:
         row.addView(self._button("读取 WiFi MAC", self.on_wifi_mac))
         row.addView(self._button("请求 BugReport", self.on_bug_report))
         net_card.addView(row)
-        self.net_result = self._result_slot(net_card)
         body.addView(net_card)
 
         # 通用反射
@@ -830,7 +836,6 @@ class _Page:
         row = self._row(6)
         row.addView(self._button("调用方法", self.on_reflect))
         call_card.addView(row)
-        self.call_result = self._result_slot(call_card)
         body.addView(call_card)
 
         # 日志
@@ -908,11 +913,11 @@ class _Page:
 
     def on_is_hidden(self):
         pkg = self._value(self.pkg_input)
-        self._job("is_hidden", _admin().is_hidden, pkg, slot=self.app_result)
+        self._job("is_hidden", _admin().is_hidden, pkg)
 
     def on_is_suspended(self):
         pkg = self._value(self.pkg_input)
-        self._job("is_suspended", _admin().is_suspended, pkg, slot=self.app_result)
+        self._job("is_suspended", _admin().is_suspended, pkg)
 
     # ---------------- 应用管理（二级页）
     def on_open_apps(self):
@@ -1007,6 +1012,16 @@ class _Page:
         self.apps_list.setLayoutParams(LinearLayout.LayoutParams(-1, -2))
         box.addView(self.apps_list)
 
+        # 分页：只有滚动到底才追加下一页，避免一次建 300 行把主线程卡死
+        self.rows_rendered = 0
+        self.footer = self._wide_button("加载更多", self._append_page)
+        box.addView(self.footer)
+        self.apps_scroll = scroll
+        try:
+            scroll.setOnScrollChangeListener(_scroll_class()(self._on_scroll))
+        except BaseException as error:
+            _log("scroll listener", error)
+
         self.root.removeAllViews()
         self.root.addView(page)
         self.refresh_apps()
@@ -1021,6 +1036,12 @@ class _Page:
         self._apps = []
         self.apps_done = 0
         self.apps_total = 0
+        self.rows_rendered = 0
+        try:
+            self.apps_list.removeAllViews()
+            self.footer.setText("加载更多")
+        except Exception as error:
+            _log("refresh reset", error)
 
         def worker():
             pm = self.context.getPackageManager()
@@ -1127,17 +1148,22 @@ class _Page:
         return True
 
     def _append_rows(self, chunk):
+        """扫描过程中流式追加；只填满首页，剩余交给分页，保证主线程不吃满。"""
         if self._closed or getattr(self, "apps_list", None) is None:
             return
         for item in chunk:
             if not self._match(item):
                 continue
+            if self.rows_rendered >= _PAGE_SIZE:
+                break
             try:
                 self.apps_list.addView(self._app_row(item))
+                self.rows_rendered += 1
             except BaseException as error:
                 _note("row:" + str(item.get("pkg")), "构建应用行失败", ok=False,
                       detail=str(error)[:200])
         self._render_progress()
+        self._update_footer()
 
     def _sorted_list(self):
         apps = [item for item in list(self._apps) if self._match(item)]
@@ -1154,23 +1180,68 @@ class _Page:
             _log("sort apps", error)
         return apps
 
+    def _append_page(self):
+        """追加一页；每次最多 _PAGE_SIZE 行，滚动到底由 _on_scroll 自动触发。"""
+        if self._closed or getattr(self, "apps_list", None) is None:
+            return
+        try:
+            data = self._sorted_list()
+            start = self.rows_rendered
+            end = min(len(data), start + _PAGE_SIZE)
+            for item in data[start:end]:
+                try:
+                    self.apps_list.addView(self._app_row(item))
+                    self.rows_rendered += 1
+                except BaseException as error:
+                    _note("row:" + str(item.get("pkg")), "构建应用行失败", ok=False,
+                          detail=str(error)[:200])
+        except Exception as error:
+            _log("append page", error)
+        self._update_footer()
+
     def _apply_view(self):
+        """筛选/排序/扫描完成后重建首页，不重建全部行。"""
         if self._closed or getattr(self, "apps_list", None) is None:
             return
         try:
             self.apps_list.removeAllViews()
-            for item in self._sorted_list():
-                try:
-                    self.apps_list.addView(self._app_row(item))
-                except BaseException as error:
-                    _note("row:" + str(item.get("pkg")), "构建应用行失败", ok=False,
-                          detail=str(error)[:200])
-            self._render_progress()
+            self.rows_rendered = 0
         except Exception as error:
             _log("apply view", error)
+        self._append_page()
+        self._render_progress()
 
     def _rebuild_rows(self):
         self._apply_view()
+
+    def _update_footer(self):
+        try:
+            total = len(self._sorted_list())
+            if self.rows_rendered >= total:
+                self.footer.setText("已显示全部 %d 个应用" % total)
+                self.footer.setClickable(False)
+            else:
+                self.footer.setText("加载更多（%d/%d）" % (self.rows_rendered, total))
+                self.footer.setClickable(True)
+        except Exception as error:
+            _log("update footer", error)
+
+    def _on_scroll(self, y):
+        try:
+            if getattr(self, "apps_list", None) is None:
+                return
+            total = len(self._sorted_list())
+            if self.rows_rendered >= total:
+                return
+            child = self.apps_scroll.getChildAt(0)
+            if child is None:
+                return
+            viewport = self.apps_scroll.getHeight()
+            bottom = child.getMeasuredHeight() - viewport
+            if y >= bottom - 400:
+                self._append_page()
+        except BaseException as error:
+            _log("on scroll", error)
 
     def _paint_scope(self):
         for key, button in getattr(self, "scope_buttons", {}).items():
@@ -1297,6 +1368,7 @@ class _Page:
                      do, "卸载")
 
         _confirm(self.context, "卸载应用", "即将卸载 %s，是否继续？" % pkg, second, "继续")
+
     # ---------------- 权限
     def on_grant(self):
         self._job("grant", _admin().grant, self._value(self.perm_pkg_input),
@@ -1312,8 +1384,7 @@ class _Page:
 
     def on_permission_state(self):
         self._job("permission_state", _admin().permission_state,
-                  self._value(self.perm_pkg_input), self._value(self.perm_input),
-                  slot=self.perm_result)
+                  self._value(self.perm_pkg_input), self._value(self.perm_input))
 
     def on_policy(self, policy):
         self._job("set_permission_policy", _admin().set_permission_policy, policy)
@@ -1333,8 +1404,7 @@ class _Page:
 
     def on_is_uninstall_blocked(self):
         pkg = self._value(self.pkg_input)
-        self._job("is_uninstall_blocked", _admin().is_uninstall_blocked, pkg,
-                  slot=self.pm_result)
+        self._job("is_uninstall_blocked", _admin().is_uninstall_blocked, pkg)
 
     # ---------------- 设备控制
     def on_lock(self):
@@ -1365,8 +1435,7 @@ class _Page:
 
     def on_kiosk_check(self):
         pkg = self._value(self.kiosk_input).split(",")[0].strip()
-        self._job("is_lock_task_permitted", _admin().is_lock_task_permitted, pkg,
-                  slot=self.kiosk_result)
+        self._job("is_lock_task_permitted", _admin().is_lock_task_permitted, pkg)
 
     def on_kiosk_clear(self):
         self._job("clear_lock_task_packages", _admin().clear_lock_task_packages)
@@ -1385,7 +1454,7 @@ class _Page:
         self._job("set_user_restriction", _admin().set_user_restriction, key, disabled)
 
     def on_restrictions(self):
-        self._job("user_restrictions", _admin().user_restrictions, slot=self.restr_result)
+        self._job("user_restrictions", _admin().user_restrictions)
 
     # ---------------- Settings
     def on_setting(self, kind):
@@ -1424,7 +1493,7 @@ class _Page:
         self._job("clear_always_on_vpn", _admin().clear_always_on_vpn)
 
     def on_wifi_mac(self):
-        self._job("wifi_mac", _admin().wifi_mac, slot=self.net_result)
+        self._job("wifi_mac", _admin().wifi_mac)
 
     def on_bug_report(self):
         self._job("request_bug_report", _admin().request_bug_report)
@@ -1437,8 +1506,7 @@ class _Page:
         args = [item.strip() for item in raw_args.split(",") if item.strip() != ""]
         types = [item.strip() for item in raw_types.split(",") if item.strip() != ""]
         kwargs = {"types": types} if types else {}
-        self._job("call:" + method, _admin().call, method, *args,
-                  slot=self.call_result, **kwargs)
+        self._job("call:" + method, _admin().call, method, *args, **kwargs)
 
     def dispose(self):
         self._closed = True
