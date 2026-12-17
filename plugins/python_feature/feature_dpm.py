@@ -582,15 +582,39 @@ class _Page:
                      if value not in (None, "", [], {}))
 
         def worker():
+            payload = None
             try:
-                _call(op, fn, *args, **extra)
+                payload = _call(op, fn, *args, **extra)
                 if refresh:
                     self._refresh_status_inline()
             finally:
                 _post(self.render_log)
                 _post(self.render_status)
+                _post(lambda p=payload: self._show_result(op, p))
 
         threading.Thread(target=worker, name="dpm-job", daemon=True).start()
+
+    def _show_result(self, op, payload):
+        """把最近一次操作结果显示在提示行，失败同时弹 toast。"""
+        try:
+            ok = bool(isinstance(payload, dict) and payload.get("ok"))
+            if ok:
+                text = "%s：成功" % op
+            else:
+                detail = ""
+                if isinstance(payload, dict):
+                    detail = payload.get("error") or payload.get("message") or _dump(payload)
+                else:
+                    detail = str(payload)
+                text = "%s 失败：%s" % (op, detail)
+            view = getattr(self, "apps_msg", None)
+            if view is not None:
+                view.setText(text[:300])
+                view.setTextColor(_color(_OK if ok else _BAD))
+            if not ok:
+                _toast(self.context, text[:120])
+        except Exception as error:
+            _log("show result", error)
 
     def _refresh_status_inline(self):
         payload = _call("status", _admin().status)
@@ -1006,6 +1030,11 @@ class _Page:
         self.progress_view = self._text("正在读取应用列表…", 11, _MUTED)
         self.progress_view.setPadding(0, _dp(context, 2), 0, _dp(context, 2))
         box.addView(self.progress_view)
+
+        # 二级页也要能看见操作结果，否则失败时用户完全没有反馈
+        self.apps_msg = self._text("操作结果会显示在这里", 11, _MUTED)
+        self.apps_msg.setPadding(0, 0, 0, _dp(context, 2))
+        box.addView(self.apps_msg)
 
         self.apps_list = LinearLayout(context)
         self.apps_list.setOrientation(LinearLayout.VERTICAL)
