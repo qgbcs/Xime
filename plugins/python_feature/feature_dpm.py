@@ -595,22 +595,20 @@ class _Page:
         threading.Thread(target=worker, name="dpm-job", daemon=True).start()
 
     def _show_result(self, op, payload):
-        """把最近一次操作结果显示在提示行，失败同时弹 toast。"""
+        """底部日志之外，再把最近一次结果写进顶部悬浮行，并弹 toast。"""
         try:
             ok = bool(isinstance(payload, dict) and payload.get("ok"))
             if ok:
-                text = "%s：成功" % op
+                text = "%s 成功" % op
             else:
-                detail = ""
                 if isinstance(payload, dict):
                     detail = payload.get("error") or payload.get("message") or _dump(payload)
                 else:
                     detail = str(payload)
                 text = "%s 失败：%s" % (op, detail)
-            view = getattr(self, "apps_msg", None)
-            if view is not None:
-                view.setText(text[:300])
-                view.setTextColor(_color(_OK if ok else _BAD))
+            self.result_note = text[:80]
+            self.result_bad = not ok
+            self._render_progress()
             if not ok:
                 _toast(self.context, text[:120])
         except Exception as error:
@@ -971,7 +969,18 @@ class _Page:
         box.setOrientation(LinearLayout.VERTICAL)
         box.setPadding(_dp(context, 10), _dp(context, 6), _dp(context, 10), _dp(context, 12))
         scroll.addView(box)
+        # 唯一置顶悬浮的一行：总数 + 当前显示数 + 最近一次操作反馈
+        from android.text import TextUtils as _TextUtils
+        self.pin_view = self._text("正在读取应用列表…", 11, _MUTED, True)
+        self.pin_view.setSingleLine(True)
+        self.pin_view.setEllipsize(_TextUtils.TruncateAt.END)
+        self.pin_view.setBackgroundColor(_color(_BAR_BG))
+        self.pin_view.setPadding(_dp(context, 10), _dp(context, 4),
+                                 _dp(context, 10), _dp(context, 4))
+        page.addView(self.pin_view)
         page.addView(scroll)
+        self.result_note = ""
+        self.result_bad = False
 
         self._apps = []
         self.app_rows = []
@@ -1027,15 +1036,6 @@ class _Page:
         self._paint_scope()
         self._paint_sort()
 
-        self.progress_view = self._text("正在读取应用列表…", 11, _MUTED)
-        self.progress_view.setPadding(0, _dp(context, 2), 0, _dp(context, 2))
-        box.addView(self.progress_view)
-
-        # 二级页也要能看见操作结果，否则失败时用户完全没有反馈
-        self.apps_msg = self._text("操作结果会显示在这里", 11, _MUTED)
-        self.apps_msg.setPadding(0, 0, 0, _dp(context, 2))
-        box.addView(self.apps_msg)
-
         self.apps_list = LinearLayout(context)
         self.apps_list.setOrientation(LinearLayout.VERTICAL)
         self.apps_list.setLayoutParams(LinearLayout.LayoutParams(-1, -2))
@@ -1057,7 +1057,9 @@ class _Page:
 
     def refresh_apps(self):
         try:
-            self.progress_view.setText("正在读取应用列表…")
+            self.result_note = ""
+            self.result_bad = False
+            self.pin_view.setText("正在读取应用列表…")
             self.apps_count.setText("加载中…")
             self.apps_list.removeAllViews()
         except Exception as error:
@@ -1153,15 +1155,25 @@ class _Page:
             return None
 
     def _render_progress(self):
+        """刷新顶部悬浮行：总数 + 当前显示数 + 最近一次操作反馈。"""
         if self._closed:
             return
         try:
+            total = len(self._sorted_list())
+            showing = getattr(self, "rows_rendered", 0)
             if self.apps_total and self.apps_done < self.apps_total:
-                self.progress_view.setText("加载应用中 %d/%d …" % (self.apps_done, self.apps_total))
-                self.apps_count.setText("%d 个" % len(self._apps))
+                head = "共 %d 个应用，当前显示 %d 个（扫描中 %d/%d）" % (
+                    total, showing, self.apps_done, self.apps_total)
             else:
-                self.progress_view.setText("共 %d 个应用" % len(self._apps))
-                self.apps_count.setText("%d 个应用" % len(self._apps))
+                head = "共 %d 个应用，当前显示 %d 个" % (total, showing)
+            note = getattr(self, "result_note", "")
+            text = head + ("  ｜【%s】" % note if note else "")
+            self.pin_view.setText(text[:160])
+            self.pin_view.setTextColor(_color(_BAD if getattr(self, "result_bad", False) else _MUTED))
+            try:
+                self.apps_count.setText("%d 个" % total)
+            except Exception:
+                pass
         except Exception as error:
             _log("render progress", error)
 
