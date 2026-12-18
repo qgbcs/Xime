@@ -547,7 +547,7 @@ def init(files_dir):
                         catchups.append((tid, kind, missed))
                     else:
                         t["last_skip_reason"] = "missed:%d" % missed
-                _arm(tid, t)
+                _arm(tid, t, _resume_delay(t, now))
                 if kind == "interval":
                     interval_n += 1
                 elif kind == "at":
@@ -869,6 +869,31 @@ def _delay_of(t, now=None):
     return 0
 
 
+def _resume_delay(t, now=None):
+    """进程重启/重排时的剩余延迟：未到期的 interval 保留原 next_epoch。
+
+    旧逻辑对 interval 一律按“现在 + 完整周期”重排，进程每次启动都会把长周期
+    任务继续推后；例如 interval=864000（10 天）的任务，只要中途重启一次就永远
+    等不到触发（next_epoch 一直变，run_count 不涨）。这里只在 next_epoch 缺失
+    或已过期时才向前对齐到下一个周期点，保持原有相位。
+    """
+    now = _now() if now is None else now
+    if _kind(t) != "interval":
+        return _delay_of(t, now)
+    period = max(int(CONFIG["min_interval"]),
+                 int(t.get("interval", 60) or 60))
+    try:
+        nxt = float(t.get("next_epoch") or 0)
+    except (TypeError, ValueError):
+        nxt = 0.0
+    if nxt > now:
+        return max(1, int(nxt - now))
+    if nxt > 0:
+        missed = int((now - nxt) // period) + 1
+        return max(1, int(nxt + missed * period - now))
+    return period
+
+
 # ============================ WorkManager / Alarm 桥 ============================
 
 _TASK_SCHEDULER = "com.kingzcheung.xime.task.TaskScheduler"
@@ -970,8 +995,10 @@ def reschedule_all():
         for task_id, t in _STATE["tasks"].items():
             if not isinstance(t, dict) or not t.get("enabled", True):
                 continue
-            if _is_periodic(_kind(t)):
-                _arm(task_id, t)
+            kind = _kind(t)
+            if _is_periodic(kind):
+                _arm(task_id, t,
+                     _resume_delay(t) if kind == "interval" else _delay_of(t))
         _save()
     print("[task_manager] 已重排全部周期性任务")
     return {"ok": True}
@@ -2469,7 +2496,7 @@ def _retry_schedule_failures(now):
         if now - last < 30:
             continue
         t["_sched_retry_epoch"] = now
-        if _arm(tid, t):
+        if _arm(tid, t, _resume_delay(t, now)):
             _alert("schedule_recovered", f"任务 {tid} 排程已恢复", tid)
             save_soft()
         elif (int(t.get("sched_fail_count", 0) or 0) >= 3
