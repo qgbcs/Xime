@@ -65,6 +65,7 @@ import sys
 import threading
 import time
 import traceback
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 
 try:
@@ -897,6 +898,9 @@ def _resume_delay(t, now=None):
 # ============================ WorkManager / Alarm 桥 ============================
 
 _TASK_SCHEDULER = "com.kingzcheung.xime.task.TaskScheduler"
+# TaskScheduler 缺失时（被 R8 裁掉）用 AlarmManager 直排这个 Manifest 里的 Receiver。
+_TASK_ALARM_RECEIVER = "com.kingzcheung.xime.task.TaskAlarmReceiver"
+_TASK_ALARM_ACTION = "com.kingzcheung.xime.task.ALARM"
 
 
 def _schedule(task_id, delay_seconds, t=None):
@@ -910,6 +914,13 @@ def _schedule(task_id, delay_seconds, t=None):
     try:
         cls = _jclass(_TASK_SCHEDULER)
     except Exception:
+        # 部分 APK 里 TaskScheduler 被 R8 判为“仅反射使用”而裁掉，但
+        # TaskAlarmReceiver 因在 Manifest 声明而保留；此时直接用 AlarmManager
+        # 排同一个 Receiver，保住周期任务，不必重新出包。
+        if _schedule_by_alarm(task_id, delay):
+            print("[task_manager] TaskScheduler 缺失，已用 AlarmManager 直排 %s"
+                  % task_id)
+            return True
         print("[task_manager] TaskScheduler 不可用:\n" + traceback.format_exc(limit=2))
         return False
     if backend == "alarm":
@@ -936,6 +947,47 @@ def _schedule(task_id, delay_seconds, t=None):
         return False
 
 
+def _alarm_pending_intent(task_id):
+    """构造指向 TaskAlarmReceiver 的 PendingIntent（不依赖 TaskScheduler）。"""
+    from com.chaquo.python import Python
+    ctx = Python.getPlatform().getApplication()
+    Intent = _jclass("android.content.Intent")
+    PendingIntent = _jclass("android.app.PendingIntent")
+    intent = Intent(ctx, _jclass(_TASK_ALARM_RECEIVER))
+    intent.setAction(_TASK_ALARM_ACTION)
+    intent.putExtra("task_id", task_id)
+    flags = PendingIntent.FLAG_UPDATE_CURRENT
+    try:
+        flags = flags | PendingIntent.FLAG_IMMUTABLE
+    except Exception:
+        pass
+    return PendingIntent.getBroadcast(ctx,
+                                      zlib.crc32(task_id.encode("utf-8")) & 0x7FFFFFFF,
+                                      intent, flags)
+
+
+def _schedule_by_alarm(task_id, delay_seconds):
+    """AlarmManager 兜底排程：与 TaskScheduler.scheduleExact 等价。"""
+    try:
+        from com.chaquo.python import Python
+        ctx = Python.getPlatform().getApplication()
+        am = ctx.getSystemService("alarm")
+        if am is None:
+            return False
+        AlarmManager = _jclass("android.app.AlarmManager")
+        trigger_at = int(round((_now() + max(0, delay_seconds)) * 1000))
+        pi = _alarm_pending_intent(task_id)
+        try:
+            am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, trigger_at, pi)
+        except Exception:
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, trigger_at, pi)
+        return True
+    except Exception:
+        print("[task_manager] AlarmManager 兜底排程失败:\n"
+              + traceback.format_exc(limit=2))
+        return False
+
+
 def _cancel(task_id):
     if _jclass is None:
         return False
@@ -943,7 +995,14 @@ def _cancel(task_id):
     try:
         cls = _jclass(_TASK_SCHEDULER)
     except Exception:
-        return False
+        try:
+            from com.chaquo.python import Python
+            ctx = Python.getPlatform().getApplication()
+            ctx.getSystemService("alarm").cancel(_alarm_pending_intent(task_id))
+            ok = True
+        except Exception:
+            pass
+        return ok
     try:
         cls.cancel(task_id)
         ok = True
