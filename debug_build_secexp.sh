@@ -400,15 +400,16 @@ rm -f "$APK_PATH"
 
 echo
 echo "SECEXP=$SECEXP"
-echo "ICON_MODE=$ICON_MODE"
-echo "APK=$OUT_APK"
-
 # 构建后自检：输出 APK 实际生效的桌面图标资源，确认与选定模式一致
 AAPT_BIN="$(find "$ANDROID_HOME_DEFAULT/build-tools" -maxdepth 2 -type f -name aapt -print 2>/dev/null | sort -V | tail -n 1)"
 if [[ -n "$AAPT_BIN" ]]; then
     ICON_RES="$("$AAPT_BIN" dump badging "$OUT_APK" | sed -n "s/^application: .* icon='\([^']*\)'.*/\1/p" | head -n 1)"
     echo "ICON_RES=$ICON_RES"
 fi
+echo "ICON_MODE=$ICON_MODE"
+echo "APK=$OUT_APK"
+
+
 
 # 可选安装：INSTALL_APK=1 且本机有 adb 时直接覆盖安装
 if [[ "${INSTALL_APK:-0}" == "1" ]]; then

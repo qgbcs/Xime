@@ -3,7 +3,7 @@
   "python": {
     "version": "3.12.12",
     "implementation": "CPython",
-    "platform": "Linux-6.18.62-127.179.amzn2023.x86_64-x86_64-with-glibc2.41",
+    "platform": "Linux-6.18.65-133.195.amzn2023.x86_64-x86_64-with-glibc2.41",
     "abi": "cp312"
   },
   "pip": "25.0.1",
