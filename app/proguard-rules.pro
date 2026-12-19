@@ -28,3 +28,10 @@
 -processkotlinnullchecks remove
 # 跨设备剪贴板 P2P：JNI 按类名/方法名查找符号，混淆后 native 方法会失联
 -keep class com.kingzcheung.xime.p2p.P2pNative { *; }
+
+# Python(Chaquopy) 侧按类名字符串反射调用，R8 看不到引用：
+# 不 keep 会被裁成空壳/整类删除（release 包任务调度、事件监听、录音全部失效）
+-keep class com.kingzcheung.xime.task.** { *; }
+-keep class com.kingzcheung.xime.service.AsrStream { *; }
+-keep class com.kingzcheung.xime.service.MicVadService { *; }
+-keep class com.kingzcheung.xime.service.XimeAccessibilityService { *; }

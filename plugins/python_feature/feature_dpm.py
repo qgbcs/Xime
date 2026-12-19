@@ -346,6 +346,29 @@ def _textwatch_class():
     return cls
 
 
+def _key_class():
+    cls = _PROXIES.get("key")
+    if cls is None:
+        from android.view import View
+        from java import dynamic_proxy
+
+        class OnKeyProxy(dynamic_proxy(View.OnKeyListener)):
+            def __init__(self, fn=None):
+                super().__init__()
+                self.fn = fn
+
+            def onKey(self, view, key_code, event):
+                if self.fn is not None:
+                    try:
+                        return bool(self.fn(view, key_code, event))
+                    except BaseException as error:
+                        _log("key", error)
+                return False
+
+        cls = _PROXIES["key"] = OnKeyProxy
+    return cls
+
+
 def _scroll_class():
     cls = _PROXIES.get("scroll")
     if cls is None:
@@ -398,6 +421,30 @@ def _call(op, fn, *args, **kwargs):
     return payload
 
 
+def _frozen_packages(raw):
+    """已冻结（setApplicationHidden=true）的包名集合。
+
+    未授权或任何异常一律返回空集：筛选属于附加功能，失败只降级，不影响列表。
+    """
+    frozen = set()
+    try:
+        admin = _admin()
+        auth = admin.is_authorized(return_json=False)
+        if not isinstance(auth, dict) or not auth.get("owner"):
+            return frozen
+        for info in raw:
+            try:
+                pkg = str(info.packageName)
+                payload = admin.is_hidden(pkg, return_json=False)
+                if isinstance(payload, dict) and payload.get("hidden"):
+                    frozen.add(pkg)
+            except BaseException as error:
+                _log("is_hidden", error)
+    except BaseException as error:
+        _log("frozen scan", error)
+    return frozen
+
+
 # ---------------------------------------------------------------- 视图
 
 def _rounded(context, fill, radius_dp, stroke=None, stroke_dp=0):
@@ -442,6 +489,9 @@ class _Page:
     def __init__(self, context):
         self.context = context
         self._closed = False
+        self._back_stamp = 0.0
+        self._back_down = False
+        self.apps_epoch = 0
         self._build()
 
     # ---------------- 基础控件
@@ -578,6 +628,7 @@ class _Page:
     def _job(self, op, fn, *args, **opts):
         """后台执行一次 DPM 调用；完成后刷新日志与状态卡。"""
         refresh = bool(opts.pop("refresh_status", False))
+        after = opts.pop("after", None)
         extra = dict((key, value) for key, value in opts.items()
                      if value not in (None, "", [], {}))
 
@@ -591,6 +642,8 @@ class _Page:
                 _post(self.render_log)
                 _post(self.render_status)
                 _post(lambda p=payload: self._show_result(op, p))
+                if after is not None:
+                    _post(lambda p=payload: after(p))
 
         threading.Thread(target=worker, name="dpm-job", daemon=True).start()
 
@@ -941,15 +994,50 @@ class _Page:
         pkg = self._value(self.pkg_input)
         self._job("is_suspended", _admin().is_suspended, pkg)
 
+    # ---------------- 返回键
+    def _on_key(self, _view, key_code, event):
+        """返回键：二级页先回主界面；主界面把按键交还 Activity 默认退出。"""
+        from android.view import KeyEvent
+
+        if int(key_code) != int(KeyEvent.KEYCODE_BACK):
+            return False
+        if int(event.getAction()) == int(KeyEvent.ACTION_DOWN):
+            self._back_down = self.handle_back()
+            _note("back-key", "page=%s consumed=%s" % (_VIEW_STATE.get("page"), self._back_down), ok=True)
+        return bool(self._back_down)
+
+    def handle_back(self):
+        """返回上一界面：二级页回主界面；主界面返回 False 由 Activity 关页面。"""
+        now = time.time()
+        if now - self._back_stamp < 0.15:  # 按键回调与系统回调可能同时到达，去重
+            return True
+        self._back_stamp = now
+        if _VIEW_STATE.get("page") != "apps":
+            return False
+        self._show_main()
+        return True
+
+    def on_back_invoked(self):
+        """API 33+ 系统返回回调：主界面自己关页面，避免手势返回无响应。"""
+        _note("back-invoked", "page=%s" % _VIEW_STATE.get("page"), ok=True)
+        if self.handle_back():
+            return
+        try:
+            self.context.finish()
+        except Exception as error:
+            _log("back finish", error)
+
     # ---------------- 应用管理（二级页）
     def on_open_apps(self):
         self._show_apps()
 
     def _show_main(self):
         _VIEW_STATE["page"] = "main"
+        self.apps_epoch += 1  # 作废仍在跑的扫描批次，避免回到主界面后继续写旧行
         try:
             self.root.removeAllViews()
             self.root.addView(self.home_view)
+            self.root.requestFocus()
         except Exception as error:
             _log("show main", error)
 
@@ -988,10 +1076,12 @@ class _Page:
         self.app_query = ""
         self.apps_done = 0
         self.apps_total = 0
-        self.app_scope = getattr(self, "app_scope", "all")
+        self.app_scopes = list(getattr(self, "app_scopes", []) or [])
+        self.app_states = list(getattr(self, "app_states", []) or [])
         self.sort_key = getattr(self, "sort_key", "pkg")
         self.sort_desc = getattr(self, "sort_desc", False)
         _VIEW_STATE["page"] = "apps"
+        _install_back_invoked(self, context)  # 进入二级页时再注册一次，确保窗口已挂接
 
         head = self._row(2)
         head.addView(self._mini_button("返回", self._show_main, _SOFT, _INK, 54))
@@ -1006,6 +1096,10 @@ class _Page:
         tools = self._row(6)
         self.search_input = self._input("搜索名称 / 包名", "", weight=1.0)
         self.search_input.addTextChangedListener(_textwatch_class()(self.on_search))
+        listener = getattr(self, "_key_listener", None)
+        if listener is not None:
+            # 搜索框会抢焦点，它必须自己也有返回键监听
+            self.search_input.setOnKeyListener(listener)
         tools.addView(self.search_input)
         self.icon_check = CheckBox(context)
         self.icon_check.setText("原始图标")
@@ -1018,8 +1112,9 @@ class _Page:
 
         scope_row = self._row(6)
         self.scope_buttons = {}
-        for key, text in (("all", "全部"), ("system", "系统"), ("user", "普通")):
-            button = self._mini_button(text, lambda k=key: self.on_scope(k), _SOFT, _INK, 62)
+        for key, text in (("all", "全部"), ("system", "系统"), ("user", "普通"),
+                          ("disabled", "已停用"), ("frozen", "已冻结")):
+            button = self._mini_button(text, lambda k=key: self.on_filter(k), _SOFT, _INK, 56)
             self.scope_buttons[key] = button
             scope_row.addView(button)
         box.addView(scope_row)
@@ -1054,6 +1149,7 @@ class _Page:
 
         self.root.removeAllViews()
         self.root.addView(page)
+        self.root.requestFocus()
         self.refresh_apps()
 
     def refresh_apps(self):
@@ -1069,6 +1165,7 @@ class _Page:
         self.apps_done = 0
         self.apps_total = 0
         self.rows_rendered = 0
+        self.apps_epoch += 1  # 新批次号：之前未跑完的扫描不得再写列表
         try:
             self.apps_list.removeAllViews()
             self.footer.setText("加载更多")
@@ -1076,6 +1173,7 @@ class _Page:
             _log("refresh reset", error)
 
         def worker():
+            epoch = self.apps_epoch
             pm = self.context.getPackageManager()
             try:
                 raw = _java_list(pm.getInstalledApplications(0))
@@ -1087,24 +1185,30 @@ class _Page:
             except BaseException as error:
                 _log("sort apps", error)
             self.apps_total = len(raw)
+            frozen = _frozen_packages(raw)
             _post(self._render_progress)
             batch = []
             for info in raw:
+                if epoch != self.apps_epoch:
+                    return
                 item = self._app_info(info, pm)
                 self.apps_done += 1
                 if item is not None:
+                    item["frozen"] = item["pkg"] in frozen
                     self._apps.append(item)
                     batch.append(item)
                 if len(batch) >= 4:
                     chunk = batch
                     batch = []
-                    _post(lambda c=chunk: self._append_rows(c))
+                    _post(lambda c=chunk, e=epoch: self._append_rows(c, e))
                 if self.apps_done % 20 == 0:
                     _post(self._render_progress)
+            if epoch != self.apps_epoch:
+                return
             if batch:
                 chunk = batch
-                _post(lambda c=chunk: self._append_rows(c))
-            _post(self._apply_view)
+                _post(lambda c=chunk, e=epoch: self._append_rows(c, e))
+            _post(lambda e=epoch: self._apply_view(e))
             _note("apps", "扫描完成 %d 个应用" % len(self._apps), ok=True)
             _post(self.render_log)
 
@@ -1150,6 +1254,7 @@ class _Page:
                 "apk": source,
                 "install": first_install,
                 "update": last_update,
+                "frozen": False,
             }
         except BaseException as error:
             _note("app:" + pkg, "读取应用信息失败", ok=False, detail=str(error)[:200])
@@ -1182,16 +1287,23 @@ class _Page:
         query = (self.app_query or "").strip().lower()
         if query and query not in item["label"].lower() and query not in item["pkg"].lower():
             return False
-        scope = getattr(self, "app_scope", "all")
-        if scope == "system":
-            return bool(item["system"])
-        if scope == "user":
-            return not item["system"]
+        scopes = getattr(self, "app_scopes", [])
+        if "system" in scopes and not item["system"]:
+            return False
+        if "user" in scopes and item["system"]:
+            return False
+        states = getattr(self, "app_states", [])
+        if "disabled" in states and item.get("enabled", True):
+            return False
+        if "frozen" in states and not item.get("frozen"):
+            return False
         return True
 
-    def _append_rows(self, chunk):
+    def _append_rows(self, chunk, epoch=None):
         """扫描过程中流式追加；只填满首页，剩余交给分页，保证主线程不吃满。"""
         if self._closed or getattr(self, "apps_list", None) is None:
+            return
+        if epoch is not None and epoch != self.apps_epoch:
             return
         for item in chunk:
             if not self._match(item):
@@ -1241,9 +1353,11 @@ class _Page:
             _log("append page", error)
         self._update_footer()
 
-    def _apply_view(self):
+    def _apply_view(self, epoch=None):
         """筛选/排序/扫描完成后重建首页，不重建全部行。"""
         if self._closed or getattr(self, "apps_list", None) is None:
+            return
+        if epoch is not None and epoch != self.apps_epoch:
             return
         try:
             self.apps_list.removeAllViews()
@@ -1286,8 +1400,15 @@ class _Page:
             _log("on scroll", error)
 
     def _paint_scope(self):
+        scopes = getattr(self, "app_scopes", [])
+        states = getattr(self, "app_states", [])
         for key, button in getattr(self, "scope_buttons", {}).items():
-            active = key == getattr(self, "app_scope", "all")
+            if key == "all":
+                active = not scopes and not states
+            elif key in ("system", "user"):
+                active = key in scopes
+            else:
+                active = key in states
             try:
                 button.setBackground(_rounded(self.context, _ACCENT if active else _SOFT, 8))
                 button.setTextColor(_color("#FFFFFF" if active else _INK))
@@ -1308,8 +1429,25 @@ class _Page:
         except Exception as error:
             _log("paint dir", error)
 
-    def on_scope(self, key):
-        self.app_scope = key
+    def on_filter(self, key):
+        """筛选多选：全部清空范围；系统+普通等价全部；已停用/已冻结可叠加。"""
+        if key == "all":
+            self.app_scopes = []
+            self.app_states = []
+        elif key in ("system", "user"):
+            scopes = list(getattr(self, "app_scopes", []))
+            if key in scopes:
+                scopes.remove(key)
+            else:
+                scopes.append(key)
+            self.app_scopes = [] if len(scopes) >= 2 else scopes
+        else:
+            states = list(getattr(self, "app_states", []))
+            if key in states:
+                states.remove(key)
+            else:
+                states.append(key)
+            self.app_states = states
         self._paint_scope()
         self._apply_view()
 
@@ -1351,9 +1489,10 @@ class _Page:
         label = item["label"] + ("（系统）" if item["system"] else "")
         info.addView(self._text(label, 13, _INK, True))
         info.addView(self._text(item["pkg"], 10, _MUTED))
-        info.addView(self._text("v%s(%s) · %s · target %s · %s" % (
+        info.addView(self._text("v%s(%s) · %s · target %s · %s%s" % (
             item["ver"] or "?", item["vercode"], _fmt_size(item["size"]),
-            item["target"], "启用" if item["enabled"] else "已停用"), 10, _MUTED))
+            item["target"], "启用" if item["enabled"] else "已停用",
+            " · 已冻结" if item.get("frozen") else ""), 10, _MUTED))
         info.addView(self._text("装 %s · 更 %s · uid %s" % (
             _fmt_time(item["install"]), _fmt_time(item["update"]), item["uid"]), 10, _MUTED))
         apk_view = self._text("apk " + item["apk"], 9, _MUTED)
@@ -1396,10 +1535,23 @@ class _Page:
             self._rebuild_rows()
 
     def on_app_unhide(self, pkg):
-        self._job("启用:" + pkg, _admin().unhide, pkg)
+        self._job("启用:" + pkg, _admin().unhide, pkg, after=self._after_hidden)
 
     def on_app_hide(self, pkg):
-        self._job("禁用:" + pkg, _admin().hide, pkg)
+        self._job("禁用:" + pkg, _admin().hide, pkg, after=self._after_hidden)
+
+    def _after_hidden(self, payload):
+        """冻结/解冻成功后同步本地标记；「已冻结」筛选下立即重排，避免残留行。"""
+        try:
+            if not (isinstance(payload, dict) and payload.get("ok")):
+                return
+            pkg = payload.get("package")
+            for item in self._apps:
+                if item["pkg"] == pkg:
+                    item["frozen"] = bool(payload.get("hidden"))
+            self._apply_view()
+        except Exception as error:
+            _log("after hidden", error)
 
     def on_app_uninstall(self, pkg):
         def second():
@@ -1556,12 +1708,82 @@ class _Page:
 
 # ---------------------------------------------------------------- 入口
 
+def _install_back_handler(page):
+    """返回键挂到内容根视图：根视图自己持有焦点，按键先经过它（子视图有焦点时不会冒泡到父视图）。"""
+    try:
+        root = page.root
+        listener = _key_class()(page._on_key)
+        page._key_listener = listener
+        root.setFocusable(True)
+        root.setFocusableInTouchMode(True)
+        root.setOnKeyListener(listener)
+        root.requestFocus()
+    except Exception as error:
+        _log("install back handler", error)
+
+
+def _install_back_invoked(page, context):
+    """API 33+ 手势返回：注册系统 Back 回调，避免 Activity 直接 finish。"""
+    try:
+        from android.os import Build
+        if int(Build.VERSION.SDK_INT) < 33:
+            return
+        from java import dynamic_proxy, jclass
+        callback_cls = jclass("android.window.OnBackInvokedCallback")
+        dispatcher_cls = jclass("android.window.OnBackInvokedDispatcher")
+
+        class BackInvokedProxy(dynamic_proxy(callback_cls)):
+            def __init__(self, fn=None):
+                super().__init__()
+                self.fn = fn
+
+            def onBackInvoked(self):
+                if self.fn is not None:
+                    try:
+                        self.fn()
+                    except BaseException as error:
+                        _log("back invoked", error)
+
+            def onBackStarted(self, _event):
+                pass
+
+            def onBackProgressed(self, _event):
+                pass
+
+            def onBackCancelled(self):
+                pass
+
+        proxy = BackInvokedProxy(page.on_back_invoked)
+        page._back_callback = proxy
+
+        def register():
+            try:
+                dispatcher = context.getOnBackInvokedDispatcher()
+                if dispatcher is None:
+                    _note("back register", "dispatcher=None", ok=False)
+                    return
+                dispatcher.registerOnBackInvokedCallback(
+                    int(dispatcher_cls.PRIORITY_OVERLAY), proxy)
+                page._back_dispatcher = dispatcher
+                _note("back register", "priority=overlay", ok=True)
+            except BaseException as error:
+                _log("back register", error)
+
+        register()
+        _post(register)  # onCreate 期间窗口可能还未挂接，onCreate 返回后再注册一次兜底
+    except Exception as error:
+        _log("install back invoked", error)
+
+
 def build_view(context):
     """FeedbackActivity.onCreate 主线程调用：只建 View，状态查询在后台。"""
     page = _Page(context)
     _ACTIVE.clear()
     _ACTIVE["page"] = page
+    _note("build_view", "page=%s" % _VIEW_STATE.get("page"), ok=True)
     page.render_log()
+    _install_back_handler(page)
+    _install_back_invoked(page, context)
     if _VIEW_STATE.get("page") == "apps":
         # Activity 被系统重建（如包变更触发的配置变化）时，回到之前停留的二级页
         page._show_apps()
