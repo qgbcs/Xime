@@ -773,7 +773,7 @@ def command_restore(args):
             chunk_paths = [str(work / part["name"]) for part in parts]
             decomp = subprocess.Popen(decompress + chunk_paths, stdout=subprocess.PIPE)
             untar = subprocess.Popen(
-                ["tar", "-x", "-p", "-i", "-C", str(home), "-f", "-"],
+                ["tar", "-x", "-p", "-i", "--delay-directory-restore", "-C", str(home), "-f", "-"],
                 stdin=decomp.stdout,
             )
             assert decomp.stdout is not None
@@ -791,7 +791,7 @@ def command_restore(args):
                     (work / part["name"]).unlink()
             decomp = subprocess.Popen(decompress + [str(archive)], stdout=subprocess.PIPE)
             untar = subprocess.Popen(
-                ["tar", "-x", "-p", "-C", str(home), "-f", "-"],
+                ["tar", "-x", "-p", "--delay-directory-restore", "-C", str(home), "-f", "-"],
                 stdin=decomp.stdout,
             )
             assert decomp.stdout is not None
