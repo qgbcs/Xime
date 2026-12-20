@@ -282,8 +282,11 @@ def make_chunk_archive(home: Path, chunk_entries, list_path: Path, out_path: Pat
     with open(list_path, "wb") as handle:
         for rel in chunk_entries:
             handle.write(rel.encode("utf-8") + b"\0")
+    # pax 默认还会写 atime/ctime；ctime 在每次 restore/build 后都会变，会导致
+    # 全部条目所在分卷内容变化，必须删掉，只保留 mtime（纳秒精度）。
     tar_cmd = [
-        "tar", "--format=pax", "-C", str(home), "--ignore-failed-read",
+        "tar", "--format=pax", "--pax-option=delete=atime,delete=ctime",
+        "-C", str(home), "--ignore-failed-read",
         "--no-recursion", "--null", "-T", str(list_path), "-cf", "-",
     ]
     with open(out_path, "wb") as sink:
