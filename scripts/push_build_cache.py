@@ -11,8 +11,12 @@
 
 本脚本把“热态”构建目录打包成分卷，推到 xime 仓库独立的 build_cache 分支：
   * 与 qgb 分支完全隔离，只放缓存，不放源码
-  * 每次 force push 只保留一个提交，clone 一律 --depth 1，不累积历史
-  * 分卷 90MB，避开 GitHub 单文件 100MB 硬限制
+  * 内容寻址分卷：按条目路径哈希锚定分卷边界（大文件单独成卷），每个分卷
+    zstd 压缩后以 sha256 命名存入 cache/chunks/，清单 cache/manifest.json
+    记录顺序与校验值；不变的分卷文件名和内容都不变
+  * 普通 fast-forward 提交（不 force push）：push 前用 --filter=blob:none
+    浅拉取远端提交/树，只提交新增或变化的分卷；git 只上传新分卷，旧分卷复用
+  * 单卷远小于 GitHub 100MB 限制；restore 兼容旧的分卷 parts 清单格式
   * 采集 .gradle/caches/<版本>/transforms 整个目录（含每个 <hash>/metadata.bin、
     results.bin）：Gradle 9.x 没有顶层 transforms/metadata.bin，只收元数据或只靠
     build_xime_home 仓库里被 *.bin 忽略的残缺目录，Gradle 都认不出，AGP artifact
@@ -40,10 +44,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fnmatch
 import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -57,7 +63,9 @@ from pathlib import Path
 BRANCH = "build_cache"
 CACHE_DIR = "cache"
 MANIFEST = f"{CACHE_DIR}/manifest.json"
-PART_SIZE = 90 * 1024 * 1024  # GitHub 单文件上限 100MB，留余量
+CHUNK_DIR = "chunks"
+CHUNK_HASH_BITS = 10  # 约 1/1024 个条目一个边界，分卷压缩后平均约 10MB
+LARGE_FILE_BYTES = 24 * 1024 * 1024  # 大文件单独成卷，避免单卷超过 GitHub 100MB 限制
 RAW_HOST = "https://raw.githubusercontent.com"
 CACHE_MARKER = ".xime_build_cache_restored"
 # 缓存恢复时跳过了 CMake configure，但 Rime.cmake 会在 configure 时修补两份源码：
@@ -194,22 +202,6 @@ def pick_codec():
     return "gzip", ["gzip", "-1", "-c"], ["gzip", "-d", "-c"]
 
 
-def make_archive(home: Path, items, excludes, out_path: Path, compress_cmd):
-    tar_cmd = ["tar", "--format=pax", "-C", str(home), "--ignore-failed-read", "-cf", "-"]
-    for pattern in excludes:
-        tar_cmd += ["--exclude", pattern]
-    tar_cmd += items
-    with open(out_path, "wb") as sink:
-        tar_proc = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE)
-        zip_proc = subprocess.Popen(compress_cmd, stdin=tar_proc.stdout, stdout=sink)
-        assert tar_proc.stdout is not None
-        tar_proc.stdout.close()
-        rc_zip = zip_proc.wait()
-        rc_tar = tar_proc.wait()
-    if rc_zip != 0 or rc_tar not in (0, 1):
-        fail(f"打包失败 tar_rc={rc_tar} zip_rc={rc_zip}")
-
-
 def sha256_of(path: Path) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -218,21 +210,151 @@ def sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
-def split_archive(archive: Path, target_dir: Path):
-    target_dir.mkdir(parents=True, exist_ok=True)
-    parts = []
-    with open(archive, "rb") as handle:
-        index = 0
-        while True:
-            chunk = handle.read(PART_SIZE)
-            if not chunk:
-                break
-            index += 1
-            name = f"cache-{index:03d}.part"
-            part_path = target_dir / name
-            part_path.write_bytes(chunk)
-            parts.append({"name": name, "bytes": len(chunk), "sha256": sha256_of(part_path)})
-    return parts
+def _is_excluded(rel: str, excludes) -> bool:
+    return any(fnmatch.fnmatch(rel, pattern) for pattern in excludes)
+
+
+def collect_entries(home: Path, items, excludes):
+    """按稳定字典序返回待缓存条目（含目录/软链），排除规则与旧 tar --exclude 一致。"""
+    entries = []
+    for item in items:
+        root = home / item
+        if root.is_symlink() or root.is_file():
+            if not _is_excluded(item, excludes):
+                entries.append(item)
+            continue
+        if not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            rel_dir = os.path.relpath(dirpath, home).replace(os.sep, "/")
+            dirnames.sort()
+            filenames.sort()
+            kept_dirs = []
+            for name in dirnames:
+                rel = f"{rel_dir}/{name}"
+                if _is_excluded(rel, excludes):
+                    continue
+                if (Path(dirpath) / name).is_symlink():
+                    entries.append(rel)
+                else:
+                    kept_dirs.append(name)
+            dirnames[:] = kept_dirs
+            if not _is_excluded(rel_dir, excludes):
+                entries.append(rel_dir)
+            for name in filenames:
+                rel = f"{rel_dir}/{name}"
+                if not _is_excluded(rel, excludes):
+                    entries.append(rel)
+    entries.sort()
+    return entries
+
+
+def group_entries(home: Path, entries):
+    """内容寻址分卷：边界由条目路径哈希决定，增删文件不会移动其他文件所在分卷。"""
+    chunks = []
+    current = []
+    mask = (1 << CHUNK_HASH_BITS) - 1
+    for rel in entries:
+        size = 0
+        try:
+            st = (home / rel).lstat()
+            if stat.S_ISREG(st.st_mode):
+                size = st.st_size
+        except OSError:
+            pass
+        if size >= LARGE_FILE_BYTES:
+            if current:
+                chunks.append(current)
+                current = []
+            chunks.append([rel])
+            continue
+        current.append(rel)
+        digest = hashlib.sha256(rel.encode("utf-8")).digest()
+        if int.from_bytes(digest[:4], "big") & mask == 0:
+            chunks.append(current)
+            current = []
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def make_chunk_archive(home: Path, chunk_entries, list_path: Path, out_path: Path, compress_cmd):
+    with open(list_path, "wb") as handle:
+        for rel in chunk_entries:
+            handle.write(rel.encode("utf-8") + b"\0")
+    tar_cmd = [
+        "tar", "--format=pax", "-C", str(home), "--ignore-failed-read",
+        "--no-recursion", "--null", "-T", str(list_path), "-cf", "-",
+    ]
+    with open(out_path, "wb") as sink:
+        tar_proc = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        zip_proc = subprocess.Popen(compress_cmd, stdin=tar_proc.stdout, stdout=sink)
+        assert tar_proc.stdout is not None
+        tar_proc.stdout.close()
+        rc_zip = zip_proc.wait()
+        rc_tar = tar_proc.wait()
+    if rc_zip != 0 or rc_tar not in (0, 1):
+        raise RuntimeError(f"分卷打包失败 tar_rc={rc_tar} zip_rc={rc_zip}")
+
+
+def chunk_compress_cmd(codec: str):
+    if codec == "zstd":
+        return ["zstd", "-3", "-T1", "-q", "-c"]
+    return ["gzip", "-1", "-c"]
+
+
+def build_chunks(home: Path, chunk_groups, codec: str, work: Path, workers: int):
+    payload_dir = work / "payload" / CACHE_DIR / CHUNK_DIR
+    payload_dir.mkdir(parents=True, exist_ok=True)
+    raw_dir = work / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    compress_cmd = chunk_compress_cmd(codec)
+
+    def build_one(index: int):
+        entries = chunk_groups[index]
+        list_path = raw_dir / f"chunk-{index:04d}.list"
+        tmp_path = raw_dir / f"chunk-{index:04d}.tar.zst"
+        raw_bytes = 0
+        for rel in entries:
+            try:
+                st = (home / rel).lstat()
+                if stat.S_ISREG(st.st_mode):
+                    raw_bytes += st.st_size
+            except OSError:
+                pass
+        make_chunk_archive(home, entries, list_path, tmp_path, compress_cmd)
+        digest = sha256_of(tmp_path)
+        size = tmp_path.stat().st_size
+        os.replace(tmp_path, payload_dir / f"{digest}.zst")
+        list_path.unlink(missing_ok=True)
+        return {
+            "index": index,
+            "name": f"{CHUNK_DIR}/{digest}.zst",
+            "bytes": size,
+            "sha256": digest,
+            "raw_bytes": raw_bytes,
+            "entries": len(entries),
+        }
+
+    results = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(build_one, index) for index in range(len(chunk_groups))]
+        for future in futures:
+            results.append(future.result())
+    results.sort(key=lambda item: item["index"])
+    return results
+
+
+def stream_command(cmd):
+    process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert process.stdout is not None
+    while True:
+        data = process.stdout.read(4096)
+        if not data:
+            break
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+    return process.wait()
 
 
 # ---------------------------------------------------------------- push
@@ -258,25 +380,29 @@ def command_push(args):
         fail("没有可采集的缓存目录（先在同一路径完整构建一次）")
     log(f"采集 {len(items)} 项，构建根目录: {home}")
 
-    codec, compress_cmd, _ = pick_codec()
+    codec, _, _ = pick_codec()
     work = Path(tempfile.mkdtemp(prefix="xime-cache-", dir=os.environ.get("TMPDIR", "/tmp")))
     try:
-        archive = work / "cache.tar.tmp"
+        log(f"[1/4] 扫描并打包分卷（{codec}，按路径哈希锚定边界）...")
         started = time.time()
-        log(f"[1/4] 打包（{codec}）...")
-        make_archive(home, items, collect_excludes(project), archive, compress_cmd)
-        archive_bytes = archive.stat().st_size
-        log(f"      完成 {archive_bytes / 1048576:.0f} MB，用时 {time.time() - started:.1f}s")
+        excludes = collect_excludes(project)
+        entries = collect_entries(home, items, excludes)
+        chunk_groups = group_entries(home, entries)
+        workers = max(1, min(4, args.jobs))
+        chunks = build_chunks(home, chunk_groups, codec, work, workers)
         shutil.rmtree(override_root, ignore_errors=True)
+        total_bytes = sum(chunk["bytes"] for chunk in chunks)
+        total_raw_bytes = sum(chunk["raw_bytes"] for chunk in chunks)
+        log(
+            f"      {len(entries)} 个条目 -> {len(chunks)} 个分卷，"
+            f"{total_bytes / 1048576:.1f} MB（原始 {total_raw_bytes / 1048576:.0f} MB），"
+            f"用时 {time.time() - started:.1f}s"
+        )
 
-        log("[2/4] 分卷（90MB/卷）...")
-        payload = work / CACHE_DIR
-        parts = split_archive(archive, payload)
-        archive.unlink()
-        log(f"      {len(parts)} 卷")
-
+        log("[2/4] 生成缓存清单...")
         manifest = {
-            "version": 1,
+            "version": 2,
+            "format": "chunked",
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "source_branch": branch,
             "source_commit": commit,
@@ -284,42 +410,82 @@ def command_push(args):
             "project": project.name,
             "codec": codec,
             "items": items,
-            "parts": parts,
-            "total_bytes": sum(p["bytes"] for p in parts),
+            "chunks": chunks,
+            "total_bytes": total_bytes,
+            "total_raw_bytes": total_raw_bytes,
         }
-        (payload / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        manifest_path = work / "payload" / CACHE_DIR / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        log("[3/4] 提交到孤立分支...")
+        log(f"[3/4] 提交到 {BRANCH} 分支（fast-forward，不 force push）...")
         seed = work / "repo"
         seed.mkdir()
         run(["git", "init", "-q", "-b", BRANCH, str(seed)])
         run(["git", "-C", str(seed), "config", "user.email", "cache@local"])
         run(["git", "-C", str(seed), "config", "user.name", "xime-cache"])
-        shutil.copytree(payload, seed / CACHE_DIR)
+        remote_url = f"https://{host}/{owner}/{repo}"
+        run(["git", "-C", str(seed), "remote", "add", "origin", remote_url])
+        auth_config = f"http.extraHeader=Authorization: Basic {auth_header(token)}"
+        fetch = subprocess.run(
+            [
+                "git", "-c", auth_config, "-C", str(seed),
+                "fetch", "-q", "--depth=1", "--filter=blob:none",
+                "origin", f"refs/heads/{BRANCH}",
+            ],
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        old_paths = set()
+        if fetch.returncode == 0:
+            run(["git", "-C", str(seed), "update-ref", f"refs/heads/{BRANCH}", "FETCH_HEAD"])
+            old_paths = set(
+                git_output(["ls-tree", "-r", "--name-only", "FETCH_HEAD"], seed).splitlines()
+            )
+            log(f"      远端已有 {BRANCH} 分支，将基于它增量提交")
+        else:
+            log(f"      远端没有可用的 {BRANCH} 分支，将创建首个提交")
+
+        shutil.copytree(work / "payload" / CACHE_DIR, seed / CACHE_DIR)
         run(["git", "-C", str(seed), "add", "-A"])
-        message = f"build cache {manifest['created_at']} from {commit[:12]} ({codec}, {manifest['total_bytes'] / 1048576:.0f}MB)"
+        message = (
+            f"build cache {manifest['created_at']} from {commit[:12]} "
+            f"({codec}, {total_bytes / 1048576:.0f}MB, {len(chunks)} chunks)"
+        )
         run(["git", "-C", str(seed), "commit", "-q", "-m", message])
 
-        log(f"[4/4] force push 到 {owner}/{repo}:{BRANCH} ...")
-        started = time.time()
-        push = run(
-            [
-                "git",
-                "-c", f"http.extraHeader=Authorization: Basic {auth_header(token)}",
-                "-C", str(seed),
-                "push", "--force", f"https://{host}/{owner}/{repo}", f"HEAD:refs/heads/{BRANCH}",
-            ],
-            check=False,
+        new_chunks = [c for c in chunks if f"{CACHE_DIR}/{c['name']}" not in old_paths]
+        reused_chunks = [c for c in chunks if f"{CACHE_DIR}/{c['name']}" in old_paths]
+        new_bytes = sum(c["bytes"] for c in new_chunks)
+        reused_bytes = sum(c["bytes"] for c in reused_chunks)
+
+        log(
+            f"[4/4] 推送到 {owner}/{repo}:{BRANCH}：新增 {len(new_chunks)} 个分卷 / "
+            f"{new_bytes / 1048576:.1f} MB，复用 {len(reused_chunks)} 个 / "
+            f"{reused_bytes / 1048576:.1f} MB"
         )
-        if push.returncode != 0:
-            sys.stderr.write((push.stdout or "") + (push.stderr or ""))
-            fail(f"推送失败 rc={push.returncode}")
-        seconds = time.time() - started
-        log(f"完成：{manifest['total_bytes'] / 1048576:.0f} MB，推送 {seconds:.1f}s")
-        log(f"PUSH_SPEED_MBPS={manifest['total_bytes'] / seconds / 1048576:.2f}" if seconds > 0 else "")
+        for chunk in new_chunks:
+            log(
+                f"      + cache/{chunk['name']}  {chunk['bytes'] / 1048576:.2f} MB  "
+                f"条目 {chunk['entries']}  sha256={chunk['sha256'][:12]}"
+            )
+        if not new_chunks:
+            log("      所有分卷都已存在于远端，本次只需推送清单更新")
+
+        push_started = time.time()
+        push_rc = stream_command(
+            [
+                "git", "-c", auth_config, "-C", str(seed),
+                "push", "--progress", "origin", f"HEAD:refs/heads/{BRANCH}",
+            ]
+        )
+        if push_rc != 0:
+            fail(f"推送失败 rc={push_rc}（如远端分支被他人更新，请先拉取后重试）")
+        seconds = time.time() - push_started
+        log(f"完成：新增 {new_bytes / 1048576:.1f} MB，总缓存 {total_bytes / 1048576:.0f} MB，推送 {seconds:.1f}s")
+        if new_bytes > 0 and seconds > 0:
+            log(f"PUSH_SPEED_MBPS={new_bytes / seconds / 1048576:.2f}")
     finally:
         shutil.rmtree(work, ignore_errors=True)
-
+        shutil.rmtree(override_root, ignore_errors=True)
 
 # ---------------------------------------------------------------- restore
 
@@ -346,6 +512,7 @@ def download_manifest(owner, repo, token):
 
 def download_part(owner, repo, token, part, target: Path):
     url = f"{RAW_HOST}/{owner}/{repo}/{BRANCH}/{CACHE_DIR}/{part['name']}"
+    target.parent.mkdir(parents=True, exist_ok=True)
     for attempt in range(4):
         try:
             with http_get(url, token) as response, open(target, "wb") as sink:
@@ -525,17 +692,18 @@ def command_restore(args):
     started = time.time()
     manifest = download_manifest(owner, repo, token)
     total = manifest.get("total_bytes", 0)
+    chunks = manifest.get("chunks")
+    parts = chunks if chunks is not None else (manifest.get("parts") or [])
     log(
         f"缓存清单: {manifest.get('created_at')} / {manifest.get('source_commit', '')[:12]} "
-        f"/ {total / 1048576:.0f} MB / {len(manifest.get('parts', []))} 卷 / {manifest.get('codec')}"
+        f"/ {total / 1048576:.0f} MB / {len(parts)} 个分卷 / {manifest.get('codec')}"
     )
-    parts = manifest.get("parts") or []
     if not parts:
         fail("缓存清单里没有分卷")
 
     work = Path(tempfile.mkdtemp(prefix="xime-restore-", dir=os.environ.get("TMPDIR", "/tmp")))
     try:
-        log(f"[1/3] 并行下载 {len(parts)} 卷...")
+        log(f"[1/3] 并行下载 {len(parts)} 个分卷...")
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             futures = [
                 pool.submit(download_part, owner, repo, token, part, work / part["name"])
@@ -546,13 +714,6 @@ def command_restore(args):
         download_seconds = time.time() - started
         log(f"      下载完成 {download_seconds:.1f}s（{total / download_seconds / 1048576:.1f} MB/s）")
 
-        archive = work / "cache.tar"
-        with open(archive, "wb") as sink:
-            for part in parts:
-                with open(work / part["name"], "rb") as source:
-                    shutil.copyfileobj(source, sink, 4 * 1024 * 1024)
-                (work / part["name"]).unlink()
-
         codec = manifest.get("codec", "gzip")
         if codec == "zstd" and not shutil.which("zstd"):
             log("警告: 缺少 zstd，缓存是 zstd 压缩的，尝试 apt 安装")
@@ -560,17 +721,38 @@ def command_restore(args):
         decompress = ["zstd", "-d", "-q", "-c"] if codec == "zstd" else ["gzip", "-d", "-c"]
         log(f"[2/3] 解包到 {home} ...")
         unpack_started = time.time()
-        decomp = subprocess.Popen(decompress + [str(archive)], stdout=subprocess.PIPE)
-        untar = subprocess.Popen(
-            ["tar", "-x", "-p", "-C", str(home), "-f", "-"],
-            stdin=decomp.stdout,
-        )
-        assert decomp.stdout is not None
-        decomp.stdout.close()
-        rc_untar = untar.wait()
-        decomp.wait()
-        if rc_untar != 0:
-            fail(f"解包失败 rc={rc_untar}")
+        if chunks is not None:
+            # 每个分卷都是独立 tar，拼接解压后用 tar -i 连续解包
+            chunk_paths = [str(work / part["name"]) for part in parts]
+            decomp = subprocess.Popen(decompress + chunk_paths, stdout=subprocess.PIPE)
+            untar = subprocess.Popen(
+                ["tar", "-x", "-p", "-i", "-C", str(home), "-f", "-"],
+                stdin=decomp.stdout,
+            )
+            assert decomp.stdout is not None
+            decomp.stdout.close()
+            rc_untar = untar.wait()
+            rc_decomp = decomp.wait()
+            if rc_untar != 0 or rc_decomp != 0:
+                fail(f"解包失败 rc_untar={rc_untar} rc_decomp={rc_decomp}")
+        else:
+            archive = work / "cache.tar"
+            with open(archive, "wb") as sink:
+                for part in parts:
+                    with open(work / part["name"], "rb") as source:
+                        shutil.copyfileobj(source, sink, 4 * 1024 * 1024)
+                    (work / part["name"]).unlink()
+            decomp = subprocess.Popen(decompress + [str(archive)], stdout=subprocess.PIPE)
+            untar = subprocess.Popen(
+                ["tar", "-x", "-p", "-C", str(home), "-f", "-"],
+                stdin=decomp.stdout,
+            )
+            assert decomp.stdout is not None
+            decomp.stdout.close()
+            rc_untar = untar.wait()
+            decomp.wait()
+            if rc_untar != 0:
+                fail(f"解包失败 rc={rc_untar}")
         log(f"      解包完成 {time.time() - unpack_started:.1f}s")
 
         old_home = manifest.get("build_home", "")
@@ -622,7 +804,7 @@ def main():
     parser = argparse.ArgumentParser(description="Xime 构建缓存搬运（build_cache 分支）")
     parser.add_argument("action", choices=["push", "restore", "status", "apply-mtimes"])
     parser.add_argument("--token", default=None, help="GitHub token；默认取 origin 里的 ghp_xxx 或环境变量 GHP")
-    parser.add_argument("--jobs", type=int, default=8, help="restore 并行下载线程数")
+    parser.add_argument("--jobs", type=int, default=16, help="restore 并行下载线程数（push 压缩并行数上限 4）")
     args = parser.parse_args()
     {
         "push": command_push,
