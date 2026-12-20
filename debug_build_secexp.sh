@@ -317,6 +317,22 @@ link_librime_plugin librime-predict
 link_librime_plugin lua librime-lua
 
 [ ! -f "$PWD/app/src/main/python/aliyun_git.py" ] && wget -q -O "$PWD/app/src/main/python/aliyun_git.py" https://github.com/QGB/git.bat/raw/refs/heads/master/aliyun_git.py || true
+
+# 构建缓存恢复后刷新原生构建产物 mtime：
+# 缓存里的 app/.cxx、app/build/intermediates/cxx 是 tar -x -m 解出来的
+# （mtime=解包时刻），而 snappy/librime/插件源码是 restore 之后才 clone 的，
+# mtime 比缓存产物新，ninja 会误判所有 .o/.so 需要重编。这里在源码全部准备完后
+# 把产物 mtime 刷新到当前时间；只有 restore 写了标记才执行，正常构建不受影响。
+CACHE_RESTORED_MARKER="$WORKSPACE_DIR/.xime_build_cache_restored"
+if [[ -f "$CACHE_RESTORED_MARKER" ]]; then
+    for native_dir in "$PROJECT_DIR/app/.cxx" "$PROJECT_DIR/app/build/intermediates/cxx"; do
+        if [[ -d "$native_dir" ]]; then
+            find "$native_dir" -exec touch -c -- {} + 2>/dev/null || true
+        fi
+    done
+    echo "已刷新原生构建产物 mtime（复用构建缓存）"
+    rm -f "$CACHE_RESTORED_MARKER" || true
+fi
 # ============================================================
 
 # 3a) APK 内 pip 依赖锁定：同主版本沿用上次锁定版本，主版本跃迁才升级。

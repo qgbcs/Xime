@@ -13,7 +13,14 @@
   * 与 qgb 分支完全隔离，只放缓存，不放源码
   * 每次 force push 只保留一个提交，clone 一律 --depth 1，不累积历史
   * 分卷 90MB，避开 GitHub 单文件 100MB 硬限制
+  * 采集 .gradle/caches/<版本>/transforms 整个目录（含每个 <hash>/metadata.bin、
+    results.bin）：Gradle 9.x 没有顶层 transforms/metadata.bin，只收元数据或只靠
+    build_xime_home 仓库里被 *.bin 忽略的残缺目录，Gradle 都认不出，AGP artifact
+    transforms 会全部重跑
   * tar 保留/重置 mtime，解包时统一取当前时间，让 ninja 看到的产物比源码新
+  * 恢复成功后写 .xime_build_cache_restored 标记，debug_build_secexp.sh 在
+    clone 完 snappy/librime 等原生依赖源码后刷新 .cxx 产物 mtime，避免新 clone
+    的源码比缓存产物新导致 ninja 全量重编
 
 用法：
     python3 scripts/push_build_cache.py push       # 在热态机器上采集并推送缓存
@@ -46,6 +53,7 @@ CACHE_DIR = "cache"
 MANIFEST = f"{CACHE_DIR}/manifest.json"
 PART_SIZE = 90 * 1024 * 1024  # GitHub 单文件上限 100MB，留余量
 RAW_HOST = "https://raw.githubusercontent.com"
+CACHE_MARKER = ".xime_build_cache_restored"
 
 
 def log(message: str) -> None:
@@ -124,8 +132,12 @@ def collect_items(project: Path):
     gradle_caches = home / ".gradle" / "caches"
     if gradle_caches.is_dir():
         for version_dir in sorted(p for p in gradle_caches.iterdir() if p.is_dir()):
+            # artifact transforms 的产物与元数据必须整目录收：Gradle 9.x 的
+            # metadata.bin/results.bin 在各自 <hash>/ 目录下，顶层没有 metadata.bin
+            transforms_dir = version_dir / "transforms"
+            if transforms_dir.is_dir():
+                items.append(str(transforms_dir.relative_to(home)))
             for sub in (
-                "transforms/metadata.bin",
                 "fileHashes",
                 "executionHistory",
                 "checksums",
@@ -153,6 +165,8 @@ def collect_excludes(project: Path):
         # boost 的下载 tarball 在 .cxx 里，源码已在 jni/boost
         f"{name}/app/.cxx/*boost-*.tar.xz",
         f"{name}/app/.cxx/*/*/*/boost-*.tar.xz",
+        # transforms 的进程锁与内部 GC 状态由目标机器自行重建
+        ".gradle/caches/*/transforms/.internal",
     ]
 
 
@@ -414,6 +428,22 @@ def command_restore(args):
             log(f"      改写 {relocate(home, old_home)} 个文本文件；原生产物会重新编译")
         else:
             log("[3/3] 构建根目录一致，原生产物与 Gradle 状态直接复用")
+
+        cached_commit = manifest.get("source_commit", "")
+        head_commit = git_output(["rev-parse", "HEAD"], project)
+        if cached_commit and head_commit and cached_commit != head_commit:
+            log(
+                f"      注意: 缓存来自提交 {cached_commit[:12]}，当前 HEAD 为 {head_commit[:12]}，"
+                "源码有差异的任务会重新编译"
+            )
+
+        # 写恢复标记：debug_build_secexp.sh 在 clone 完原生依赖源码后据此刷新
+        # app/.cxx、app/build/intermediates/cxx 的 mtime；写失败只影响速度
+        try:
+            (home / CACHE_MARKER).write_text(time.strftime("%Y-%m-%d %H:%M:%S"), encoding="utf-8")
+        except OSError as exc:
+            log(f"      警告: 写入缓存恢复标记失败（不影响构建）: {exc}")
+
         log(f"恢复完成，总用时 {time.time() - started:.1f}s")
     finally:
         shutil.rmtree(work, ignore_errors=True)
