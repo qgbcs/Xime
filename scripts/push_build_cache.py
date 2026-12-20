@@ -498,6 +498,50 @@ def http_get(url: str, token: str, timeout=120):
 
 
 def download_manifest(owner, repo, token):
+    """读取远端缓存清单。
+
+    raw.githubusercontent.com 按分支路径缓存约 5 分钟，刚 push 完立即 restore
+    会读到旧清单（旧 parts 格式/旧 source_commit）。这里先通过 GitHub API 取
+    build_cache 最新提交 SHA，再按不可变 SHA 路径读取清单；API 不可用时再回退
+    到 contents API 和分支 raw 路径。
+    """
+    api_headers = {
+        "Authorization": f"token {token}",
+        "User-Agent": "xime-cache",
+        "Accept": "application/vnd.github+json",
+    }
+    raw_headers = {
+        "Authorization": f"token {token}",
+        "User-Agent": "xime-cache",
+    }
+    ref_url = f"https://api.github.com/repos/{owner}/{repo}/git/ref/heads/{BRANCH}"
+    try:
+        request = urllib.request.Request(ref_url, headers=api_headers)
+        with urllib.request.urlopen(request, timeout=30) as response:
+            commit_sha = json.loads(response.read().decode("utf-8"))["object"]["sha"]
+        manifest_url = f"{RAW_HOST}/{owner}/{repo}/{commit_sha}/{MANIFEST}"
+        request = urllib.request.Request(manifest_url, headers=raw_headers)
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            fail(f"远端没有 {BRANCH} 分支缓存（{owner}/{repo}），先在热态机器上执行 push")
+    except Exception:
+        pass
+
+    contents_url = f"https://api.github.com/repos/{owner}/{repo}/contents/{MANIFEST}?ref={BRANCH}"
+    try:
+        headers = dict(raw_headers)
+        headers["Accept"] = "application/vnd.github.raw"
+        request = urllib.request.Request(contents_url, headers=headers)
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            fail(f"远端没有 {BRANCH} 分支缓存（{owner}/{repo}），先在热态机器上执行 push")
+    except Exception:
+        pass
+
     url = f"{RAW_HOST}/{owner}/{repo}/{BRANCH}/{MANIFEST}"
     try:
         with http_get(url, token, timeout=30) as response:
@@ -506,7 +550,7 @@ def download_manifest(owner, repo, token):
         if exc.code == 404:
             fail(f"远端没有 {BRANCH} 分支缓存（{owner}/{repo}），先在热态机器上执行 push")
         fail(f"读取缓存清单失败: HTTP {exc.code}")
-    except Exception as exc:  # 网络/解析都要给明确提示
+    except Exception as exc:
         fail(f"读取缓存清单失败: {exc}")
 
 
