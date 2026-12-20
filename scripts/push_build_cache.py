@@ -437,26 +437,61 @@ def command_push(args):
             ],
             text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
-        old_paths = set()
+        old_blobs = {}
+        old_commit = ""
         if fetch.returncode == 0:
-            run(["git", "-C", str(seed), "update-ref", f"refs/heads/{BRANCH}", "FETCH_HEAD"])
-            old_paths = set(
-                git_output(["ls-tree", "-r", "--name-only", "FETCH_HEAD"], seed).splitlines()
-            )
+            old_commit = git_output(["rev-parse", "FETCH_HEAD"], seed)
+            for line in git_output(["ls-tree", "-r", "FETCH_HEAD"], seed).splitlines():
+                if "\t" not in line:
+                    continue
+                meta, path = line.split("\t", 1)
+                fields = meta.split()
+                if len(fields) >= 3 and fields[1] == "blob":
+                    old_blobs[path] = fields[2]
             log(f"      远端已有 {BRANCH} 分支，将基于它增量提交")
         else:
             log(f"      远端没有可用的 {BRANCH} 分支，将创建首个提交")
 
-        shutil.copytree(work / "payload" / CACHE_DIR, seed / CACHE_DIR)
-        run(["git", "-C", str(seed), "add", "-A"])
+        new_chunks = []
+        reused_chunks = []
+        index_lines = []
+        payload_cache = work / "payload" / CACHE_DIR
+        for chunk in chunks:
+            rel_path = f"{CACHE_DIR}/{chunk['name']}"
+            blob_sha = old_blobs.get(rel_path)
+            if blob_sha is None:
+                new_chunks.append(chunk)
+                chunk_file = payload_cache / chunk["name"]
+                blob_sha = run(
+                    ["git", "-C", str(seed), "hash-object", "-w", str(chunk_file)]
+                ).stdout.strip()
+            else:
+                reused_chunks.append(chunk)
+            index_lines.append(f"100644 {blob_sha} 0\t{rel_path}")
+        manifest_blob = run(
+            ["git", "-C", str(seed), "hash-object", "-w", str(manifest_path)]
+        ).stdout.strip()
+        index_lines.append(f"100644 {manifest_blob} 0\t{CACHE_DIR}/manifest.json")
+        index_proc = subprocess.run(
+            ["git", "-C", str(seed), "update-index", "--index-info"],
+            input="\n".join(index_lines) + "\n",
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        if index_proc.returncode != 0:
+            sys.stderr.write(index_proc.stderr or "")
+            fail(f"写入 git index 失败 rc={index_proc.returncode}")
+        tree_sha = run(["git", "-C", str(seed), "write-tree"]).stdout.strip()
         message = (
             f"build cache {manifest['created_at']} from {commit[:12]} "
             f"({codec}, {total_bytes / 1048576:.0f}MB, {len(chunks)} chunks)"
         )
-        run(["git", "-C", str(seed), "commit", "-q", "-m", message])
+        commit_cmd = ["git", "-C", str(seed), "commit-tree", tree_sha]
+        if old_commit:
+            commit_cmd += ["-p", old_commit]
+        commit_cmd += ["-m", message]
+        new_commit = run(commit_cmd).stdout.strip()
+        run(["git", "-C", str(seed), "update-ref", f"refs/heads/{BRANCH}", new_commit])
 
-        new_chunks = [c for c in chunks if f"{CACHE_DIR}/{c['name']}" not in old_paths]
-        reused_chunks = [c for c in chunks if f"{CACHE_DIR}/{c['name']}" in old_paths]
         new_bytes = sum(c["bytes"] for c in new_chunks)
         reused_bytes = sum(c["bytes"] for c in reused_chunks)
 
