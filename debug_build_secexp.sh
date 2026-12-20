@@ -330,11 +330,20 @@ link_librime_plugin lua librime-lua
 CACHE_RESTORED_MARKER="$WORKSPACE_DIR/.xime_build_cache_restored"
 if [[ -f "$CACHE_RESTORED_MARKER" ]]; then
     if [[ "$(cat "$CACHE_RESTORED_MARKER" 2>/dev/null || true)" == "1" ]]; then
+        # 跳过 CMake configure 时，补齐 configure 阶段会做的源码补丁与 thirdparty 拷贝
+        if [[ -d "$PROJECT_DIR/.xime_cache_overrides" ]]; then
+            cp -a "$PROJECT_DIR/.xime_cache_overrides/app/src/main/jni/." "$PROJECT_DIR/app/src/main/jni/" 2>/dev/null || true
+            rm -rf "$PROJECT_DIR/.xime_cache_overrides" || true
+        fi
+        if [[ ! -d "$PROJECT_DIR/app/src/main/jni/librime-lua/thirdparty" && -d "$PROJECT_DIR/app/src/main/jni/librime-lua-deps" ]]; then
+            cp -a "$PROJECT_DIR/app/src/main/jni/librime-lua-deps" "$PROJECT_DIR/app/src/main/jni/librime-lua/thirdparty" || true
+        fi
         NATIVE_OLD_STAMP="2020-01-01 00:00:00 UTC"
         find "$PROJECT_DIR/app/src/main/jni" -type f -exec touch -d "$NATIVE_OLD_STAMP" -- {} + 2>/dev/null || true
         python3 "$PROJECT_DIR/scripts/push_build_cache.py" apply-mtimes || echo "警告: 还原 CMake configure mtime 失败，原生部分可能重新编译。" >&2
         echo "已调旧原生源码 mtime 并还原 CMake configure mtime（复用构建缓存）"
     else
+        rm -rf "$PROJECT_DIR/.xime_cache_overrides" || true
         echo "构建缓存提交与当前 HEAD 不一致，原生产物会重新编译"
     fi
     rm -f "$CACHE_RESTORED_MARKER" || true

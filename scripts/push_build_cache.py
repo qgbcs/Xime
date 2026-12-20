@@ -24,6 +24,9 @@
     构建根目录未变），debug_build_secexp.sh 在 clone 完 snappy/librime 等源码后
     把原生源码 mtime 统一调旧，再按 configure_fingerprint.bin 还原 CMake 配置
     相关文件的 mtime，避免 ninja 全量重编和 AGP 判定 LAST_MODIFIED_CHANGED
+  * 恢复时跳过 CMake configure，Rime.cmake 在 configure 阶段生成的源码补丁
+    （liolib.c/syllabifier.cc）随缓存放在 .xime_cache_overrides，由 debug 脚本
+    覆盖回源码树；librime-lua/thirdparty 缺失时同样由 debug 脚本补齐
 
 用法：
     python3 scripts/push_build_cache.py push       # 在热态机器上采集并推送缓存
@@ -57,6 +60,14 @@ MANIFEST = f"{CACHE_DIR}/manifest.json"
 PART_SIZE = 90 * 1024 * 1024  # GitHub 单文件上限 100MB，留余量
 RAW_HOST = "https://raw.githubusercontent.com"
 CACHE_MARKER = ".xime_build_cache_restored"
+# 缓存恢复时跳过了 CMake configure，但 Rime.cmake 会在 configure 时修补两份源码：
+# liolib.c 的 Android 兼容补丁、syllabifier.cc 的简拼候选补丁。这里把它们打进
+# 缓存，debug_build_secexp.sh 在 marker=1 时覆盖回源码树，保证源码与 .o 一致。
+OVERRIDE_DIR = ".xime_cache_overrides"
+OVERRIDE_FILES = [
+    "app/src/main/jni/librime-lua-deps/lua5.4/liolib.c",
+    "app/src/main/jni/librime/src/rime/algo/syllabifier.cc",
+]
 
 
 def log(message: str) -> None:
@@ -152,6 +163,8 @@ def collect_items(project: Path):
                 candidate = version_dir / sub
                 if candidate.exists():
                     items.append(str(candidate.relative_to(home)))
+    if (project / OVERRIDE_DIR).is_dir():
+        items.append(f"{name}/{OVERRIDE_DIR}")
     return [item for item in items if (home / item).exists()]
 
 
@@ -231,6 +244,15 @@ def command_push(args):
     commit = git_output(["rev-parse", "HEAD"], project) or "unknown"
     branch = git_output(["rev-parse", "--abbrev-ref", "HEAD"], project) or "unknown"
 
+    override_root = project / OVERRIDE_DIR
+    shutil.rmtree(override_root, ignore_errors=True)
+    for rel in OVERRIDE_FILES:
+        src = project / rel
+        if src.is_file():
+            dst = override_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
     items = collect_items(project)
     if not items:
         fail("没有可采集的缓存目录（先在同一路径完整构建一次）")
@@ -245,6 +267,7 @@ def command_push(args):
         make_archive(home, items, collect_excludes(project), archive, compress_cmd)
         archive_bytes = archive.stat().st_size
         log(f"      完成 {archive_bytes / 1048576:.0f} MB，用时 {time.time() - started:.1f}s")
+        shutil.rmtree(override_root, ignore_errors=True)
 
         log("[2/4] 分卷（90MB/卷）...")
         payload = work / CACHE_DIR
