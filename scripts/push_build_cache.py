@@ -239,7 +239,8 @@ def collect_entries(home: Path, items, excludes):
                 else:
                     kept_dirs.append(name)
             dirnames[:] = kept_dirs
-            if not _is_excluded(rel_dir, excludes):
+            in_override = OVERRIDE_DIR in rel_dir.split("/")
+            if not in_override and not _is_excluded(rel_dir, excludes):
                 entries.append(rel_dir)
             for name in filenames:
                 rel = f"{rel_dir}/{name}"
@@ -348,6 +349,18 @@ def build_chunks(home: Path, chunk_groups, codec: str, work: Path, workers: int)
     return results
 
 
+def git_mktree(seed: Path, lines) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(seed), "mktree", "--missing"],
+        input="\n".join(lines) + "\n", text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr or "")
+        fail(f"git mktree 失败 rc={proc.returncode}")
+    return proc.stdout.strip()
+
+
 def stream_command(cmd):
     process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     assert process.stdout is not None
@@ -454,7 +467,7 @@ def command_push(args):
 
         new_chunks = []
         reused_chunks = []
-        index_lines = []
+        chunk_tree_lines = []
         payload_cache = work / "payload" / CACHE_DIR
         for chunk in chunks:
             rel_path = f"{CACHE_DIR}/{chunk['name']}"
@@ -467,20 +480,22 @@ def command_push(args):
                 ).stdout.strip()
             else:
                 reused_chunks.append(chunk)
-            index_lines.append(f"100644 {blob_sha} 0\t{rel_path}")
+            basename = chunk["name"].split("/")[-1]
+            chunk_tree_lines.append(f"100644 blob {blob_sha}\t{basename}")
         manifest_blob = run(
             ["git", "-C", str(seed), "hash-object", "-w", str(manifest_path)]
         ).stdout.strip()
-        index_lines.append(f"100644 {manifest_blob} 0\t{CACHE_DIR}/manifest.json")
-        index_proc = subprocess.run(
-            ["git", "-C", str(seed), "update-index", "--index-info"],
-            input="\n".join(index_lines) + "\n",
-            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        # 复用分卷的 blob 在远端存在但本地是 partial clone 缺失状态；mktree --missing
+        # 允许直接引用它们，避免 write-tree/update-index 触发懒加载把整包缓存下载回来
+        chunks_tree = git_mktree(seed, chunk_tree_lines)
+        cache_tree = git_mktree(
+            seed,
+            [
+                f"040000 tree {chunks_tree}\t{CHUNK_DIR}",
+                f"100644 blob {manifest_blob}\tmanifest.json",
+            ],
         )
-        if index_proc.returncode != 0:
-            sys.stderr.write(index_proc.stderr or "")
-            fail(f"写入 git index 失败 rc={index_proc.returncode}")
-        tree_sha = run(["git", "-C", str(seed), "write-tree"]).stdout.strip()
+        tree_sha = git_mktree(seed, [f"040000 tree {cache_tree}\t{CACHE_DIR}"])
         message = (
             f"build cache {manifest['created_at']} from {commit[:12]} "
             f"({codec}, {total_bytes / 1048576:.0f}MB, {len(chunks)} chunks)"
