@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "created_at": "2026-12-20T22:24:15+0100",
+  "source_branch": "qgb",
+  "source_commit": "5275ab555189b45c6ba9a47d4d2a1db8b4105159",
+  "build_home": "/root/build_xime_home",
+  "project": "xime",
+  "codec": "zstd",
+  "items": [
+    "xime/app/build",
+    "xime/app/.cxx",
+    "xime/app/src/main/jni/boost",
+    "xime/app/src/main/jni/onnxruntime",
+    "xime/app/src/main/jniLibs",
+    "xime/app/src/main/jni/third_party/knf",
+    "xime/.gradle",
+    ".gradle/caches/8.14.3/dependencies-accessors",
+    ".gradle/caches/9.5.0/kotlin-dsl",
+    ".gradle/caches/9.5.0/dependencies-accessors",
+    ".gradle/caches/9.8.2/transforms",
+    ".gradle/caches/9.8.2/fileHashes",
+    ".gradle/caches/9.8.2/kotlin-dsl",
+    ".gradle/caches/9.8.2/javaCompile",
+    ".gradle/caches/9.8.2/file-changes",
+    ".gradle/caches/9.8.2/dependencies-accessors",
+    "xime/.xime_cache_overrides"
+  ],
+  "parts": [
+    {
+      "name": "cache-001.part",
+      "bytes": 94371840,
+      "sha256": "d4db6e08be38c8022f344ffb12a49e272d10c83e3f7c9e1620fa1dc53add7a37"
+    },
+    {
+      "name": "cache-002.part",
+      "bytes": 94371840,
+      "sha256": "03111253196fc01595aec16add5f9bdd30015c425b4da786c9b51c2c3a0a3cc1"
+    },
+    {
+      "name": "cache-003.part",
+      "bytes": 94371840,
+      "sha256": "f9239fbee2aaf665e8aaff16a1a83f00619327cf567c58ea75803c9fa7c3d957"
+    },
+    {
+      "name": "cache-004.part",
+      "bytes": 94371840,
+      "sha256": "b41c291a13525eafaf3c4760ec9e13b7e1d0c42c79428c180e6abafdd26aa752"
+    },
+    {
+      "name": "cache-005.part",
+      "bytes": 94371840,
+      "sha256": "a3d580ec0a84fd3f7dadd9509f604a3804526a6c8bc2f51331ea4f4604307ec1"
+    },
+    {
+      "name": "cache-006.part",
+      "bytes": 94371840,
+      "sha256": "c4e67f6d1aa1a04eb7788785b417dc8f1947baba8407ed307b35b52448d4101b"
+    },
+    {
+      "name": "cache-007.part",
+      "bytes": 94371840,
+      "sha256": "c9224c1887ca9029846fc3c0c3dd4641b5a1c55011a236a6740cee9abb840bea"
+    },
+    {
+      "name": "cache-008.part",
+      "bytes": 94371840,
+      "sha256": "3e0bf6af7df0de302a5ea22d904bedd225c0fcb12cc702a4b0212d0624e82114"
+    },
+    {
+      "name": "cache-009.part",
+      "bytes": 94371840,
+      "sha256": "8425bcd9192051447cf3fd632d9de48a73814b8c648906df3a4bfbde46423942"
+    },
+    {
+      "name": "cache-010.part",
+      "bytes": 94371840,
+      "sha256": "dc99f933777f33070ace89fc0518627a2e5930d955b287572bc5bc6f1d4a87d2"
+    },
+    {
+      "name": "cache-011.part",
+      "bytes": 83847916,
+      "sha256": "4a66983eb0fd34e7e0908fd7bbc284567a09441dab3ed31303d3a7fda17c9193"
+    }
+  ],
+  "total_bytes": 1027566316
+}
