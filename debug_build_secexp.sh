@@ -318,19 +318,25 @@ link_librime_plugin lua librime-lua
 
 [ ! -f "$PWD/app/src/main/python/aliyun_git.py" ] && wget -q -O "$PWD/app/src/main/python/aliyun_git.py" https://github.com/QGB/git.bat/raw/refs/heads/master/aliyun_git.py || true
 
-# 构建缓存恢复后刷新原生构建产物 mtime：
-# 缓存里的 app/.cxx、app/build/intermediates/cxx 是 tar -x -m 解出来的
-# （mtime=解包时刻），而 snappy/librime/插件源码是 restore 之后才 clone 的，
-# mtime 比缓存产物新，ninja 会误判所有 .o/.so 需要重编。这里在源码全部准备完后
-# 把产物 mtime 刷新到当前时间；只有 restore 写了标记才执行，正常构建不受影响。
+# 构建缓存恢复后复用原生产物：
+# 1) 缓存里的 app/.cxx 用 pax 格式原样保留了构建时的纳秒 mtime，AGP 的
+#    configure_fingerprint.bin 和 ninja 的 .ninja_deps 都依赖这些时间戳，所以
+#    这里不能再统一 touch 产物或 .cxx 目录；
+# 2) restore 之后才 clone 的 snappy/librime 等原生源码、以及新机器刚 clone 的
+#    主仓源码，mtime 都是当前时间，比缓存里的 .o 新，ninja 会误判需要重编。
+#    这里把 app/src/main/jni 下所有文件 mtime 调旧，再按 configure_fingerprint.bin
+#    把 CMakeLists/.cmake 还原成缓存构建时的时间（AGP configure 指纹要求）。
+# 只有 restore 写了标记且缓存提交与当前 HEAD 一致才执行，正常构建不受影响。
 CACHE_RESTORED_MARKER="$WORKSPACE_DIR/.xime_build_cache_restored"
 if [[ -f "$CACHE_RESTORED_MARKER" ]]; then
-    for native_dir in "$PROJECT_DIR/app/.cxx" "$PROJECT_DIR/app/build/intermediates/cxx"; do
-        if [[ -d "$native_dir" ]]; then
-            find "$native_dir" -exec touch -c -- {} + 2>/dev/null || true
-        fi
-    done
-    echo "已刷新原生构建产物 mtime（复用构建缓存）"
+    if [[ "$(cat "$CACHE_RESTORED_MARKER" 2>/dev/null || true)" == "1" ]]; then
+        NATIVE_OLD_STAMP="2020-01-01 00:00:00 UTC"
+        find "$PROJECT_DIR/app/src/main/jni" -type f -exec touch -d "$NATIVE_OLD_STAMP" -- {} + 2>/dev/null || true
+        python3 "$PROJECT_DIR/scripts/push_build_cache.py" apply-mtimes || echo "警告: 还原 CMake configure mtime 失败，原生部分可能重新编译。" >&2
+        echo "已调旧原生源码 mtime 并还原 CMake configure mtime（复用构建缓存）"
+    else
+        echo "构建缓存提交与当前 HEAD 不一致，原生产物会重新编译"
+    fi
     rm -f "$CACHE_RESTORED_MARKER" || true
 fi
 # ============================================================

@@ -17,10 +17,13 @@
     results.bin）：Gradle 9.x 没有顶层 transforms/metadata.bin，只收元数据或只靠
     build_xime_home 仓库里被 *.bin 忽略的残缺目录，Gradle 都认不出，AGP artifact
     transforms 会全部重跑
-  * tar 保留/重置 mtime，解包时统一取当前时间，让 ninja 看到的产物比源码新
-  * 恢复成功后写 .xime_build_cache_restored 标记，debug_build_secexp.sh 在
-    clone 完 snappy/librime 等原生依赖源码后刷新 .cxx 产物 mtime，避免新 clone
-    的源码比缓存产物新导致 ninja 全量重编
+  * tar 使用 pax 格式打包并保留纳秒 mtime，解包时不重置 mtime：AGP 的
+    configure_fingerprint.bin 记录 size+mtime，ninja 的 .ninja_deps 记录产物
+    mtime，只有原样保留这些时间戳才能让 configure/ninja 认为无需重配重编
+  * 恢复成功后写 .xime_build_cache_restored 标记（1=缓存提交与 HEAD 一致且
+    构建根目录未变），debug_build_secexp.sh 在 clone 完 snappy/librime 等源码后
+    把原生源码 mtime 统一调旧，再按 configure_fingerprint.bin 还原 CMake 配置
+    相关文件的 mtime，避免 ninja 全量重编和 AGP 判定 LAST_MODIFIED_CHANGED
 
 用法：
     python3 scripts/push_build_cache.py push       # 在热态机器上采集并推送缓存
@@ -179,7 +182,7 @@ def pick_codec():
 
 
 def make_archive(home: Path, items, excludes, out_path: Path, compress_cmd):
-    tar_cmd = ["tar", "-C", str(home), "--ignore-failed-read", "-cf", "-"]
+    tar_cmd = ["tar", "--format=pax", "-C", str(home), "--ignore-failed-read", "-cf", "-"]
     for pattern in excludes:
         tar_cmd += ["--exclude", pattern]
     tar_cmd += items
@@ -366,6 +369,131 @@ def relocate(home: Path, old_home: str) -> int:
     return touched
 
 
+# ---------------------------------------------------------------- AGP 配置指纹
+
+def _read_varint(buf, pos):
+    value = 0
+    shift = 0
+    while True:
+        byte = buf[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return value, pos
+        shift += 7
+
+
+def _parse_proto(buf):
+    fields = []
+    pos = 0
+    while pos < len(buf):
+        key, pos = _read_varint(buf, pos)
+        field, wire = key >> 3, key & 7
+        if wire == 0:
+            value, pos = _read_varint(buf, pos)
+            fields.append((field, value))
+        elif wire == 2:
+            length, pos = _read_varint(buf, pos)
+            fields.append((field, buf[pos:pos + length]))
+            pos += length
+        else:
+            break
+    return fields
+
+
+def _fingerprint_path(msg):
+    fields = _parse_proto(msg)
+    if len(fields) != 1 or fields[0][0] != 1 or not isinstance(fields[0][1], bytes):
+        return None
+    value = fields[0][1]
+    if value.startswith(b"/"):
+        try:
+            return value.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    try:
+        sub = _parse_proto(value)
+        if sub and isinstance(sub[0][1], bytes) and sub[0][1].startswith(b"/"):
+            return sub[0][1].decode("utf-8")
+    except Exception:
+        return None
+    return None
+
+
+def parse_configure_fingerprint(path: Path):
+    """解析 AGP 的 configure_fingerprint.bin，返回 [(文件路径, size, mtime_ms), ...]。"""
+    data = path.read_bytes()
+    newline = data.find(bytes([10]))
+    if newline < 0:
+        return []
+    pos = newline + 1
+    messages = []
+    while pos < len(data):
+        length, pos = _read_varint(data, pos)
+        messages.append(data[pos:pos + length])
+        pos += length
+    entries = []
+    index = 0
+    while index < len(messages):
+        file_path = _fingerprint_path(messages[index])
+        if file_path is None:
+            index += 1
+            continue
+        fingerprint = None
+        cursor = index + 1
+        while cursor < min(len(messages), index + 5):
+            fields = _parse_proto(messages[cursor])
+            if [f for f, _ in fields] == [1, 2, 3, 4] and all(isinstance(v, int) for _, v in fields):
+                fingerprint = {f: v for f, v in fields}
+                break
+            if _fingerprint_path(messages[cursor]) is not None:
+                break
+            cursor += 1
+        if fingerprint is None:
+            index += 1
+            continue
+        entries.append((file_path, fingerprint[3], fingerprint[4]))
+        index = cursor + 1
+    return entries
+
+
+def apply_fingerprint_mtimes(home: Path):
+    """按 configure_fingerprint.bin 还原文件 mtime，让 AGP 认为 CMake 配置未变化。
+
+    snappy/librime 等原生源码在 restore 之后 clone，mtime 是当前时间，而指纹记录
+    的是缓存构建时的时间；AGP 的 configureCMake 任务据此判定 LAST_MODIFIED_CHANGED，
+    会清空 .cxx 配置目录并重新 cmake/ninja。按指纹记录的 size+mtime 还原
+    （size 不一致说明源码确实变了，跳过让 AGP 重配）。只还原指纹列出的配置相关
+    文件（CMakeLists.txt/.cmake 等），.cc/.h 和 .o/.so 等产物不在此列。
+    """
+    changed = 0
+    skipped = 0
+    cxx_root = home / "xime" / "app" / ".cxx"
+    if not cxx_root.is_dir():
+        return changed, skipped
+    for fingerprint_file in sorted(cxx_root.rglob("configure_fingerprint.bin")):
+        try:
+            entries = parse_configure_fingerprint(fingerprint_file)
+        except Exception:
+            continue
+        for file_path, size, mtime_ms in entries:
+            path = Path(file_path)
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            if stat.st_size != size:
+                skipped += 1
+                continue
+            nanoseconds = mtime_ms * 1000000
+            try:
+                os.utime(path, ns=(nanoseconds, nanoseconds))
+                changed += 1
+            except OSError:
+                skipped += 1
+    return changed, skipped
+
+
 def command_restore(args):
     project = project_dir()
     home = project.parent
@@ -411,7 +539,7 @@ def command_restore(args):
         unpack_started = time.time()
         decomp = subprocess.Popen(decompress + [str(archive)], stdout=subprocess.PIPE)
         untar = subprocess.Popen(
-            ["tar", "-x", "-m", "-C", str(home), "-f", "-"],
+            ["tar", "-x", "-p", "-C", str(home), "-f", "-"],
             stdin=decomp.stdout,
         )
         assert decomp.stdout is not None
@@ -431,22 +559,33 @@ def command_restore(args):
 
         cached_commit = manifest.get("source_commit", "")
         head_commit = git_output(["rev-parse", "HEAD"], project)
-        if cached_commit and head_commit and cached_commit != head_commit:
+        commit_match = bool(cached_commit and head_commit and cached_commit == head_commit)
+        if cached_commit and head_commit and not commit_match:
             log(
                 f"      注意: 缓存来自提交 {cached_commit[:12]}，当前 HEAD 为 {head_commit[:12]}，"
                 "源码有差异的任务会重新编译"
             )
 
-        # 写恢复标记：debug_build_secexp.sh 在 clone 完原生依赖源码后据此刷新
-        # app/.cxx、app/build/intermediates/cxx 的 mtime；写失败只影响速度
+        home_match = not old_home or str(home) == old_home
+        # 写恢复标记（1=提交一致且根目录未变，可复用原生产物；否则只复用其他产物）。
+        # debug_build_secexp.sh 在 clone 完原生依赖源码后据此把源码 mtime 调旧，
+        # 并按 configure_fingerprint.bin 还原配置相关文件 mtime；写失败只影响速度
         try:
-            (home / CACHE_MARKER).write_text(time.strftime("%Y-%m-%d %H:%M:%S"), encoding="utf-8")
+            marker_value = "1" if commit_match and home_match else "0"
+            (home / CACHE_MARKER).write_text(marker_value, encoding="utf-8")
         except OSError as exc:
             log(f"      警告: 写入缓存恢复标记失败（不影响构建）: {exc}")
 
         log(f"恢复完成，总用时 {time.time() - started:.1f}s")
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def command_apply_mtimes(args):
+    project = project_dir()
+    home = project.parent
+    changed, skipped = apply_fingerprint_mtimes(home)
+    log(f"按 configure_fingerprint.bin 还原 {changed} 个文件 mtime（size 不匹配跳过 {skipped} 个）")
 
 
 def command_status(args):
@@ -458,11 +597,16 @@ def command_status(args):
 
 def main():
     parser = argparse.ArgumentParser(description="Xime 构建缓存搬运（build_cache 分支）")
-    parser.add_argument("action", choices=["push", "restore", "status"])
+    parser.add_argument("action", choices=["push", "restore", "status", "apply-mtimes"])
     parser.add_argument("--token", default=None, help="GitHub token；默认取 origin 里的 ghp_xxx 或环境变量 GHP")
     parser.add_argument("--jobs", type=int, default=8, help="restore 并行下载线程数")
     args = parser.parse_args()
-    {"push": command_push, "restore": command_restore, "status": command_status}[args.action](args)
+    {
+        "push": command_push,
+        "restore": command_restore,
+        "status": command_status,
+        "apply-mtimes": command_apply_mtimes,
+    }[args.action](args)
 
 
 if __name__ == "__main__":
