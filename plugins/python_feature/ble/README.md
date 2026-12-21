@@ -427,4 +427,26 @@ python rpc_demo.py ui-send  --topic <topic> --key <key> --text "RPC-测试"
 - 进程被系统回收后，模块状态（角色、统计、日志）会归零；先 `ui-role server`
   重建服务端即可。
 
+---
+
+## 13. BLE RPC 服务端（`ble_rpc.py`）
+
+复用 `feature_ble` 的 GATT Server / 4 字节大端分帧，在手机侧执行 ESP32-C3 发来的
+Python RPC 请求。模块名与 ESP32 侧一致为 `ble_rpc.py`，默认使用 unified 协议，
+双方共用 128-bit UUID `6d713a20-...` / `6d713a21-...` / `6d713a22-...`、
+4 字节大端分帧和 UTF-8 JSON envelope。默认使用独立 `PythonExecutor`（不阻塞
+MQTT/HTTP 主 RPC），接口与 ESP32 服务端对齐为 `serve()/stop()/status()`。
+
+```python
+import ble_rpc as br
+print(br.serve())         # 开启 GATT Server + 广播 + 后台轮询线程
+print(br.status())
+print(br.stop())
+```
+
+`start()` 保留为 `serve()` 的兼容别名。部署时直接覆盖到
+`/data/user/0/com.qgb.xime/files/site-packages/ble_rpc.py`，
+`sys.modules.pop` + `importlib.invalidate_caches()` 后重新 import 即可，无需重编 APK。
+默认无配对/无认证，正式对外使用前必须增加启用开关与 token/HMAC 校验。
+
 

@@ -172,6 +172,8 @@ RPC_CONFIG_ALIASES = {
     "client_stats_print_interval": ("client_print_interval", "cspi"),
     # [RPC 执行超时] 单条 MQTT/HTTP RPC 最长等待秒数；0 = 不超时。
     "rpc_exec_timeout": ("exec_timeout", "rpc_timeout"),
+    # [RPC 忙判定] 异步通道排队等执行权的宽限秒数；0 = 关闭（一直排队）。
+    "rpc_busy_grace": ("busy_grace", "exec_busy_grace"),
 }
 
 
@@ -200,6 +202,10 @@ def _default_rpc_config():
         # [RPC 执行超时] 单条 RPC 最长等待秒数（0=不超时，与 HTTP 的
         # rpc_timeout 对齐为 999s）。超时只回错误，不锁死执行器。
         "rpc_exec_timeout": 999,
+        # [RPC 忙判定] 上一个请求还在跑时，新请求最多等这么久执行权；
+        # 超时立刻回 busy 错误并作废（不执行），避免客户端干等到自己超时。
+        # 0 = 关闭忙判定，恢复"一直排队"的旧行为。
+        "rpc_busy_grace": 1.0,
     }
 
 
@@ -499,6 +505,9 @@ def _validate_rpc_config(config):
     # [RPC 执行超时] 0 = 不超时（纯 REPL 行为），因此用非负校验
     result["rpc_exec_timeout"] = _normalize_non_negative_seconds(
         result["rpc_exec_timeout"], "rpc_exec_timeout")
+    # [RPC 忙判定] 0 = 关闭（一直排队等执行权）
+    result["rpc_busy_grace"] = _normalize_non_negative_seconds(
+        result["rpc_busy_grace"], "rpc_busy_grace")
 
     # [客户端专属] null/空字符串表示「未设置」，由客户端继续回退；
     # 设置后必须是 >=0 的秒数（0=客户端关闭周期报告）。
@@ -558,6 +567,7 @@ def _json_rpc_config(config, broker_as_dsn=False):
         "stats_ping_interval": config["stats_ping_interval"],
         "client_stats_print_interval": config["client_stats_print_interval"],
         "rpc_exec_timeout": config["rpc_exec_timeout"],
+        "rpc_busy_grace": config["rpc_busy_grace"],
     }
 
 
@@ -1221,7 +1231,7 @@ def _read_request_topic_map(stored):
     """解析 request_topic_map：{"设备id": "别名/topic"} -> {设备id: topic}。
 
     可选顶层键（不进 _default_rpc_config），供多机共用一份 rpc.json 时按
-    U.get_machine_id() 输出的设备 id 区别各机器的 topic；key/value 都须是
+    Utils.get_machine_id() 输出的设备 id 区别各机器的 topic；key/value 都须是
     非空字符串，非法条目告警跳过，永不抛异常。
     """
     raw = stored.get("request_topic_map") if isinstance(stored, dict) else None
@@ -1241,33 +1251,33 @@ def _read_request_topic_map(stored):
     return topic_map
 
 
-# 设备 id 缓存：key 是 U 模块对象本身（测试用 mock 模块各算一份，天然隔离）
+# 设备 id 缓存：key 是 Utils 模块对象本身（测试用 mock 模块各算一份，天然隔离）
 _MACHINE_ID_CACHE = globals().setdefault("_MACHINE_ID_CACHE", {})
 
 
 def _machine_id_or_none():
     """本机设备 id（request_topic_map 的键）；拿不到返回 None，绝不抛异常。
 
-    成功结果按 U 模块对象缓存：Windows 上 get_machine_id() 要起两次 PowerShell
+    成功结果按 Utils 模块对象缓存：Windows 上 get_machine_id() 要起两次 PowerShell
     读 WMI（1~2 秒），而 load_rpc_config 会被频繁调用，不缓存等于每次读配置都
     等 WMI。失败不缓存，避免一次超时把 map 永久废掉。
     """
     try:
-        import U
+        import Utils
     except Exception as error:
         logger.warning("获取设备 id 失败（request_topic_map 按未命中处理）：%s", error)
         return None
-    if U in _MACHINE_ID_CACHE:
-        return _MACHINE_ID_CACHE[U]
+    if Utils in _MACHINE_ID_CACHE:
+        return _MACHINE_ID_CACHE[Utils]
     try:
-        machine_id = U.get_machine_id()
+        machine_id = Utils.get_machine_id()
         if not isinstance(machine_id, str) or not machine_id.strip():
             return None
         machine_id = machine_id.strip()
     except Exception as error:
         logger.warning("获取设备 id 失败（request_topic_map 按未命中处理）：%s", error)
         return None
-    _MACHINE_ID_CACHE[U] = machine_id
+    _MACHINE_ID_CACHE[Utils] = machine_id
     return machine_id
 
 
@@ -1320,7 +1330,7 @@ def _mapped_request_topic(stored):
     """
     topic_map = _read_request_topic_map(stored)
     if not topic_map:
-        return None                      # 空表不调 U.get_machine_id()，零回归
+        return None                      # 空表不调 Utils.get_machine_id()，零回归
     machine_id = _machine_id_or_none()
     if not machine_id:
         return None

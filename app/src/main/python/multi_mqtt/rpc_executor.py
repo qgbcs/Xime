@@ -57,6 +57,13 @@ _BUILTIN_NAMES = frozenset(dir(builtins))
 EXEC_POOL_WORKERS = 4
 EXEC_POOL_MAX_PENDING = 128
 
+# [忙判定] execute_async 排队等锁的宽限秒数：超过这个时间仍拿不到执行权，
+# 说明上一个请求还在跑，此时立刻回 ``busy`` 错误并**作废本次请求**（绝不
+# 晚到执行），而不是让客户端一直干等到自己的 timeout。异步通道客户端超时
+# 通常只有几十秒，而 rpc_exec_timeout 默认 999s，没有这道判定时"设备正忙"
+# 只能表现为"完全超时"。0 = 关闭忙判定（恢复旧行为：一直排队到拿到锁）。
+RPC_BUSY_GRACE = 1.0
+
 # RPC 执行期 stdout 捕获上限（字符数）。``io.StringIO`` 本身无上限，
 # 一句 ``while True: print(...)`` 就能在 #interrupt / 超时生效之前把进程
 # 内存打爆；超过上限后只保留前 RPC_STDOUT_MAX_CHARS 个字符，后续输出丢弃
@@ -858,6 +865,49 @@ class PythonExecutor:
         except Exception:
             traceback.print_exc()
 
+    @staticmethod
+    def _resolve_busy_grace(busy_grace):
+        """``busy_grace`` -> 秒数；``None``/非法值取模块默认，``<=0`` 关闭。"""
+        if busy_grace is None:
+            return RPC_BUSY_GRACE
+        try:
+            grace = float(busy_grace)
+        except (TypeError, ValueError):
+            return RPC_BUSY_GRACE
+        if grace != grace or grace == float("inf"):   # NaN / inf 不可作为等锁上限
+            return RPC_BUSY_GRACE
+        return grace
+
+    def _busy_payload(self, grace):
+        """构造"执行器忙"结果：本请求已拒绝，代码**不会**执行。
+
+        附上正在跑的请求首行与已运行时长，调用方据此判断是哪个请求占着，
+        不必再猜"是网络断了还是设备卡了"。
+        """
+        with self._active_lock:
+            active = dict(self._active) if self._active else None
+        detail = ""
+        running_for = None
+        head = None
+        if active:
+            started = active.get("started_at")
+            if isinstance(started, (int, float)):
+                running_for = round(max(0.0, time.monotonic() - started), 1)
+            head = active.get("code_head") or None
+            if head:
+                detail = f"；正在执行: {head!r}"
+            if running_for is not None:
+                detail += f"（已运行 {running_for}s）"
+        return {
+            "r": None, "stdout": "", "ok": False,
+            "error": (f"executor busy: 上一个请求仍在执行，等待执行权超过 {grace}s，"
+                      f"本请求已拒绝且不会执行{detail}；"
+                      f"可先发 #interrupt 中断该请求，或稍后重试"),
+            "busy": True,
+            "running_for": running_for,
+            "active_code_head": head,
+        }
+
     def _mark_active(self, tid, code=None):
         head = ""
         if isinstance(code, str) and code.strip():
@@ -1018,7 +1068,7 @@ class PythonExecutor:
 
     def execute_async(self, code, on_done, timeout=999, format_result=False,
                       alias=None, alias_params=None, alias_prefix=True,
-                      eval_last_expr=True, transient_r=False):
+                      eval_last_expr=True, transient_r=False, busy_grace=None):
         """异步执行 ``code``，立刻返回，结果经 ``on_done`` 回调一次。
 
         设计目的：MQTT 分发线程只做"收包 → 入队 → 立刻返回"，执行与回包
@@ -1030,7 +1080,14 @@ class PythonExecutor:
         - 超过 ``timeout``（>0 秒）：``ok=False, still_running=True`` 的超时
           结果，代码继续在后台运行（可用 :meth:`interrupt` 中断），迟到的
           真实结果不再回调；
+        - 排队等执行权超过 ``busy_grace``（>0 秒）：``ok=False, busy=True``
+          的拒绝结果，本次代码**不会执行**（不会晚到产生副作用），回包里带
+          正在跑的代码首行与已运行时长，便于调用方判断是哪个请求占着；
         - ``timeout`` 为 ``None`` 或 ``0``：不设超时，只等真实结果。
+
+        ``busy_grace`` 为 ``None`` 时取模块默认 :data:`RPC_BUSY_GRACE`
+        （1s）；``<=0`` 关闭忙判定（一直排队等锁，旧行为）。为避免把"没执行"
+        误报成"仍在后台运行"，宽限会被夹到 ``timeout`` 的一半以内。
 
         返回 ``True`` 表示已受理（结果一定回调），``False`` 表示队列已满
         （此时 on_done 已收到 busy 错误）。
@@ -1041,6 +1098,16 @@ class PythonExecutor:
             return False
         if alias is None:
             alias = self.alias
+        grace = self._resolve_busy_grace(busy_grace)
+        if grace > 0:
+            try:
+                limit = float(timeout) if timeout is not None else 0.0
+            except (TypeError, ValueError):
+                limit = 0.0
+            if limit > 0:
+                # 忙判定必须早于总超时：否则本请求明明没执行，客户端却会收到
+                # "timed out + still_running"（代码其实没在跑）的误导性回包。
+                grace = min(grace, limit / 2.0)
 
         state = {"fired": False}
         state_lock = threading.Lock()
@@ -1079,7 +1146,16 @@ class PythonExecutor:
             return False
 
         def _job():
-            with self.lock:
+            # 忙判定：等锁超过宽限就立刻拒绝并作废，绝不晚到执行。
+            if grace > 0:
+                if not self.lock.acquire(timeout=grace):
+                    _fire(self._busy_payload(grace))
+                    return
+            else:
+                self.lock.acquire()
+            result = {"r": None, "stdout": "", "ok": False,
+                      "error": "executor internal: job did not produce result"}
+            try:
                 self._mark_active(threading.get_ident(), code)
                 try:
                     with self._checkpoint_guard():
@@ -1092,6 +1168,8 @@ class PythonExecutor:
                               "error": traceback.format_exc()}
                 finally:
                     self._clear_active()
+            finally:
+                self.lock.release()
             _fire(result)
 
         if not _get_exec_pool().submit(_job):

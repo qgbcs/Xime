@@ -1873,7 +1873,12 @@ class MultiMQTTManager:
                     f"⚠️ [{host}] 拒绝处理: req_id 长度超限 (len={len(req_id)} > {self.MAX_REQ_ID_LEN})"
                 )
                 return
-            if req_id and not self.dedup_cache.add_if_not_exists(req_id):
+            # 去重键带 topic：请求（含同进程共享底层时的自身请求回环）与
+            # 回包可能共用同一个 req_id，但分属 request/reply 两个 topic；
+            # 按 topic 隔离去重避免回包被请求的占坑记录吞掉，同一 topic 上
+            # 多 broker 重复副本的去重语义不变。
+            if req_id and not self.dedup_cache.add_if_not_exists(
+                    f"{msg.topic}\x00{req_id}"):
                 return
             
             # --- ECDSA 验证防重放核心逻辑 ---

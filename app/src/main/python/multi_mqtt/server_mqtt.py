@@ -24,6 +24,7 @@ from ecdsa import VerifyingKey# multi_mqtt.py 自动检测依赖，应该放前�
 
 from rpc_executor import utc_ms,stime
 from rpc_executor import PythonExecutor#, format_result
+import rpc_executor as _rpc_executor
 import rpc_config as _rpc_config  # 本模块下方 rpc_config=set_rpc_config 别名赋值会覆盖同名模块名，引用模块一律用 _rpc_config
 # rpc.json 配置层（默认值 / 校验 / 容错读 / 原子写 / 统一锁）已抽离到 rpc_config.py；
 # re-export 全部原名字，保持模块接口与远端 RPC 命名空间（PythonExecutor(globals=globals)）不变。
@@ -401,6 +402,7 @@ class MQTTServer:
         stats_print_interval=None,
         stats_ping_interval=None,
         rpc_exec_timeout=None,
+        rpc_busy_grace=None,
         rpc_config_source=None,
         rpc_config_path=None,
     ):
@@ -491,6 +493,20 @@ class MQTTServer:
             self.rpc_exec_timeout = float(self.rpc_exec_timeout)
         if self.rpc_exec_timeout < 0:
             self.rpc_exec_timeout = 0
+
+        # [RPC 忙判定] 上一个请求还在跑时，新请求最多等这么久执行权；
+        # 超时立刻回 busy 错误并作废本次请求（不执行）。0 = 关闭（一直排队）。
+        # 生效优先级：显式构造参数 > rpc.json > 模块默认（1s）。
+        self.rpc_busy_grace = (
+            self._rpc_config.get("rpc_busy_grace", _rpc_executor.RPC_BUSY_GRACE)
+            if rpc_busy_grace is None else rpc_busy_grace
+        )
+        if self.rpc_busy_grace is None:
+            self.rpc_busy_grace = _rpc_executor.RPC_BUSY_GRACE
+        else:
+            self.rpc_busy_grace = float(self.rpc_busy_grace)
+        if self.rpc_busy_grace < 0:
+            self.rpc_busy_grace = 0
 
         # --- [global_topic_list 定期报告] 状态（tick 由 _dispatch_loop 周期驱动，不另开线程） ---
         # 生效优先级：显式构造参数 > rpc.json（rpc_config_source）> 模块默认值；
@@ -709,6 +725,9 @@ class MQTTServer:
             # [RPC 执行超时] 热更新（0=不超时）；旧配置没有该键时保持原值
             if "rpc_exec_timeout" in candidate:
                 self.rpc_exec_timeout = float(candidate["rpc_exec_timeout"])
+            # [RPC 忙判定] 热更新（0=关闭）；旧配置没有该键时保持原值
+            if "rpc_busy_grace" in candidate:
+                self.rpc_busy_grace = max(0.0, float(candidate["rpc_busy_grace"]))
             gms = self
 
     def _apply_stats_settings(self, candidate):
@@ -927,10 +946,14 @@ class MQTTServer:
 
     def _submit_execution(self, net, reply_topic, rx_broker, req_id, code,
                           verify_enabled):
-        """把一次执行投递给线程池，并在完成/超时时按原协议回包。
+        """把一次执行投递给线程池，并在完成/超时/忙时按原协议回包。
 
         回包必须经"收到本请求的 manager"快照 ``net`` 发出（执行期间
         rpc_config 可能换掉 self.mqtt_net）。
+
+        [忙判定] 上一个请求仍在跑时，等执行权超过 ``rpc_busy_grace`` 就回
+        ``ok=False, busy=True`` 并作废本次请求（不执行）。这比让客户端等到
+        自己的 timeout 更有用：客户端能立刻区分"设备正忙"与"网络不通"。
         """
         def _reply(result):
             if not isinstance(result, dict):
@@ -957,6 +980,7 @@ class MQTTServer:
                 code, _reply,
                 timeout=self.rpc_exec_timeout,
                 format_result=True,
+                busy_grace=self.rpc_busy_grace,
             )
         except Exception:
             logger.exception("投递 RPC 执行失败: req_id=%s", req_id)
