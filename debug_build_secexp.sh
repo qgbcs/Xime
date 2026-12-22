@@ -86,6 +86,7 @@ ICON_MODE="$(python3 "$PROJECT_DIR/scripts/icon.py" apply \
     --icon "$APP_ICON_PATH" \
     --mode "$APP_ICON_MODE" \
     --res-dir "$ICON_DEBUG_RES" \
+    --main-res-dir "$PROJECT_DIR/app/src/main/res" \
     --version-code "$VERSION_CODE")"
 
 # ============================================================

@@ -72,6 +72,47 @@ _FIELD_GROUPS = (
 # 这些键在详情页有专门分组/卡片，不重复进「其它字段」
 _COVERED_KEYS = ("id", "task_id", "code", "last_result", "last_payload")
 
+# LocationEventMonitor 的 20 个 GPS/围栏/活动事件；其阈值是全局配置，不在任务字段里
+_LOCATION_EVENTS = frozenset((
+    "location_provider_enabled", "location_provider_disabled",
+    "location_changed", "location_moved", "location_still",
+    "location_first_fix", "location_lost", "location_accuracy_changed",
+    "geofence_enter", "geofence_exit", "geofence_dwell",
+    "activity_changed", "activity_started", "activity_stopped",
+    "gnss_started", "gnss_first_fix", "gnss_stopped",
+    "satellite_status_changed", "significant_motion", "distance_travelled",
+))
+
+# location_events.json 字段标签与单位（未列出的键仍会全部显示在下方）
+_LOCATION_CONFIG_FIELDS = (
+    ("move_meters", "移动触发阈值 move_meters", "m"),
+    ("still_meters", "静止阈值 still_meters", "m"),
+    ("still_seconds", "静止判定 still_seconds", "s"),
+    ("lost_seconds", "丢失判定 lost_seconds", "s"),
+    ("distance_travelled_interval_m", "累计里程步长", "m"),
+    ("min_time_ms", "最小定位间隔", "ms"),
+    ("min_distance_m", "最小定位距离", "m"),
+    ("max_accuracy_m", "最大精度误差", "m"),
+    ("accuracy_delta_m", "精度变化阈值", "m"),
+    ("changed_min_ms", "位置变化节流", "ms"),
+    ("tick_ms", "tick 间隔", "ms"),
+    ("satellite_interval_ms", "卫星统计间隔", "ms"),
+    ("providers", "定位 provider", ""),
+    ("significant_motion", "显著运动传感器", ""),
+    ("activity", "活动阈值 activity", ""),
+    ("fences", "围栏 fences", ""),
+)
+
+# 常见位置事件的触发语义提示（对应全局阈值）
+_LOCATION_EVENT_HINTS = {
+    "location_moved": "location_moved：距上次触发锚点 ≥ max(move_meters, 两处精度和)",
+    "location_still": "location_still：位移小于 still_meters 且持续 still_seconds",
+    "location_lost": "location_lost：超过 lost_seconds 无有效定位",
+    "location_accuracy_changed": "location_accuracy_changed：精度变化 ≥ accuracy_delta_m",
+    "distance_travelled": "distance_travelled：累计位移每满 distance_travelled_interval_m 触发一次",
+    "location_changed": "location_changed：受 min_time_ms / changed_min_ms 节流",
+}
+
 _KIND_LABEL = {
     "interval": "间隔", "cron": "cron", "daily": "每日",
     "at": "定时", "event": "事件",
@@ -229,6 +270,44 @@ def _pretty(value):
         except Exception:
             return text
     return text
+
+
+def _number_text(value):
+    """数字去掉无意义的小数尾巴：100.0 -> 100。"""
+    if isinstance(value, bool):
+        return _value_text(value)
+    if isinstance(value, (int, float)):
+        try:
+            number = float(value)
+            if number == int(number):
+                return str(int(number))
+            return ("%g" % number)
+        except Exception:
+            return _value_text(value)
+    return _value_text(value)
+
+
+def _with_unit(value, unit):
+    text = _number_text(value)
+    if not unit or text == "—":
+        return text
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return "%s %s" % (text, unit)
+    return text
+
+
+def _location_source_snapshot():
+    """读取 LocationEventMonitor 的全局配置与运行态；失败只降级返回错误文本。"""
+    try:
+        from java import jclass
+        cls = jclass("com.kingzcheung.xime.task.LocationEventMonitor")
+        raw_config = cls.getConfig()
+        raw_state = cls.getState()
+        config = json.loads(raw_config) if raw_config else {}
+        state = json.loads(raw_state) if raw_state else {}
+        return config, state, None
+    except BaseException as exc:
+        return None, {}, "%s: %s" % (type(exc).__name__, exc)
 
 
 def _schedule_text(task):
@@ -459,6 +538,9 @@ class _Page:
         self.detail_id = None
         self.detail_task = {}
         self.detail_history = []
+        self.detail_location = None
+        self.detail_location_state = {}
+        self.detail_location_error = None
         self.op_text = ""
         self._detail_token = 0
         self._back_dispatcher = None
@@ -934,6 +1016,9 @@ class _Page:
         self.detail_id = tid
         self.detail_task = self.tasks.get(tid) or {}
         self.detail_history = []
+        self.detail_location = None
+        self.detail_location_state = {}
+        self.detail_location_error = None
         self._detail_token += 1
         token = self._detail_token
         self._set_main_chrome(False)
@@ -941,6 +1026,7 @@ class _Page:
 
         def worker():
             task, history, error = {}, [], None
+            loc_cfg, loc_state, loc_error = None, {}, None
             try:
                 tm = _task_manager()
                 payload = tm.get_task(tid, include_code=True) or {}
@@ -955,6 +1041,9 @@ class _Page:
                     history = hist.get("entries") or []
                 except BaseException as exc:
                     _log("history", exc)
+                task_events = set(str(item) for item in (task.get("events") or []))
+                if task_events & _LOCATION_EVENTS:
+                    loc_cfg, loc_state, loc_error = _location_source_snapshot()
             except BaseException as exc:
                 error = "%s: %s" % (type(exc).__name__, exc)
 
@@ -966,6 +1055,9 @@ class _Page:
                     return
                 self.detail_task = task
                 self.detail_history = history
+                self.detail_location = loc_cfg
+                self.detail_location_state = loc_state or {}
+                self.detail_location_error = loc_error
                 self.render_detail()
 
             _post(apply)
@@ -1092,6 +1184,8 @@ class _Page:
                     card.addView(self._field_row(label, _value_text(value)))
                 body.addView(card)
 
+            self._render_event_sources(body, task)
+
             result_text = _pretty(task.get("last_result"))
             if result_text:
                 card = self._section("最近结果 last_result",
@@ -1125,6 +1219,56 @@ class _Page:
             body.addView(card)
         except Exception as error:
             _log("render detail", error)
+
+    def _render_event_sources(self, body, task):
+        """展示任务订阅事件的外部事件源配置（如 LocationEventMonitor 全局阈值）。
+
+        任务定义里只有事件名，像 location_moved 的 100m 属于全局配置
+        files/location_events.json，不在 task_manager.get_task() 字段中，
+        所以必须单独从事件源读取，避免详情页看起来少了参数。
+        """
+        events = [str(item) for item in (task.get("events") or []) if item]
+        if not events:
+            return
+        location_events = [item for item in events if item in _LOCATION_EVENTS]
+        if not location_events:
+            return
+        card = self._section(
+            "事件源配置 · 位置事件（全局）",
+            "LocationEventMonitor 全局参数，同一事件的所有订阅任务共享；任务本身不保存阈值")
+        if self.detail_location_error:
+            card.addView(self._field_row("读取失败", self.detail_location_error))
+            body.addView(card)
+            return
+        config = self.detail_location or {}
+        state = self.detail_location_state or {}
+        if state:
+            card.addView(self._field_row(
+                "监听状态", "运行中" if state.get("running") else "未运行"))
+            subscribed = state.get("subscribed") or []
+            card.addView(self._field_row(
+                "已订阅", "、".join(str(item) for item in subscribed) or "—"))
+            if state.get("pending") is not None:
+                card.addView(self._field_row("待发队列", "%s 条" % state.get("pending")))
+        for event_name in location_events:
+            hint = _LOCATION_EVENT_HINTS.get(event_name)
+            if hint:
+                view = self._text(hint, 11, _MUTED)
+                view.setPadding(0, _dp(self.context, 4), 0, 0)
+                card.addView(view)
+        if not config:
+            card.addView(self._field_row("配置", "（未读到位置事件配置）"))
+            body.addView(card)
+            return
+        covered = set()
+        for key, label, unit in _LOCATION_CONFIG_FIELDS:
+            covered.add(key)
+            if key in config:
+                card.addView(self._field_row(label, _with_unit(config.get(key), unit)))
+        for key in sorted(config):
+            if key not in covered:
+                card.addView(self._field_row(str(key), _value_text(config.get(key))))
+        body.addView(card)
 
     def _new_body(self):
         from android.widget import LinearLayout
