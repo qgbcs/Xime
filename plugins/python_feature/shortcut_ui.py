@@ -26,6 +26,7 @@
 import hashlib
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -100,7 +101,7 @@ def _normalize_color(value, default):
     return tuple(parts)
 
 
-def _save_bitmap_png(context, bitmap, prefix="icon"):
+def _save_bitmap_png(context, bitmap, prefix="icon", stamp=True):
     """把 Bitmap 存成应用私有 PNG，返回绝对路径（ShortcutManager 可读）。"""
     from android.graphics import Bitmap
     from java.io import FileOutputStream
@@ -108,7 +109,8 @@ def _save_bitmap_png(context, bitmap, prefix="icon"):
     out_dir = os.path.join(base, "icons")
     if not os.path.isdir(out_dir):
         os.makedirs(out_dir)
-    path = os.path.join(out_dir, "%s_%d.png" % (prefix, int(time.time() * 1000)))
+    name = ("%s_%d" % (prefix, int(time.time() * 1000))) if stamp else str(prefix)
+    path = os.path.join(out_dir, name + ".png")
     output = FileOutputStream(path)
     try:
         saved = bool(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
@@ -121,6 +123,18 @@ def _save_bitmap_png(context, bitmap, prefix="icon"):
 
 _ICON_BG_DEFAULT = "#1F2937"
 _ICON_FG_DEFAULT = "#FFFFFF"
+
+
+def _color_file_tag(a, r, g, b):
+    if a == 255:
+        return "#%02X%02X%02X" % (r, g, b)
+    return "#%02X%02X%02X%02X" % (a, r, g, b)
+
+
+def _safe_icon_name(text):
+    value = str(text or "").strip() or "纯色"
+    value = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", value).strip(". ") or "图标"
+    return value[:24]
 
 
 def _generate_icon_png(context, text="", bg=_ICON_BG_DEFAULT, fg=_ICON_FG_DEFAULT):
@@ -153,7 +167,12 @@ def _generate_icon_png(context, text="", bg=_ICON_BG_DEFAULT, fg=_ICON_FG_DEFAUL
         metrics = paint.getFontMetrics()
         baseline = size / 2.0 - (metrics.ascent + metrics.descent) / 2.0
         canvas.drawText(text, size / 2.0, baseline, paint)
-    return _save_bitmap_png(context, bitmap, "text" if text else "solid")
+    name = "%s—%s—%s" % (
+        _safe_icon_name(text),
+        _color_file_tag(bg_a, bg_r, bg_g, bg_b),
+        _color_file_tag(fg_a, fg_r, fg_g, fg_b),
+    )
+    return _save_bitmap_png(context, bitmap, name, stamp=False)
 
 
 def _resolve_icon_path(context, icon_path="", text="", bg=_ICON_BG_DEFAULT,
@@ -161,6 +180,8 @@ def _resolve_icon_path(context, icon_path="", text="", bg=_ICON_BG_DEFAULT,
     """新建 / 换图标共用：有 PNG 路径就直接用，否则按文字+背景/前景色生成 PNG。"""
     path = str(icon_path or "").strip()
     if path:
+        if path.startswith("res/drawable/"):
+            raise ValueError("这是 APK 内置资源，不是独立 PNG：%s；留空可按文字/颜色生成 PNG" % path)
         if not os.path.isfile(path):
             raise ValueError("图标文件不存在：%s" % path)
         return path
@@ -170,6 +191,159 @@ def _resolve_icon_path(context, icon_path="", text="", bg=_ICON_BG_DEFAULT,
     if str(text or "").strip():
         _normalize_color(fg_text, _ICON_FG_DEFAULT)
     return _generate_icon_png(context, text, bg_text, fg_text)
+
+
+def _icon_meta_file(context):
+    base = str(context.getFilesDir().getAbsolutePath())
+    return os.path.join(base, "icons", "sources.json")
+
+
+def _load_icon_meta(context):
+    try:
+        path = _icon_meta_file(context)
+        if not os.path.isfile(path):
+            return {}
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except Exception as error:
+        _log("load icon meta", error)
+        return {}
+
+
+def _save_icon_meta(context, data):
+    try:
+        path = _icon_meta_file(context)
+        directory = os.path.dirname(path)
+        if directory and not os.path.isdir(directory):
+            os.makedirs(directory)
+        temp = path + ".tmp"
+        with open(temp, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=1)
+        os.replace(temp, path)
+    except Exception as error:
+        _log("save icon meta", error)
+
+
+def _remember_icon(context, shortcut_id, icon_path, meta=None):
+    """记录每个图标 id 对应的 PNG 文件与来源（文字/纯色/选图等），供更换图标回显。"""
+    sid = str(shortcut_id or "").strip()
+    path = str(icon_path or "").strip()
+    if not sid or not path:
+        return
+    data = _load_icon_meta(context)
+    entry = dict(meta or {})
+    entry["path"] = path
+    entry["updated"] = int(time.time() * 1000)
+    data[sid] = entry
+    _save_icon_meta(context, data)
+
+
+def _infer_icon_path(context, row):
+    """历史图标兜底：先按生成时间戳找 files/icons，再按参数/标签匹配旧 shortcut_icons。"""
+    try:
+        base = str(context.getFilesDir().getAbsolutePath())
+        out_dir = os.path.join(base, "icons")
+        ts = int(row.get("ts") or 0)
+        best = ""
+        best_diff = None
+        if ts and os.path.isdir(out_dir):
+            for name in os.listdir(out_dir):
+                if not name.lower().endswith(".png"):
+                    continue
+                match = re.search(r"_(\d{13})\.png$", name)
+                if not match:
+                    continue
+                diff = abs(int(match.group(1)) - ts)
+                if diff <= 5000 and (best_diff is None or diff < best_diff):
+                    best = os.path.join(out_dir, name)
+                    best_diff = diff
+        if best:
+            return best
+        legacy_dir = os.path.join(base, "shortcut_icons")
+        if not os.path.isdir(legacy_dir):
+            return ""
+        haystack = ("%s %s" % (row.get("label") or "", row.get("args") or "")).lower()
+        best_score = 0
+        for name in os.listdir(legacy_dir):
+            if not name.lower().endswith((".png", ".jpg", ".jpeg")):
+                continue
+            stem = os.path.splitext(name)[0].lower()
+            score = 0
+            for part in re.split(r"[^a-z0-9]+", stem):
+                if len(part) < 2:
+                    continue
+                if part in haystack:
+                    score += len(part)
+                alpha = re.match(r"([a-z]+)", part)
+                if alpha and alpha.group(1) in haystack:
+                    score += len(alpha.group(1))
+            if score > best_score:
+                best = os.path.join(legacy_dir, name)
+                best_score = score
+        return best
+    except Exception as error:
+        _log("infer icon path", error)
+        return ""
+
+
+_RESOURCE_ICON_RULES = (
+    ("xime_midea_", "ic_shortcut_midea"),
+    ("xime_screen_off_", "ic_screen_off"),
+    ("screen_off_auto_ip", "ic_screen_off"),
+    ("screen_off_manual_ip", "ic_screen_off"),
+)
+
+
+def _resource_icon_source(context, row):
+    """识别 APK 内置 drawable 图标（如空调矢量图），返回其在 APK 内的资源路径。"""
+    try:
+        sid = str(row.get("id") or "")
+        resource_name = ""
+        for prefix, name in _RESOURCE_ICON_RULES:
+            if sid == prefix or sid.startswith(prefix):
+                resource_name = name
+                break
+        if not resource_name:
+            return ""
+        resources = context.getResources()
+        ident = resources.getIdentifier(resource_name, "drawable",
+                                        str(context.getPackageName()))
+        if ident <= 0:
+            return ""
+        return "res/drawable/%s.xml" % resource_name
+    except Exception as error:
+        _log("resource icon source", error)
+        return ""
+
+
+def _apply_icon_meta(context, row, meta_map):
+    row["icon_path"] = ""
+    row["icon_kind"] = ""
+    row["icon_text"] = ""
+    row["icon_bg"] = ""
+    row["icon_fg"] = ""
+    row["icon_resource"] = ""
+    entry = meta_map.get(row.get("id") or "") if isinstance(meta_map, dict) else None
+    if isinstance(entry, dict):
+        row["icon_path"] = str(entry.get("path") or "").strip()
+        row["icon_kind"] = str(entry.get("kind") or "").strip()
+        row["icon_text"] = str(entry.get("text") or "")
+        row["icon_bg"] = str(entry.get("bg") or "")
+        row["icon_fg"] = str(entry.get("fg") or "")
+        row["icon_resource"] = str(entry.get("resource") or "").strip()
+    if not row["icon_path"]:
+        resource = _resource_icon_source(context, row)
+        if resource:
+            row["icon_path"] = resource
+            row["icon_kind"] = "resource"
+            row["icon_resource"] = resource
+        else:
+            inferred = _infer_icon_path(context, row)
+            if inferred:
+                row["icon_path"] = inferred
+                row["icon_kind"] = "inferred"
+    return row
 
 
 def _color(value):
@@ -569,6 +743,7 @@ def _dialog_form(context, title, fields, on_submit, ok_text="确定",
                 button.setLayoutParams(params)
                 row.addView(button)
         for label, initial, hint in fields:
+            is_path = "路径" in str(label or "")
             name = TextView(context)
             name.setText(str(label))
             name.setTextSize(11.0)
@@ -578,11 +753,17 @@ def _dialog_form(context, title, fields, on_submit, ok_text="确定",
             edit = EditText(context)
             edit.setText(str(initial or ""))
             edit.setHint(str(hint or ""))
-            edit.setSingleLine(True)
+            edit.setSingleLine(not is_path)
             edit.setTextSize(14.0)
             edit.setTextColor(_color(_INK))
             edit.setHintTextColor(_color(_MUTED))
-            edit.setInputType(InputType.TYPE_CLASS_TEXT)
+            if is_path:
+                edit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE)
+                edit.setSingleLine(False)
+                edit.setMaxLines(4)
+                edit.setHorizontallyScrolling(False)
+            else:
+                edit.setInputType(InputType.TYPE_CLASS_TEXT)
             edit.setBackground(_rounded(context, _SOFT, 9))
             edit.setPadding(_dp(context, 10), _dp(context, 6), _dp(context, 10), _dp(context, 6))
             box.addView(edit, _lp(-1, -2))
@@ -757,6 +938,7 @@ def _read_shortcuts(context):
     flags = (int(sm_cls.FLAG_MATCH_PINNED) | int(sm_cls.FLAG_MATCH_DYNAMIC)
              | int(sm_cls.FLAG_MATCH_MANIFEST))
     rows = []
+    meta_map = _load_icon_meta(context)
     for info in _java_items(manager.getShortcuts(flags)):
         try:
             row = _info_row(info)
@@ -764,6 +946,7 @@ def _read_shortcuts(context):
             _log("read shortcut", error)
             continue
         if row.get("id"):
+            _apply_icon_meta(context, row, meta_map)
             rows.append(row)
     rows.sort(key=lambda item: (not item.get("enabled", True),
                                 -int(item.get("ts") or 0),
@@ -855,7 +1038,7 @@ def _build_target_intent(context, row, module, func, args, label=""):
     return intent
 
 
-def _update_shortcut(context, shortcut_id, label=None, icon_path=None):
+def _update_shortcut(context, shortcut_id, label=None, icon_path=None, icon_meta=None):
     """按 id 原地更新标签/图标：intent 原样回填，不传 icon 时保留原图标。"""
     from java import jclass
     from java.util import ArrayList
@@ -909,6 +1092,8 @@ def _update_shortcut(context, shortcut_id, label=None, icon_path=None):
         ok = bool(manager.updateShortcuts(batch))
     except Exception as error:
         return {"ok": False, "error": "%s: %s" % (type(error).__name__, error)}
+    if ok and icon_path:
+        _remember_icon(context, sid, icon_path, icon_meta)
     return {"ok": ok, "id": sid, "label": text, "icon": icon_note}
 
 
@@ -1017,7 +1202,8 @@ def _action_shortcut_id(module, func, args):
     return "xime_action_" + "".join("%02x" % b for b in bytearray(digest[:4]))
 
 
-def _create_shortcut(label, module, func, args, icon_path=None, icon_text=None):
+def _create_shortcut(label, module, func, args, icon_path=None, icon_text=None,
+                     icon_meta=None):
     """新建：复用 RpcUiController.createActionShortcut（需要前台 Activity 才能固定）。"""
     from java import jclass
     controller = jclass("com.kingzcheung.xime.util.RpcUiController")
@@ -1035,6 +1221,11 @@ def _create_shortcut(label, module, func, args, icon_path=None, icon_text=None):
         return {"ok": False, "error": text or "empty result"}
     if not isinstance(payload, dict):
         return {"ok": False, "error": "unexpected result: " + text[:200]}
+    if payload.get("ok") and payload.get("id") and icon_path:
+        try:
+            _remember_icon(_app_context(), payload.get("id"), icon_path, icon_meta)
+        except Exception as error:
+            _log("remember created icon", error)
     return payload
 
 
@@ -1961,24 +2152,54 @@ class _Page:
 
     def _change_icon(self, row):
         sid = str(row.get("id") or "")
+        current_path = str(row.get("icon_path") or "").strip()
+        current_kind = str(row.get("icon_kind") or "").strip()
+        is_resource = (current_kind == "resource"
+                       or bool(str(row.get("icon_resource") or "").strip()))
+        initial_text = str(row.get("icon_text") or "").strip()
+        initial_bg = str(row.get("icon_bg") or "").strip() or _ICON_BG_DEFAULT
+        initial_fg = str(row.get("icon_fg") or "").strip() or _ICON_FG_DEFAULT
+        path_label = "图片路径（当前来源）"
+        path_hint = "当前图标文件路径；改文字/颜色或留空会生成新 PNG，填新路径则直接用文件"
+        if is_resource:
+            path_label = "图片路径（APK 内置资源）"
+            path_hint = "APK 内置矢量资源；留空或改文字/颜色会生成新 PNG 替换"
+        elif not current_path:
+            path_hint = "当前图标来源未记录；留空则按下面文字/颜色生成 PNG"
         fields = (
-            ("图片路径（可选）", "", "完整 PNG/JPG 路径；填了直接用文件"),
-            ("图标文字", "", "留空 = 纯色图标；最多 4 字较清晰"),
-            ("背景颜色", _ICON_BG_DEFAULT, "如 #1F2937 或 1F2937"),
-            ("前景颜色", _ICON_FG_DEFAULT, "如 #FFFFFF 或 FFFFFF；纯色时忽略"),
+            (path_label, current_path, path_hint),
+            ("图标文字", initial_text, "留空 = 纯色图标；最多 4 字较清晰"),
+            ("背景颜色", initial_bg, "如 #1F2937 或 1F2937"),
+            ("前景颜色", initial_fg, "如 #FFFFFF 或 FFFFFF；纯色时忽略"),
         )
 
         def submit(values):
             values = list(values) + [""] * (4 - len(values))
             path, text, bg, fg = [str(v or "").strip() for v in values[:4]]
+            if is_resource and path == current_path and (
+                    text, bg, fg) == (initial_text, initial_bg, initial_fg):
+                _toast(self.context, "未修改，保留内置资源图标")
+                return
+            effective = path
+            if current_path and path == current_path:
+                if (text, bg, fg) != (initial_text, initial_bg, initial_fg):
+                    effective = ""
             try:
-                icon_path = _resolve_icon_path(self.context, path, text, bg, fg)
+                icon_path = _resolve_icon_path(self.context, effective, text, bg, fg)
             except Exception as error:
                 _toast(self.context, "生成图标失败：%s" % str(error)[:80])
                 return
+            if not effective:
+                icon_kind = "text" if text else "solid"
+            elif path and path != current_path:
+                icon_kind = "file"
+            else:
+                icon_kind = current_kind or "file"
+            meta = {"kind": icon_kind, "text": text, "bg": bg, "fg": fg}
             self._run_background(
                 "shortcut-icon",
-                lambda: _update_shortcut(self.context, sid, icon_path=icon_path))
+                lambda: _update_shortcut(self.context, sid, icon_path=icon_path,
+                                         icon_meta=meta))
 
         def pick_image():
             _PENDING_PICK["shortcut_id"] = sid
@@ -2379,17 +2600,23 @@ class _Page:
                 except Exception:
                     _toast(self.context, "参数不是合法 JSON")
                     return
+            icon_label_text = icon_text or label or "快捷动作"
             try:
                 resolved_icon = _resolve_icon_path(
-                    self.context, icon_path, icon_text or label or "快捷动作", bg, fg)
+                    self.context, icon_path, icon_label_text, bg, fg)
             except Exception as error:
                 _toast(self.context, "生成图标失败：%s" % str(error)[:80])
                 return
+            if icon_path:
+                created_meta = {"kind": "file", "text": icon_text, "bg": bg, "fg": fg}
+            else:
+                created_meta = {"kind": "text", "text": icon_label_text, "bg": bg, "fg": fg}
 
             def run():
                 try:
                     payload = _create_shortcut(label, module, func, args,
-                                               resolved_icon, icon_text or None)
+                                               resolved_icon, icon_text or None,
+                                               created_meta)
                 except BaseException as exc:
                     payload = {"ok": False,
                                "error": "%s: %s" % (type(exc).__name__, exc)}
@@ -2513,7 +2740,8 @@ def on_activity_result(context, request_code, result_code, data):
                 bitmap = Bitmap.createScaledBitmap(
                     bitmap, max(1, int(width * scale)), max(1, int(height * scale)), True)
             path = _save_bitmap_png(context, bitmap, "picked")
-            result = _update_shortcut(context, sid, icon_path=path)
+            result = _update_shortcut(context, sid, icon_path=path,
+                                      icon_meta={"kind": "picked"})
         except BaseException as exc:
             result = {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
 
@@ -2668,8 +2896,12 @@ def create_shortcut_action(label="快捷动作", module="feature_task_ui",
     未传 icon 时与页面新建/换图标共用 _resolve_icon_path，按文字+背景/前景色生成。"""
     try:
         context = _app_context()
-        path = _resolve_icon_path(context, icon, icon_text or label or "快捷动作", bg, fg)
-        return _rpc(_create_shortcut(label, module, func, args, path, icon_text))
+        icon_label_text = icon_text or label or "快捷动作"
+        path = _resolve_icon_path(context, icon, icon_label_text, bg, fg)
+        meta = {"kind": "file" if icon else "text",
+                "text": icon_text if icon else icon_label_text,
+                "bg": bg, "fg": fg}
+        return _rpc(_create_shortcut(label, module, func, args, path, icon_text, meta))
     except BaseException as exc:
         return _rpc({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)})
 
