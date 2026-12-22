@@ -1,9 +1,9 @@
 {
   "version": 2,
   "format": "chunked",
-  "created_at": "2026-12-20T22:56:52+0100",
+  "created_at": "2026-12-22T02:02:24+0100",
   "source_branch": "qgb",
-  "source_commit": "18305da568d24c40d8b6511251ec1281060ea8d6",
+  "source_commit": "6fd14cb8f2ce85b510c3ad348e0ed108c0d9ee03",
   "build_home": "/root/build_xime_home",
   "project": "xime",
   "codec": "zstd",
@@ -37,33 +37,33 @@
     },
     {
       "index": 1,
-      "name": "chunks/a219a941088ae684c198f5f58730299b2f80afeff44ee9e9be44643863983a11.zst",
-      "bytes": 762885,
-      "sha256": "a219a941088ae684c198f5f58730299b2f80afeff44ee9e9be44643863983a11",
+      "name": "chunks/8bf8777ea0eee2e27788328ee9ba3de321382734c920d625ac81df21c497d9fe.zst",
+      "bytes": 762837,
+      "sha256": "8bf8777ea0eee2e27788328ee9ba3de321382734c920d625ac81df21c497d9fe",
       "raw_bytes": 10228854,
       "entries": 2980
     },
     {
       "index": 2,
-      "name": "chunks/0c62c1af739d10f03ec2e80b7d376ec92594b328656403031570362054d17008.zst",
-      "bytes": 2731241,
-      "sha256": "0c62c1af739d10f03ec2e80b7d376ec92594b328656403031570362054d17008",
-      "raw_bytes": 25840929,
+      "name": "chunks/2dcf498c05e534e471581dbbc25600b018334502397a1c4cd3432bce933171b8.zst",
+      "bytes": 2733819,
+      "sha256": "2dcf498c05e534e471581dbbc25600b018334502397a1c4cd3432bce933171b8",
+      "raw_bytes": 25891609,
       "entries": 1
     },
     {
       "index": 3,
-      "name": "chunks/4dd329311f25c62e5d30105ad3376086b88062182a64b19a9f41830a18665599.zst",
-      "bytes": 2118108,
-      "sha256": "4dd329311f25c62e5d30105ad3376086b88062182a64b19a9f41830a18665599",
-      "raw_bytes": 7211918,
+      "name": "chunks/86e726ff25ea00047bf0c84e688e621d5cb7339c3e3524757fb7e841b0535bc7.zst",
+      "bytes": 2162298,
+      "sha256": "86e726ff25ea00047bf0c84e688e621d5cb7339c3e3524757fb7e841b0535bc7",
+      "raw_bytes": 7543375,
       "entries": 262
     },
     {
       "index": 4,
-      "name": "chunks/7766832916c03f99b2ee2b1d5e8452b79c0e78abb983033f9f3900e333603cf5.zst",
-      "bytes": 7988438,
-      "sha256": "7766832916c03f99b2ee2b1d5e8452b79c0e78abb983033f9f3900e333603cf5",
+      "name": "chunks/14608a6aa3bb5a50720ff0aeeddd8d2fc43c20494bf87f3d3640093791009fda.zst",
+      "bytes": 7988445,
+      "sha256": "14608a6aa3bb5a50720ff0aeeddd8d2fc43c20494bf87f3d3640093791009fda",
       "raw_bytes": 23750343,
       "entries": 1503
     },
@@ -365,10 +365,10 @@
     },
     {
       "index": 42,
-      "name": "chunks/40b5cf6d7efb6df6c3020c293933551d1ae3c2406f69f87b99e6e7280aecadfb.zst",
-      "bytes": 6205448,
-      "sha256": "40b5cf6d7efb6df6c3020c293933551d1ae3c2406f69f87b99e6e7280aecadfb",
-      "raw_bytes": 27879772,
+      "name": "chunks/042e8032d068db926728a8dc46a4668976949801b6e6a83394fe572578f5f3b3.zst",
+      "bytes": 6292364,
+      "sha256": "042e8032d068db926728a8dc46a4668976949801b6e6a83394fe572578f5f3b3",
+      "raw_bytes": 28386504,
       "entries": 516
     },
     {
@@ -381,10 +381,10 @@
     },
     {
       "index": 44,
-      "name": "chunks/1401bf3fe797e259894e72741af4b4eebc77ecc30e7f251784ec9eb661016608.zst",
-      "bytes": 22196461,
-      "sha256": "1401bf3fe797e259894e72741af4b4eebc77ecc30e7f251784ec9eb661016608",
-      "raw_bytes": 139759056,
+      "name": "chunks/3a119f7c15cb78892b39b0369a0d410e6d1ce528165e975a7aed249034a0f3b8.zst",
+      "bytes": 22195355,
+      "sha256": "3a119f7c15cb78892b39b0369a0d410e6d1ce528165e975a7aed249034a0f3b8",
+      "raw_bytes": 139759629,
       "entries": 596
     },
     {
@@ -397,18 +397,18 @@
     },
     {
       "index": 46,
-      "name": "chunks/767b6374026cccccc087b7818a736acd93051e5d53415f6ac1170410946cfffa.zst",
-      "bytes": 37745136,
-      "sha256": "767b6374026cccccc087b7818a736acd93051e5d53415f6ac1170410946cfffa",
-      "raw_bytes": 267118866,
+      "name": "chunks/da8e8eb70d214a0da4768242b71e498d02bcba2654dc121a87d69caf0af421af.zst",
+      "bytes": 37925732,
+      "sha256": "da8e8eb70d214a0da4768242b71e498d02bcba2654dc121a87d69caf0af421af",
+      "raw_bytes": 267298815,
       "entries": 307
     },
     {
       "index": 47,
-      "name": "chunks/9f7bc5109064c6087c0a402cb30411887657663765069e607b3bab51b40e5973.zst",
-      "bytes": 43987757,
-      "sha256": "9f7bc5109064c6087c0a402cb30411887657663765069e607b3bab51b40e5973",
-      "raw_bytes": 56565489,
+      "name": "chunks/86dcafed97211a6408acd9de17127cb14b7400d61b5189f14f18b33a848fd3ad.zst",
+      "bytes": 43993135,
+      "sha256": "86dcafed97211a6408acd9de17127cb14b7400d61b5189f14f18b33a848fd3ad",
+      "raw_bytes": 56570268,
       "entries": 242
     },
     {
@@ -453,9 +453,9 @@
     },
     {
       "index": 53,
-      "name": "chunks/bdc5387a2d1c8d62b2103be8cad6d267c7b57b3fcda76d1d859268d113d773e5.zst",
-      "bytes": 8213765,
-      "sha256": "bdc5387a2d1c8d62b2103be8cad6d267c7b57b3fcda76d1d859268d113d773e5",
+      "name": "chunks/ccec1b7bb6cfcec95014816f0a0e795071bcdda637965c737fe3f506527e6eaf.zst",
+      "bytes": 8213742,
+      "sha256": "ccec1b7bb6cfcec95014816f0a0e795071bcdda637965c737fe3f506527e6eaf",
       "raw_bytes": 34117544,
       "entries": 106
     },
@@ -469,18 +469,18 @@
     },
     {
       "index": 55,
-      "name": "chunks/2cb9f864d0ca1bbeab27dbe1fb964868486d2af1ab4b9ee025a429bd4c85e3d9.zst",
-      "bytes": 21363377,
-      "sha256": "2cb9f864d0ca1bbeab27dbe1fb964868486d2af1ab4b9ee025a429bd4c85e3d9",
-      "raw_bytes": 63760433,
+      "name": "chunks/3fccd347eefe32719f1c7e0a43ede94b5d90d58505fb7606e089ac305acf629b.zst",
+      "bytes": 21367204,
+      "sha256": "3fccd347eefe32719f1c7e0a43ede94b5d90d58505fb7606e089ac305acf629b",
+      "raw_bytes": 63762489,
       "entries": 482
     },
     {
       "index": 56,
-      "name": "chunks/47c88fe0865e1e08b897f32f1398883b7128199af2776134bcdb5c64b35a2c0a.zst",
-      "bytes": 4446957,
-      "sha256": "47c88fe0865e1e08b897f32f1398883b7128199af2776134bcdb5c64b35a2c0a",
-      "raw_bytes": 14575720,
+      "name": "chunks/f571f84af6e0fb77376b72a41ed7f13379a389dbde497c71a51ec460914ddaac.zst",
+      "bytes": 6508616,
+      "sha256": "f571f84af6e0fb77376b72a41ed7f13379a389dbde497c71a51ec460914ddaac",
+      "raw_bytes": 16632703,
       "entries": 168
     },
     {
@@ -525,10 +525,10 @@
     },
     {
       "index": 62,
-      "name": "chunks/081ba804f0f940dd028bae33e4ffb5671ec865cbed58595df4f006d444523436.zst",
-      "bytes": 4278795,
-      "sha256": "081ba804f0f940dd028bae33e4ffb5671ec865cbed58595df4f006d444523436",
-      "raw_bytes": 14824305,
+      "name": "chunks/7733b464af672af739769e4933e383927e6694cfc2d6e925378fd7425133faa6.zst",
+      "bytes": 4281548,
+      "sha256": "7733b464af672af739769e4933e383927e6694cfc2d6e925378fd7425133faa6",
+      "raw_bytes": 14822519,
       "entries": 23
     },
     {
@@ -589,26 +589,26 @@
     },
     {
       "index": 70,
-      "name": "chunks/b69c826382bf880928c6d9110c2b7c8e78f8a7edc1916fa5c22733b7e2b6d5ca.zst",
-      "bytes": 3036408,
-      "sha256": "b69c826382bf880928c6d9110c2b7c8e78f8a7edc1916fa5c22733b7e2b6d5ca",
-      "raw_bytes": 9947087,
+      "name": "chunks/374169f3fb1485696fc8f9f76efda9949109736884c2a6c24fdec3ae29d6dfaf.zst",
+      "bytes": 3040044,
+      "sha256": "374169f3fb1485696fc8f9f76efda9949109736884c2a6c24fdec3ae29d6dfaf",
+      "raw_bytes": 9946378,
       "entries": 1141
     },
     {
       "index": 71,
-      "name": "chunks/ea95052b32def0a3f76338397cc284f92da66f7151f9dceee518dfca31fcafe2.zst",
-      "bytes": 3845736,
-      "sha256": "ea95052b32def0a3f76338397cc284f92da66f7151f9dceee518dfca31fcafe2",
-      "raw_bytes": 11145656,
-      "entries": 877
+      "name": "chunks/2e4bbf0279764490a5de2230fc73360118173bd3d2b2b76c5018fb3089834364.zst",
+      "bytes": 3846400,
+      "sha256": "2e4bbf0279764490a5de2230fc73360118173bd3d2b2b76c5018fb3089834364",
+      "raw_bytes": 11140352,
+      "entries": 874
     },
     {
       "index": 72,
-      "name": "chunks/f8ccfbf75428a11c0955dc2af50d4e7981c4d47b08df694e29d2bb1da781127a.zst",
-      "bytes": 2542033,
-      "sha256": "f8ccfbf75428a11c0955dc2af50d4e7981c4d47b08df694e29d2bb1da781127a",
-      "raw_bytes": 7551593,
+      "name": "chunks/130bbd79ee4158ff3a1c07459ceac0a31d7d8fc0d350d1c3711a2e50143db6e9.zst",
+      "bytes": 2546349,
+      "sha256": "130bbd79ee4158ff3a1c07459ceac0a31d7d8fc0d350d1c3711a2e50143db6e9",
+      "raw_bytes": 7554313,
       "entries": 241
     },
     {
@@ -653,10 +653,10 @@
     },
     {
       "index": 78,
-      "name": "chunks/8556e399b5b2680e5a6fe0a531bcd0ae9eabeb5186a9232f70e298b362a628f0.zst",
-      "bytes": 17173248,
-      "sha256": "8556e399b5b2680e5a6fe0a531bcd0ae9eabeb5186a9232f70e298b362a628f0",
-      "raw_bytes": 29908361,
+      "name": "chunks/df487feebaed7f888b5c3987dd6bb2c1b8971cf48ec54000b799016447f587cb.zst",
+      "bytes": 17275821,
+      "sha256": "df487feebaed7f888b5c3987dd6bb2c1b8971cf48ec54000b799016447f587cb",
+      "raw_bytes": 30305001,
       "entries": 286
     },
     {
@@ -709,27 +709,27 @@
     },
     {
       "index": 85,
-      "name": "chunks/2e87b4d962154b25866bbb032ea5caae5db6e0a0f03e5a1523b24e3798fe4e3f.zst",
-      "bytes": 6400961,
-      "sha256": "2e87b4d962154b25866bbb032ea5caae5db6e0a0f03e5a1523b24e3798fe4e3f",
-      "raw_bytes": 19070940,
+      "name": "chunks/06d9e68a6337216c998c79a9aa73c92df17f9e7f7c2212ff243bf5750e5a234f.zst",
+      "bytes": 6403270,
+      "sha256": "06d9e68a6337216c998c79a9aa73c92df17f9e7f7c2212ff243bf5750e5a234f",
+      "raw_bytes": 19078028,
       "entries": 914
     },
     {
       "index": 86,
-      "name": "chunks/8d1559cfb43dfe77aa7a9109a4d7890dbe44aa5d81c0ea4a5904fdb476cf0469.zst",
-      "bytes": 2349204,
-      "sha256": "8d1559cfb43dfe77aa7a9109a4d7890dbe44aa5d81c0ea4a5904fdb476cf0469",
-      "raw_bytes": 9547279,
+      "name": "chunks/a244ccc3ab4f78abfa0cb7eb9630c4546be22478580f3c4434ea440d09a3946f.zst",
+      "bytes": 2349335,
+      "sha256": "a244ccc3ab4f78abfa0cb7eb9630c4546be22478580f3c4434ea440d09a3946f",
+      "raw_bytes": 9547755,
       "entries": 849
     },
     {
       "index": 87,
-      "name": "chunks/92542365ef83342486907d54d47c0debc28a3baa78995a4aa1a04e2b9b98c1a9.zst",
-      "bytes": 6384192,
-      "sha256": "92542365ef83342486907d54d47c0debc28a3baa78995a4aa1a04e2b9b98c1a9",
-      "raw_bytes": 28159930,
-      "entries": 3130
+      "name": "chunks/c7349deddff87bc279752b32e5af376fd5aa3224e641f60aea00de6d7c7107d5.zst",
+      "bytes": 6385418,
+      "sha256": "c7349deddff87bc279752b32e5af376fd5aa3224e641f60aea00de6d7c7107d5",
+      "raw_bytes": 28158970,
+      "entries": 3127
     },
     {
       "index": 88,
@@ -1412,6 +1412,6 @@
       "entries": 1
     }
   ],
-  "total_bytes": 1036388679,
-  "total_raw_bytes": 3650058618
+  "total_bytes": 1038890261,
+  "total_raw_bytes": 3653589992
 }
