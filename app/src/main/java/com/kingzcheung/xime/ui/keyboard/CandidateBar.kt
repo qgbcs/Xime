@@ -368,12 +368,12 @@ fun CandidateBar(
                                 ?: Color.Unspecified
                             UiBadgeHost(
                                 target = UiOverrides.TARGET_CANDIDATE_LOGO,
-                                modifier = Modifier.size(28.dp)
+                                modifier = Modifier.size(32.dp)
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .size(28.dp)
-                                        .clip(RoundedCornerShape(14.dp))
+                                        .size(32.dp)
+                                        .clip(RoundedCornerShape(16.dp))
                                         .clickable { callbacks.onLogoClick?.invoke() },
                                     contentAlignment = Alignment.Center
                                 ) {
@@ -381,7 +381,7 @@ fun CandidateBar(
                                         painter = painterResource(R.drawable.ic_launcher_foreground),
                                         contentDescription = "${BuildConfig.APP_CHINESE_NAME} Logo",
                                         tint = logoTint,
-                                        modifier = Modifier.size(18.dp)
+                                        modifier = Modifier.size(24.dp)
                                     )
                                 }
                             }

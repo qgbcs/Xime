@@ -202,6 +202,16 @@ def write_foreground(icon: Path, res_dir: Path, version_code: str, main_res_dir=
 
         with Image.open(source) as image_source:
             image = image_source.convert("RGBA")
+        # adaptive 前景是 108dp 画布、有效内容仅居中 72dp，直接给候选栏用会显得很小；
+        # 裁掉透明留白并补成正方形，保证候选栏按图标尺寸完整显示主体。
+        bbox = image.getchannel("A").getbbox()
+        if bbox and bbox != (0, 0, image.width, image.height):
+            image = image.crop(bbox)
+        side = max(image.width, image.height)
+        if side != image.width or side != image.height:
+            canvas = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+            canvas.alpha_composite(image, ((side - image.width) // 2, (side - image.height) // 2))
+            image = canvas
         scale = FOREGROUND_MAX_SIZE / max(image.size)
         if scale < 1:
             size = (max(1, round(image.width * scale)), max(1, round(image.height * scale)))
