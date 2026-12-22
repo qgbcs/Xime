@@ -11,9 +11,10 @@
 
 本脚本把“热态”构建目录打包成分卷，推到 xime 仓库独立的 build_cache 分支：
   * 与 qgb 分支完全隔离，只放缓存，不放源码
-  * 内容寻址分卷：按条目路径哈希锚定分卷边界（大文件单独成卷），每个分卷
-    zstd 压缩后以 sha256 命名存入 cache/chunks/，清单 cache/manifest.json
-    记录顺序与校验值；不变的分卷文件名和内容都不变
+  * 内容寻址分卷：按条目路径哈希锚定分卷边界 + 单卷大小上限（大文件单独
+    成卷，ninja 日志/Gradle 账本等易变小文件单独走小卷），每个分卷 zstd
+    压缩后以 sha256 命名存入 cache/chunks/，清单 cache/manifest.json 记录
+    顺序与校验值；不变的分卷文件名和内容都不变
   * 普通 fast-forward 提交（不 force push）：push 前用 --filter=blob:none
     浅拉取远端提交/树，只提交新增或变化的分卷；git 只上传新分卷，旧分卷复用
   * 单卷远小于 GitHub 100MB 限制；restore 兼容旧的分卷 parts 清单格式
@@ -52,6 +53,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.error
@@ -64,8 +66,45 @@ BRANCH = "build_cache"
 CACHE_DIR = "cache"
 MANIFEST = f"{CACHE_DIR}/manifest.json"
 CHUNK_DIR = "chunks"
-CHUNK_HASH_BITS = 10  # 约 1/1024 个条目一个边界，分卷压缩后平均约 10MB
-LARGE_FILE_BYTES = 24 * 1024 * 1024  # 大文件单独成卷，避免单卷超过 GitHub 100MB 限制
+CHUNK_HASH_BITS = 9  # 约 1/512 个条目一个路径哈希锚点
+CHUNK_TARGET_BYTES = 8 * 1024 * 1024  # 常规分卷原始大小软上限，避免小改动重传几十 MB 的大卷
+LARGE_FILE_BYTES = 16 * 1024 * 1024  # 大文件单独成卷，避免单卷超过 GitHub 100MB 限制
+VOLATILE_TARGET_BYTES = 2 * 1024 * 1024  # 易变小文件分卷的原始大小软上限
+
+# 这些文件几乎每次构建都会重写（时间戳/账本/生成的元数据），但体积很小。
+# 依据 build_cache 历史：旧 chunk 42（Gradle 账本）在 12 次推送中变了 10 次，
+# chunk 44（仅 .ninja_log）变了 6 次且每次重传 22MB，chunk 4 仅目录 mtime 变化
+# 也触发 8MB 重传。这里把它们从常规分卷拆成独立小卷：变化时只重传自己的
+# 小卷，不会带着同目录下几十 MB 未变化的 .o/.a/jar/资源文件一起重传。
+# 注意不要把所有易变文件合成一个卷：实测合并后约 9MB，任何一个小变化都会
+# 重传整卷；按 2MB 原始大小上限拆开后单次只传 0.1~0.5MB 的小卷。
+VOLATILE_PATTERNS = [
+    "*/.ninja_log",
+    ".gradle/caches/*/fileHashes/*",
+    ".gradle/caches/*/file-changes/*",
+    ".gradle/caches/*/javaCompile/*",
+    ".gradle/caches/*/executionHistory/*",
+    ".gradle/caches/*/checksums/*",
+    "xime/.gradle/*/fileHashes/*",
+    "xime/.gradle/*/file-changes/*",
+    "xime/.gradle/*/executionHistory/*",
+    "xime/.gradle/*/checksums/*",
+    "xime/.gradle/buildOutputCleanup/*",
+    ".gradle/caches/*/transforms/*/metadata.bin",
+    ".gradle/caches/*/transforms/*/results.bin",
+    ".gradle/caches/*/transforms/*/transformed/output.bin",
+    ".gradle/caches/*/transforms/*/transformed/R_jar-snapshot.bin",
+    "xime/app/build/generated/*",
+    "xime/app/build/intermediates/cxx/*/*/logs/*/*",
+    "xime/app/build/python/check_build_python.py",
+    "xime/app/build/python/proguard-rules.pro",
+    "xime/app/build/intermediates/android_res_source_set_path_map/*/*/file-map.txt",
+    "xime/app/build/intermediates/local_only_symbol_list/*/*/R-def.txt",
+    "xime/app/build/intermediates/runtime_symbol_list/*/*/R.txt",
+    "xime/app/build/intermediates/stable_resource_ids_file/*/*/stableIds.txt",
+    "xime/app/build/intermediates/compile_and_runtime_r_class_jar/*/*/R.jar",
+    "xime/app/build/tmp/compileDebugJavaWithJavac/*",
+]
 RAW_HOST = "https://raw.githubusercontent.com"
 CACHE_MARKER = ".xime_build_cache_restored"
 # 缓存恢复时跳过了 CMake configure，但 Rime.cmake 会在 configure 时修补两份源码：
@@ -250,11 +289,38 @@ def collect_entries(home: Path, items, excludes):
     return entries
 
 
+def _is_volatile(rel: str) -> bool:
+    return any(fnmatch.fnmatch(rel, pattern) for pattern in VOLATILE_PATTERNS)
+
+
 def group_entries(home: Path, entries):
-    """内容寻址分卷：边界由条目路径哈希决定，增删文件不会移动其他文件所在分卷。"""
+    """内容寻址分卷：路径哈希锚点 + 单卷原始大小软上限；易变小文件单独成卷。
+
+    边界由条目路径哈希决定，增删文件不会移动其他文件所在分卷；软上限只负责
+    切分超大卷，避免几十 KB 的小改动重传整卷。易变小文件（ninja 日志、
+    Gradle 账本、生成的元数据等）单独走小卷，不会拖累同目录的大文件。
+    """
+    volatile = [rel for rel in entries if _is_volatile(rel)]
+    normal = [rel for rel in entries if not _is_volatile(rel)]
+    return (
+        _group_stream(home, normal, CHUNK_TARGET_BYTES)
+        + _group_stream(home, volatile, VOLATILE_TARGET_BYTES)
+    )
+
+
+def _group_stream(home: Path, entries, target_bytes: int):
     chunks = []
     current = []
+    current_bytes = 0
     mask = (1 << CHUNK_HASH_BITS) - 1
+
+    def flush():
+        nonlocal current, current_bytes
+        if current:
+            chunks.append(current)
+            current = []
+            current_bytes = 0
+
     for rel in entries:
         size = 0
         try:
@@ -264,41 +330,72 @@ def group_entries(home: Path, entries):
         except OSError:
             pass
         if size >= LARGE_FILE_BYTES:
-            if current:
-                chunks.append(current)
-                current = []
+            flush()
             chunks.append([rel])
             continue
+        if current and current_bytes + size > target_bytes:
+            flush()
         current.append(rel)
+        current_bytes += size
         digest = hashlib.sha256(rel.encode("utf-8")).digest()
         if int.from_bytes(digest[:4], "big") & mask == 0:
-            chunks.append(current)
-            current = []
-    if current:
-        chunks.append(current)
+            flush()
+    flush()
     return chunks
 
 
 def make_chunk_archive(home: Path, chunk_entries, list_path: Path, out_path: Path, compress_cmd):
-    with open(list_path, "wb") as handle:
-        for rel in chunk_entries:
-            handle.write(rel.encode("utf-8") + b"\0")
-    # pax 默认还会写 atime/ctime；ctime 在每次 restore/build 后都会变，会导致
-    # 全部条目所在分卷内容变化，必须删掉，只保留 mtime（纳秒精度）。
-    tar_cmd = [
-        "tar", "--format=pax", "--pax-option=delete=atime,delete=ctime",
-        "-C", str(home), "--ignore-failed-read",
-        "--no-recursion", "--null", "-T", str(list_path), "-cf", "-",
-    ]
+    """用 pax tar 流式打包一个分卷并压缩。
+
+    目录/软链的 mtime 统一写成 0：目录 mtime 会随子项增删变化，但构建工具
+    只看文件 mtime，把它固定下来可避免“只多了/少了文件就把整卷判为变化”。
+    普通文件保留纳秒级 mtime（通过 pax mtime 记录），AGP configure 指纹和
+    ninja deps 依赖这些时间戳判断是否需要重配/重编。
+    """
     with open(out_path, "wb") as sink:
-        tar_proc = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        zip_proc = subprocess.Popen(compress_cmd, stdin=tar_proc.stdout, stdout=sink)
-        assert tar_proc.stdout is not None
-        tar_proc.stdout.close()
-        rc_zip = zip_proc.wait()
-        rc_tar = tar_proc.wait()
-    if rc_zip != 0 or rc_tar not in (0, 1):
-        raise RuntimeError(f"分卷打包失败 tar_rc={rc_tar} zip_rc={rc_zip}")
+        zip_proc = subprocess.Popen(compress_cmd, stdin=subprocess.PIPE, stdout=sink)
+        assert zip_proc.stdin is not None
+        try:
+            with tarfile.open(fileobj=zip_proc.stdin, mode="w|", format=tarfile.PAX_FORMAT) as tar:
+                for rel in chunk_entries:
+                    path = home / rel
+                    try:
+                        st = path.lstat()
+                    except OSError:
+                        continue
+                    info = tarfile.TarInfo(rel)
+                    info.uid = 0
+                    info.gid = 0
+                    info.uname = "root"
+                    info.gname = "root"
+                    info.mode = stat.S_IMODE(st.st_mode)
+                    if stat.S_ISDIR(st.st_mode):
+                        info.type = tarfile.DIRTYPE
+                        info.size = 0
+                        info.mtime = 0
+                    elif stat.S_ISLNK(st.st_mode):
+                        info.type = tarfile.SYMTYPE
+                        info.linkname = os.readlink(path)
+                        info.size = 0
+                        info.mtime = 0
+                    elif stat.S_ISREG(st.st_mode):
+                        info.type = tarfile.REGTYPE
+                        info.size = st.st_size
+                        seconds, nanoseconds = divmod(st.st_mtime_ns, 1000000000)
+                        info.mtime = seconds
+                        if nanoseconds:
+                            info.pax_headers = {"mtime": f"{seconds}.{nanoseconds:09d}"}
+                        with open(path, "rb") as source:
+                            tar.addfile(info, source)
+                        continue
+                    else:
+                        continue
+                    tar.addfile(info)
+        finally:
+            zip_proc.stdin.close()
+            rc_zip = zip_proc.wait()
+    if rc_zip != 0:
+        raise RuntimeError(f"分卷打包失败 zip_rc={rc_zip}")
 
 
 def chunk_compress_cmd(codec: str):
@@ -399,7 +496,7 @@ def command_push(args):
     codec, _, _ = pick_codec()
     work = Path(tempfile.mkdtemp(prefix="xime-cache-", dir=os.environ.get("TMPDIR", "/tmp")))
     try:
-        log(f"[1/4] 扫描并打包分卷（{codec}，按路径哈希锚定边界）...")
+        log(f"[1/4] 扫描并打包分卷（{codec}，路径哈希锚点 + 大小上限 + 易变文件单独成卷）...")
         started = time.time()
         excludes = collect_excludes(project)
         entries = collect_entries(home, items, excludes)
