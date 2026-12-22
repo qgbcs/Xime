@@ -27,7 +27,7 @@ APP_NAME="${APP_CHINESE_NAME}输入法"
 APP_ICON_MODE="${APP_ICON_MODE:-auto}"
 
 #APP_NAME="${VERSION_CODE: -4}输入法"
-APP_ICON_PATH="${APP_ICON_PATH:-$PROJECT_DIR/app/src/main/res/drawable/ic_launcher_foreground.xml}"
+APP_ICON_PATH="${APP_ICON_PATH:-$PROJECT_DIR/app/icons/iFly_xunfei/1760.png}"
 
 PROJECT_NAME="${PROJECT_DIR##*/}"
 
