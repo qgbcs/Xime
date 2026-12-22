@@ -3493,21 +3493,6 @@ def _apply_orientation(context):
 
 def build_view(context):
     """FeedbackActivity.onCreate 主线程调用：只建 View，扫描/握手全在后台。"""
-    shortcut_args = _shortcut_args_from_intent(context)
-    if shortcut_args is not None:
-        # 桌面动作图标：不建页面，直接后台执行并 finish，Toast 文案由 Python 决定。
-        try:
-            app_context = context.getApplicationContext()
-        except Exception:
-            app_context = context
-        threading.Thread(target=_run_shortcut_headless, args=(app_context, shortcut_args),
-                         name="midea-shortcut", daemon=True).start()
-        try:
-            context.finish()
-        except Exception as error:
-            _log("shortcut finish", error)
-        from android.view import View
-        return View(context)
     page = _Page(context)
     _ACTIVE.clear()
     _ACTIVE["page"] = page
@@ -4075,20 +4060,31 @@ def _slow_toast(context, done, text, delay=8.0):
         _log("slow toast", error)
 
 
-_SHORTCUT_ARG_EXTRA = "python_args"
-
-
-def _shortcut_args_from_intent(context):
-    """FeedbackActivity 带 python_args 启动时返回参数串；普通打开页面返回 None。"""
+def shortcut_open(application_context, args="{}"):
+    """桌面图标目标：拉起 FeedbackActivity 的空调页面（通用 UI 宿主）。"""
     try:
-        intent = context.getIntent()
-        if intent is None:
-            return None
-        raw = intent.getStringExtra(_SHORTCUT_ARG_EXTRA)
-        return str(raw) if raw else None
-    except Exception as error:
-        _log("shortcut args", error)
-        return None
+        label = "空调"
+        try:
+            payload = json.loads(args) if isinstance(args, str) else (args or {})
+            if isinstance(payload, dict) and str(payload.get("label") or "").strip():
+                label = str(payload.get("label")).strip()
+        except Exception:
+            pass
+        from android.content import Intent
+        from android.net import Uri
+        from java import jclass
+
+        host = jclass("com.kingzcheung.xime.ui.feedback.FeedbackActivity")
+        intent = Intent(application_context, host)
+        intent.setData(Uri.parse("xime://feature/feature_midea"))
+        intent.addFlags(int(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        | int(Intent.FLAG_ACTIVITY_MULTIPLE_TASK))
+        intent.putExtra("python_module", "feature_midea")
+        intent.putExtra("python_module_label", label)
+        application_context.startActivity(intent)
+        return "opened"
+    except BaseException as exc:
+        return "error: %s: %s" % (type(exc).__name__, exc)
 
 
 def _shortcut_message(action, args):
@@ -4099,36 +4095,6 @@ def _shortcut_message(action, args):
     if action == "heat":
         return "制热%d度" % temp
     return "制冷%d度" % temp
-
-
-def _run_shortcut_headless(context, args_json):
-    """桌面图标点击执行：自己连空调、下发一帧，并把结果/错误文本透传到 Toast。"""
-    message = "快捷动作"
-    try:
-        args = json.loads(args_json or "{}")
-        if not isinstance(args, dict):
-            args = {}
-        action = str(args.get("action") or "").lower()
-        message = _shortcut_message(action, args)
-        mutate, detail = _shortcut_target(args)
-        if mutate is None:
-            _toast(context, "未知动作: %s" % action)
-            return
-        _ENGINE.start()
-        _ENGINE.attach(context, _refresh_page)
-        error = _shortcut_connect(context)
-        if error:
-            _ENGINE.note("快捷动作失败: %s" % error)
-            _toast(context, "%s 失败：%s" % (message, error))
-            return
-        _ENGINE.request(mutate, "快捷: %s" % detail)
-        payload = json.loads(_wait_state(15.0))
-        if payload.get("ok"):
-            _toast(context, message)
-        else:
-            _toast(context, "%s 失败：%s" % (message, payload.get("error") or "等待回包超时"))
-    except Exception as error:
-        _toast(context, "%s 失败：%s: %s" % (message, type(error).__name__, error))
 
 
 def open_midea(wait=8.0):

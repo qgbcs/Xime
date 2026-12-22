@@ -119,6 +119,13 @@ class XimeApplication : Application(), ImageLoaderFactory {
             }
             // 最早期：外置设置镜像恢复（外置为准），必须在任何业务读取 kime_settings 之前
             com.kingzcheung.xime.storage.SettingsMirror.reconcile(this)
+            // 旧版专用 Activity 已并入两个通用宿主：启动时原地迁移旧 pinned 快捷方式
+            try {
+                RpcUiController.migrateLegacyShortcuts()
+            } catch (t: Throwable) {
+                com.kingzcheung.xime.util.FileLogger.w(
+                    "XimeApp", "migrateLegacyShortcuts 失败: ${t.javaClass.simpleName}")
+            }
             startPythonRpc()
         } else {
             FileLogger.i(TAG, "Skip python rpc bootstrap in side process")

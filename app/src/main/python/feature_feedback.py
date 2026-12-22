@@ -846,3 +846,29 @@ def push_message(context, sender, text):
 def release_page(context=None):
     """Activity 销毁时解绑活跃页面，避免 RPC 写进已销毁的 View。"""
     _ACTIVE.clear()
+
+
+def shortcut_open(application_context, args="{}"):
+    """ShortcutActionActivity 动作入口：打开 FeedbackActivity 的问题反馈页面。"""
+    try:
+        label = "问题反馈"
+        try:
+            payload = json.loads(args) if isinstance(args, str) else (args or {})
+            if isinstance(payload, dict) and str(payload.get("label") or "").strip():
+                label = str(payload.get("label")).strip()
+        except Exception:
+            pass
+        from android.content import Intent
+        from android.net import Uri
+        from com.kingzcheung.xime.ui.feedback import FeedbackActivity
+
+        intent = Intent(application_context, FeedbackActivity)
+        intent.setData(Uri.parse("xime://feature/feature_feedback"))
+        intent.addFlags(int(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        | int(Intent.FLAG_ACTIVITY_MULTIPLE_TASK))
+        intent.putExtra("python_module", "feature_feedback")
+        intent.putExtra("python_module_label", label)
+        application_context.startActivity(intent)
+        return "opened"
+    except BaseException as exc:
+        return "error: %s: %s" % (type(exc).__name__, exc)

@@ -522,17 +522,9 @@
             android:noHistory="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
-        <!-- 桌面快捷方式点击宿主：只弹当前时间 Toast，无界面 -->
-        <activity
-            android:name=".ui.shortcut.ShortcutToastActivity"
-            android:excludeFromRecents="true"
-            android:exported="true"
-            android:noHistory="true"
-            android:taskAffinity="${applicationId}.shortcut"
-            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
-
         <!-- 桌面“动作”图标宿主：无界面，读 python_module/python_func/python_args
-             调 Python 后立即退出；exported=true 便于 adb shell am start 直接验证。 -->
+             调 Python 后立即退出；同时承接无 extra 的 ScreenOffAlias / TimeToastAlias 抽屉入口。
+             exported=true 便于 adb shell am start 直接验证。 -->
         <activity
             android:name=".ui.shortcut.ShortcutActionActivity"
             android:excludeFromRecents="true"
@@ -541,16 +533,7 @@
             android:taskAffinity="${applicationId}.shortcut_action"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
-        <!-- 关屏：普通点击执行；长按应用图标走 App Shortcuts 菜单。
-             独立 taskAffinity，避免关屏设置页成为设置页所在任务的根 -->
-        <activity
-            android:name=".ui.shortcut.ScreenOffActivity"
-            android:excludeFromRecents="true"
-            android:exported="true"
-            android:noHistory="true"
-            android:taskAffinity="${applicationId}.shortcut"
-            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
-
+        <!-- 关屏配置页：可见原生设置页；独立 taskAffinity，避免成为设置页所在任务的根 -->
         <activity
             android:name=".ui.shortcut.ScreenOffConfigActivity"
             android:exported="true"
@@ -559,12 +542,13 @@
             android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar"
             android:windowSoftInputMode="adjustResize" />
 
+        <!-- 关屏抽屉入口：普通点击走通用动作宿主；长按应用图标走 App Shortcuts 菜单 -->
         <activity-alias
             android:name=".ui.shortcut.ScreenOffAlias"
             android:exported="true"
             android:icon="@drawable/ic_screen_off"
             android:label="@string/screen_off_label"
-            android:targetActivity=".ui.shortcut.ScreenOffActivity">
+            android:targetActivity=".ui.shortcut.ShortcutActionActivity">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -574,21 +558,15 @@
                 android:resource="@xml/shortcuts_screen_off" />
         </activity-alias>
 
-        <!-- 应用列表入口：a空调 / a报时。别名只负责在抽屉里多一个图标，
-             点击行为与原来的桌面快捷方式保持一致；图标继承应用图标。 -->
-        <activity
-            android:name=".ui.shortcut.MideaEntryActivity"
-            android:excludeFromRecents="true"
-            android:exported="false"
-            android:noHistory="true"
-            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
-
+        <!-- 应用列表入口：a空调 / a报时。别名只负责在抽屉里多一个图标；
+             MideaAlias 直接进通用 Python UI 宿主，无 extra 由别名组件名映射模块；
+             TimeToastAlias 进通用动作宿主。 -->
         <activity-alias
             android:name=".ui.shortcut.MideaAlias"
             android:exported="true"
             android:icon="@drawable/ic_shortcut_midea"
             android:label="@string/midea_label"
-            android:targetActivity=".ui.shortcut.MideaEntryActivity">
+            android:targetActivity=".ui.feedback.FeedbackActivity">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -600,7 +578,7 @@
             android:exported="true"
             android:icon="@drawable/ic_shortcut_time"
             android:label="@string/time_toast_label"
-            android:targetActivity=".ui.shortcut.ShortcutToastActivity">
+            android:targetActivity=".ui.shortcut.ShortcutActionActivity">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

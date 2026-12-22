@@ -570,3 +570,29 @@ def build_view(context):
 def release_page(context=None):
     """Activity 销毁时调用；当前页面没有跨页状态需要解绑。"""
     pass
+
+
+def shortcut_open(application_context, args="{}"):
+    """ShortcutActionActivity 动作入口：打开 FeedbackActivity 的安全键盘演示页。"""
+    try:
+        label = "安全键盘"
+        try:
+            payload = json.loads(args) if isinstance(args, str) else (args or {})
+            if isinstance(payload, dict) and str(payload.get("label") or "").strip():
+                label = str(payload.get("label")).strip()
+        except Exception:
+            pass
+        from android.content import Intent
+        from android.net import Uri
+        from com.kingzcheung.xime.ui.feedback import FeedbackActivity
+
+        intent = Intent(application_context, FeedbackActivity)
+        intent.setData(Uri.parse("xime://feature/ui_6pw_HONOR_137"))
+        intent.addFlags(int(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        | int(Intent.FLAG_ACTIVITY_MULTIPLE_TASK))
+        intent.putExtra("python_module", "ui_6pw_HONOR_137")
+        intent.putExtra("python_module_label", label)
+        application_context.startActivity(intent)
+        return "opened"
+    except BaseException as exc:
+        return "error: %s: %s" % (type(exc).__name__, exc)

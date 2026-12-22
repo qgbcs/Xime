@@ -54,9 +54,16 @@ class FeedbackActivity : Activity() {
         }
     }
 
-    /** 当前页面归属的 Python 模块名：优先 data，其次 extra，缺省为反馈页。 */
+    /** 抽屉 activity-alias 不能携带 extra：按别名组件名映射到目标 Python 模块。 */
+    private fun aliasModule(): String? = when (intent?.component?.className?.substringAfterLast('.') ?: "") {
+        "MideaAlias" -> "feature_midea"
+        else -> null
+    }
+
+    /** 当前页面归属的 Python 模块名：别名映射优先，其次 data，其次 extra，缺省为反馈页。 */
     private fun moduleName(): String =
-        intent?.data?.lastPathSegment?.takeIf { it.isNotBlank() }
+        aliasModule()
+            ?: intent?.data?.lastPathSegment?.takeIf { it.isNotBlank() }
             ?: intent?.getStringExtra(EXTRA_MODULE)?.takeIf { it.isNotBlank() }
             ?: DEFAULT_MODULE
 
@@ -76,9 +83,7 @@ class FeedbackActivity : Activity() {
             ?.firstOrNull { info ->
                 val target = info.intent ?: return@firstOrNull false
                 // 只认“打开页面”的图标；动作图标（ShortcutActionActivity）不参与标题匹配
-                val pageTarget = target.component?.className?.let { name ->
-                    name == FeedbackActivity::class.java.name || name.endsWith("MideaEntryActivity")
-                } ?: false
+                val pageTarget = target.component?.className == FeedbackActivity::class.java.name
                 pageTarget && target.getStringExtra(EXTRA_MODULE) == module
             }
             ?.shortLabel?.toString()?.takeIf { it.isNotBlank() }
@@ -88,6 +93,12 @@ class FeedbackActivity : Activity() {
     private fun fallbackLabel(module: String): String = when (module) {
         "feature_midea" -> "空调"
         "feature_filebrowser" -> "文件"
+        "feature_ble" -> "蓝牙收发"
+        "feature_feedback" -> "问题反馈"
+        "feature_task_ui" -> "任务"
+        "feature_dpm" -> "DPM"
+        "shortcut_ui" -> "图标管理"
+        "ui_6pw_HONOR_137" -> "安全键盘"
         else -> DEFAULT_LABEL
     }
 

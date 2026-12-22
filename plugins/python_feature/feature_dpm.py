@@ -1812,19 +1812,31 @@ def shortcut_open(application_context, args="{}"):
     ShortcutActionActivity 调用签名是 func(applicationContext, argsJson)，没有 Activity，
     所以必须自己拼 Intent 并加 FLAG_ACTIVITY_NEW_TASK。
     """
-    from android.content import Intent
-    from android.net import Uri
-    from com.kingzcheung.xime.ui.feedback import FeedbackActivity
+    try:
+        label = "DPM"
+        try:
+            payload = json.loads(args) if isinstance(args, str) else (args or {})
+            if isinstance(payload, dict) and str(payload.get("label") or "").strip():
+                label = str(payload.get("label")).strip()
+        except Exception:
+            pass
+        from android.content import Intent
+        from android.net import Uri
+        from com.kingzcheung.xime.ui.feedback import FeedbackActivity
 
-    intent = Intent(application_context, FeedbackActivity)
-    intent.setData(Uri.parse("xime://feature/feature_dpm"))
-    # CLEAR_TASK：热更新后强制重建页面，否则会复用上一次的旧 View
-    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK)
-    intent.putExtra("python_module", "feature_dpm")
-    intent.putExtra("python_module_label", "DPM")
-    application_context.startActivity(intent)
-    _note("shortcut_open", args, ok=True, detail="已拉起 feature_dpm 页面")
-    return "opened"
+        intent = Intent(application_context, FeedbackActivity)
+        intent.setData(Uri.parse("xime://feature/feature_dpm"))
+        # CLEAR_TASK：热更新后强制重建页面，否则会复用上一次的旧 View
+        intent.addFlags(int(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        | int(Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        intent.putExtra("python_module", "feature_dpm")
+        intent.putExtra("python_module_label", label)
+        application_context.startActivity(intent)
+        _note("shortcut_open", args, ok=True, detail="已拉起 feature_dpm 页面")
+        return "opened"
+    except BaseException as exc:
+        _note("shortcut_open", args, ok=False, detail=str(exc))
+        return "error: %s: %s" % (type(exc).__name__, exc)
 
 
 def status():

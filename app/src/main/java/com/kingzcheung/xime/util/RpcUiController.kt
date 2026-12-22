@@ -1020,10 +1020,7 @@ object RpcUiController {
             return errorResult("shortcut_requires_android_8")
         }
         val title = label.trim().ifBlank { "当前时间" }
-        val target = Intent(appContext, com.kingzcheung.xime.ui.shortcut.ShortcutToastActivity::class.java).apply {
-            action = Intent.ACTION_VIEW
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-        }
+        val target = actionIntent(appContext, "feature_shortcut", "show_time_action")
         val customBitmap = iconPath?.takeIf { it.isNotBlank() }
             ?.let { path -> runCatching { BitmapFactory.decodeFile(path) }.getOrNull() }
         val iconBitmap = customBitmap ?: buildClockIcon()
@@ -1066,10 +1063,7 @@ object RpcUiController {
             return errorResult("shortcut_requires_android_8")
         }
         val title = label.trim().ifBlank { "关屏" }
-        val target = Intent(appContext, com.kingzcheung.xime.ui.shortcut.ScreenOffActivity::class.java).apply {
-            action = Intent.ACTION_VIEW
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-        }
+        val target = actionIntent(appContext, "feature_shortcut", "run_screen_off_action")
         val customBitmap = iconPath?.takeIf { it.isNotBlank() }
             ?.let { path -> runCatching { BitmapFactory.decodeFile(path) }.getOrNull() }
         val icon = if (customBitmap != null) {
@@ -1266,6 +1260,24 @@ object RpcUiController {
             .toString()
     }
 
+    /** 构造通用动作宿主 Intent：ShortcutActionActivity 读取三个 extra 后调 Python。 */
+    private fun actionIntent(
+        appContext: Context,
+        module: String,
+        func: String,
+        argsJson: String = "{}",
+    ): Intent = Intent(
+        appContext,
+        com.kingzcheung.xime.ui.shortcut.ShortcutActionActivity::class.java
+    ).apply {
+        action = Intent.ACTION_VIEW
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        putExtra(com.kingzcheung.xime.ui.shortcut.ShortcutActionActivity.EXTRA_MODULE, module)
+        putExtra(com.kingzcheung.xime.ui.shortcut.ShortcutActionActivity.EXTRA_FUNC, func)
+        putExtra(com.kingzcheung.xime.ui.shortcut.ShortcutActionActivity.EXTRA_ARGS,
+            argsJson.ifBlank { "{}" })
+    }
+
     /** 按快捷方式 id 前缀重建一份同 id、换标签的 ShortcutInfo（intent/图标与原创建逻辑一致）。 */
     private fun buildRenamedShortcut(appContext: Context, id: String, label: String): ShortcutInfo {
         val builder = ShortcutInfo.Builder(appContext, id)
@@ -1273,16 +1285,10 @@ object RpcUiController {
             .setLongLabel(label)
         when {
             id.startsWith("xime_screen_off_") -> builder
-                .setIntent(Intent(appContext, com.kingzcheung.xime.ui.shortcut.ScreenOffActivity::class.java).apply {
-                    action = Intent.ACTION_VIEW
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-                })
+                .setIntent(actionIntent(appContext, "feature_shortcut", "run_screen_off_action"))
                 .setIcon(Icon.createWithResource(appContext.packageName, com.kingzcheung.xime.R.drawable.ic_screen_off))
             id.startsWith("xime_time_toast_") -> builder
-                .setIntent(Intent(appContext, com.kingzcheung.xime.ui.shortcut.ShortcutToastActivity::class.java).apply {
-                    action = Intent.ACTION_VIEW
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-                })
+                .setIntent(actionIntent(appContext, "feature_shortcut", "show_time_action"))
                 .setIcon(Icon.createWithBitmap(buildClockIcon()))
             else -> {
                 val module = "feature_midea"
@@ -1299,6 +1305,72 @@ object RpcUiController {
             }
         }
         return builder.build()
+    }
+
+    /**
+     * 启动时迁移旧版专用 Activity 的 pinned 快捷方式：
+     * - ScreenOffActivity -> ShortcutActionActivity + feature_shortcut.run_screen_off_action
+     * - ShortcutToastActivity -> ShortcutActionActivity + feature_shortcut.show_time_action
+     * - MideaEntryActivity -> FeedbackActivity + python_module=feature_midea
+     *
+     * 旧类已删除，这里按旧 intent.component 精确识别并原地 updateShortcuts，
+     * 保留原 id、标签与桌面位置；没有旧快捷方式时零改动。失败只降级。
+     */
+    @JvmStatic
+    fun migrateLegacyShortcuts(): String {
+        val appContext = context ?: return errorResult("controller_not_initialized")
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O) {
+            return errorResult("shortcut_requires_android_8")
+        }
+        val manager = appContext.getSystemService(ShortcutManager::class.java)
+            ?: return errorResult("shortcut_manager_unavailable")
+        val migrated = JSONArray()
+        val failed = JSONArray()
+        val payload = ArrayList<ShortcutInfo>()
+        val oldScreenOff = "com.kingzcheung.xime.ui.shortcut.ScreenOffActivity"
+        val oldTimeToast = "com.kingzcheung.xime.ui.shortcut.ShortcutToastActivity"
+        val oldMideaEntry = "com.kingzcheung.xime.ui.shortcut.MideaEntryActivity"
+        for (info in manager.getShortcuts(ShortcutManager.FLAG_MATCH_PINNED)) {
+            val className = info.intent?.component?.className ?: continue
+            val target = when (className) {
+                oldScreenOff -> actionIntent(appContext, "feature_shortcut", "run_screen_off_action")
+                oldTimeToast -> actionIntent(appContext, "feature_shortcut", "show_time_action")
+                oldMideaEntry -> Intent(appContext, FeedbackActivity::class.java).apply {
+                    action = Intent.ACTION_VIEW
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+                    putExtra(FeedbackActivity.EXTRA_MODULE, "feature_midea")
+                }
+                else -> continue
+            }
+            try {
+                val builder = ShortcutInfo.Builder(appContext, info.id).setIntent(target)
+                info.shortLabel?.toString()?.takeIf { it.isNotBlank() }?.let { builder.setShortLabel(it) }
+                info.longLabel?.toString()?.takeIf { it.isNotBlank() }?.let { builder.setLongLabel(it) }
+                payload.add(builder.build())
+            } catch (error: Exception) {
+                failed.put(JSONObject().put("id", info.id)
+                    .put("error", error.message ?: error.javaClass.simpleName))
+            }
+        }
+        if (payload.isNotEmpty()) {
+            try {
+                val ok = manager.updateShortcuts(payload)
+                for (item in payload) {
+                    val row = JSONObject().put("id", item.id)
+                    if (ok) migrated.put(row) else failed.put(row)
+                }
+            } catch (error: Exception) {
+                for (item in payload) {
+                    failed.put(JSONObject().put("id", item.id)
+                        .put("error", error.message ?: error.javaClass.simpleName))
+                }
+            }
+        }
+        return JSONObject()
+            .put("ok", failed.length() == 0)
+            .put("migrated", migrated)
+            .put("failed", failed)
+            .toString()
     }
 
     /** 默认图标：蓝色表盘（未指定自定义图标时使用）。 */

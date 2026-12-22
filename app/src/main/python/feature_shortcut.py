@@ -227,6 +227,47 @@ def run_screen_off(appctx):
     return "started"
 
 
+SCREEN_OFF_MANUAL_IP_ACTION = "com.qgb.xime.action.SCREEN_OFF_MANUAL_IP"
+
+
+def run_screen_off_action(application_context, args="{}"):
+    """ShortcutActionActivity 动作入口：执行关屏；无 IP 时打开关屏配置页。"""
+    try:
+        result = run_screen_off(application_context)
+        if result == "no_ip":
+            try:
+                from android.content import Intent
+                from java import jclass
+
+                config_cls = jclass(
+                    "com.kingzcheung.xime.ui.shortcut.ScreenOffConfigActivity")
+                intent = Intent(application_context, config_cls)
+                intent.setAction(SCREEN_OFF_MANUAL_IP_ACTION)
+                intent.addFlags(0x10000000)
+                application_context.startActivity(intent)
+            except Exception as error:
+                _log("screen_off_config", error)
+        return "silent:" + str(result)
+    except BaseException as exc:
+        return "error: %s: %s" % (type(exc).__name__, exc)
+
+
+def show_time_action(application_context, args="{}"):
+    """ShortcutActionActivity 动作入口：Toast 当前时间并记录状态（替代旧报时 Activity）。"""
+    try:
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        _toast(application_context, "当前时间：%s" % now)
+        try:
+            from java import jclass
+            controller = jclass("com.kingzcheung.xime.util.RpcUiController")
+            controller.setState("shortcut.last_toast", now)
+        except Exception as error:
+            _log("time_state", error)
+        return "silent:ok"
+    except BaseException as exc:
+        return "error: %s: %s" % (type(exc).__name__, exc)
+
+
 def _screen_off_worker(appctx, host):
     """后台发一次关屏 HTTP：不等待、不关心成功，只留痕供排查。"""
     try:

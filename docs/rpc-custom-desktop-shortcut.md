@@ -126,9 +126,12 @@ def screen_off_create_shortcut(label="关屏", icon=None):
 `app/src/main/java/com/kingzcheung/xime/util/RpcUiController.kt`：
 
 ```kotlin
-val target = Intent(appContext, ScreenOffActivity::class.java).apply {
+val target = Intent(appContext, ShortcutActionActivity::class.java).apply {
     action = Intent.ACTION_VIEW
     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+    putExtra(ShortcutActionActivity.EXTRA_MODULE, "feature_shortcut")
+    putExtra(ShortcutActionActivity.EXTRA_FUNC, "run_screen_off_action")
+    putExtra(ShortcutActionActivity.EXTRA_ARGS, "{}")
 }
 val icon = Icon.createWithResource(
     appContext.packageName,
@@ -147,17 +150,26 @@ val requested = appContext.getSystemService(ShortcutManager::class.java)
     .requestPinShortcut(shortcut, null)
 ```
 
-`createShortcut` 的结构相同，只是目标 Activity 换成 `ShortcutToastActivity`，图标为空时用内置时钟图标。
+`createShortcut` 的结构相同，目标同样是 `ShortcutActionActivity`，动作换成
+`feature_shortcut.show_time_action`，图标为空时用内置时钟图标。
+
+旧版 `ScreenOffActivity` / `ShortcutToastActivity` / `MideaEntryActivity` 已删除；
+应用启动时 `RpcUiController.migrateLegacyShortcuts()` 会把桌面上已有的旧 pinned
+快捷方式原地迁移到两个通用宿主，保留原 id、标签和桌面位置。
 
 ## 应用图标 + 长按菜单
 
 关屏长按菜单不使用 pinned 快捷方式，而是由应用图标提供：
 
-- `AndroidManifest.xml` 声明 `activity-alias`：`.ui.shortcut.ScreenOffAlias`，`MAIN/LAUNCHER`，`targetActivity=.ui.shortcut.ScreenOffActivity`。
+- `AndroidManifest.xml` 声明 `activity-alias`：`.ui.shortcut.ScreenOffAlias`，`MAIN/LAUNCHER`，`targetActivity=.ui.shortcut.ShortcutActionActivity`；无 extra 时由别名组件名映射到 `feature_shortcut.run_screen_off_action`。
 - alias 的 `meta-data` 指向 `@xml/shortcuts_screen_off`。
 - `res/xml/shortcuts_screen_off.xml` 声明两个静态 Shortcut：
   - `screen_off_auto_ip` → 自动获取 IP
   - `screen_off_manual_ip` → 手动输入 IP
+
+`MideaAlias` 直接指向 `FeedbackActivity`，`FeedbackActivity` 按别名组件名映射到
+`feature_midea`；`TimeToastAlias` 指向 `ShortcutActionActivity`，映射到
+`feature_shortcut.show_time_action`。
 
 实机验证：
 
@@ -168,8 +180,8 @@ val requested = appContext.getSystemService(ShortcutManager::class.java)
 
 ## 关屏链路
 
-1. 点击 `ScreenOffActivity`。
-2. 调用 `feature_shortcut.run_screen_off(applicationContext)`。
+1. 点击 `ScreenOffAlias` 或 pinned 关屏图标，进入通用动作宿主 `ShortcutActionActivity`。
+2. 调用 `feature_shortcut.run_screen_off_action(appContext, "{}")`，内部执行 `run_screen_off`。
 3. 从 `files/screen_off.json` 读取 IP；没有 IP 时打开 `ScreenOffConfigActivity`。
 4. 后台线程 GET：
    `http://<x230_ip>:1122/r=Win.user32.SendMessageW(0xFFFF,0x0112,0xF170,2)`。

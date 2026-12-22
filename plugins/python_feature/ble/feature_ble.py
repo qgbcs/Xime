@@ -1677,9 +1677,43 @@ def build_view(context):
 
 def release_page(context=None):
     """Activity 销毁：只停 UI 轮询，BLE 链路保持运行，便于后台继续收发。"""
-    page = _UI.pop("page", None)
-    if page is not None:
-        page.dispose()
+    page = _UI.get("page")
+    if page is None:
+        return
+    if context is not None:
+        try:
+            if page.context is not context and not bool(context.equals(page.context)):
+                return
+        except Exception:
+            return
+    _UI.pop("page", None)
+    page.dispose()
+
+
+def shortcut_open(application_context, args="{}"):
+    """ShortcutActionActivity 动作入口：打开 FeedbackActivity 的蓝牙收发页面。"""
+    try:
+        label = "蓝牙收发"
+        try:
+            payload = json.loads(args) if isinstance(args, str) else (args or {})
+            if isinstance(payload, dict) and str(payload.get("label") or "").strip():
+                label = str(payload.get("label")).strip()
+        except Exception:
+            pass
+        from android.content import Intent
+        from android.net import Uri
+        from com.kingzcheung.xime.ui.feedback import FeedbackActivity
+
+        intent = Intent(application_context, FeedbackActivity)
+        intent.setData(Uri.parse("xime://feature/feature_ble"))
+        intent.addFlags(int(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        | int(Intent.FLAG_ACTIVITY_MULTIPLE_TASK))
+        intent.putExtra("python_module", "feature_ble")
+        intent.putExtra("python_module_label", label)
+        application_context.startActivity(intent)
+        return "opened"
+    except BaseException as exc:
+        return "error: %s: %s" % (type(exc).__name__, exc)
 
 
 def close_page():
@@ -1738,7 +1772,7 @@ def ui_open():
     try:
         from java import jclass
         starter = jclass("com.kingzcheung.xime.ui.feedback.FeedbackActivity").Companion.start
-        _ui_post(lambda: starter(_app(), "feature_ble"))
+        _ui_post(lambda: starter(_app(), "feature_ble", "蓝牙收发"))
         return _rpc({"ok": True, "module": "feature_ble", "async": True})
     except Exception as error:
         return _rpc({"ok": False, "error": str(error)})

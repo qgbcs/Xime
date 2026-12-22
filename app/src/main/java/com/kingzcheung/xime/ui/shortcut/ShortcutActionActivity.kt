@@ -17,6 +17,11 @@ import org.json.JSONObject
  * - python_func：模块函数名，签名 func(applicationContext, argsJson) -> str；
  * - python_args：JSON 字符串，原样交给 Python。
  *
+ * 同时承接抽屉 activity-alias 的无 extra 入口：别名组件名映射为默认动作
+ * （ScreenOffAlias -> feature_shortcut.run_screen_off_action，
+ *   TimeToastAlias -> feature_shortcut.show_time_action）。
+ * Python 返回 "silent:xxx" 时视为成功但不额外弹“已执行”Toast，由动作自己负责提示。
+ *
  * 点击后立刻 finish，动作在后台线程执行；结果写入
  * RpcUiController.setState("shortcut_action.last_result", ...)，失败只 Toast。
  * 边缘功能：任何异常都只记录，不影响 MQTT/HTTP 主流程。
@@ -27,13 +32,29 @@ class ShortcutActionActivity : Activity() {
         const val EXTRA_MODULE = "python_module"
         const val EXTRA_FUNC = "python_func"
         const val EXTRA_ARGS = "python_args"
+        private const val SILENT_PREFIX = "silent:"
+
+        /** 抽屉别名没有 extra：按别名组件名给默认 Python 动作。 */
+        private fun aliasAction(className: String): Pair<String, String>? =
+            when (className.substringAfterLast('.')) {
+                "ScreenOffAlias" -> "feature_shortcut" to "run_screen_off_action"
+                "TimeToastAlias" -> "feature_shortcut" to "show_time_action"
+                else -> null
+            }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val module = intent?.getStringExtra(EXTRA_MODULE).orEmpty()
-        val func = intent?.getStringExtra(EXTRA_FUNC).orEmpty()
+        var module = intent?.getStringExtra(EXTRA_MODULE).orEmpty()
+        var func = intent?.getStringExtra(EXTRA_FUNC).orEmpty()
         val args = intent?.getStringExtra(EXTRA_ARGS).orEmpty().ifBlank { "{}" }
+        if (module.isBlank() || func.isBlank()) {
+            val fallback = aliasAction(intent?.component?.className ?: "")
+            if (fallback != null) {
+                module = fallback.first
+                func = fallback.second
+            }
+        }
         finish()
         if (module.isBlank() || func.isBlank()) {
             record("error", "缺少 python_module/python_func")
@@ -41,7 +62,7 @@ class ShortcutActionActivity : Activity() {
         }
         val appContext = applicationContext
         Thread({
-            val detail = try {
+            val raw = try {
                 Python.getInstance()
                     .getModule(module)
                     .callAttr(func, appContext, args)
@@ -49,11 +70,13 @@ class ShortcutActionActivity : Activity() {
             } catch (error: Throwable) {
                 "error: ${error.javaClass.simpleName}: ${error.message}"
             }
-            record(if (detail.startsWith("error")) "error" else "ok", detail)
+            val silent = raw.startsWith(SILENT_PREFIX)
+            val detail = if (silent) raw.removePrefix(SILENT_PREFIX) else raw
+            record(if (detail.startsWith("error")) "error" else "ok", detail, silent)
         }, "shortcut-action").start()
     }
 
-    private fun record(result: String, detail: String) {
+    private fun record(result: String, detail: String, silent: Boolean = false) {
         try {
             RpcUiController.setState(
                 "shortcut_action.last_result",
@@ -65,6 +88,7 @@ class ShortcutActionActivity : Activity() {
             )
         } catch (_: Throwable) {
         }
+        if (silent && result == "ok") return
         val text = if (result == "ok") "已执行" else "执行失败：${detail.take(120)}"
         Handler(Looper.getMainLooper()).post {
             try {

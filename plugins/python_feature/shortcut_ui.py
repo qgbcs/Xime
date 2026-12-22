@@ -2357,13 +2357,16 @@ def init(files_dir=None):
 
 
 def shortcut_open(application_context, args="{}"):
-    """桌面图标目标：打开指定 Python 页面，args = {"module": ..., "label": ...}。"""
+    """桌面图标目标：打开指定 Python 页面，args = {"module": ..., "label": ...}。
+
+    args 省略时默认打开本模块（图标管理）页面；仍支持带 module 打开其它页面。
+    """
     try:
         payload = json.loads(args) if isinstance(args, str) else (args or {})
-        module = str((payload or {}).get("module") or "").strip()
-        if not module:
-            raise ValueError("缺少 module")
-        label = str((payload or {}).get("label") or "").strip()
+        if not isinstance(payload, dict):
+            payload = {}
+        module = str(payload.get("module") or "shortcut_ui").strip() or "shortcut_ui"
+        label = str(payload.get("label") or ("图标管理" if module == "shortcut_ui" else "")).strip()
         from android.content import Intent
         from android.net import Uri
         from com.kingzcheung.xime.ui.feedback import FeedbackActivity

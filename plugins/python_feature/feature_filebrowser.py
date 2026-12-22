@@ -1891,9 +1891,44 @@ def build_view(context):
 
 def release_page(context=None):
     """Activity 销毁时解绑活跃页面，避免后台任务写进已销毁的 View。"""
-    page = _ACTIVE.pop("page", None)
-    if page is not None:
-        page.dispose()
+    page = _ACTIVE.get("page")
+    if page is None:
+        return
+    if context is not None:
+        try:
+            if page.context is not context and not bool(context.equals(page.context)):
+                return
+        except Exception:
+            return
+    _ACTIVE.pop("page", None)
+    page.dispose()
+
+
+def shortcut_open(application_context, args="{}"):
+    """ShortcutActionActivity 动作入口：打开 FeedbackActivity 的文件浏览页面。"""
+    try:
+        label = "文件浏览"
+        try:
+            payload = json.loads(args) if isinstance(args, str) else (args or {})
+            if isinstance(payload, dict) and str(payload.get("label") or "").strip():
+                label = str(payload.get("label")).strip()
+        except Exception:
+            pass
+        from android.content import Intent
+        from android.net import Uri
+        from com.kingzcheung.xime.ui.feedback import FeedbackActivity
+
+        intent = Intent(application_context, FeedbackActivity)
+        intent.setData(Uri.parse("xime://feature/feature_filebrowser"))
+        intent.addFlags(int(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        | int(Intent.FLAG_ACTIVITY_MULTIPLE_TASK))
+        intent.putExtra("python_module", "feature_filebrowser")
+        intent.putExtra("python_module_label", label)
+        application_context.startActivity(intent)
+        return "opened"
+    except BaseException as exc:
+        _log("shortcut_open", exc)
+        return "error: %s: %s" % (type(exc).__name__, exc)
 
 
 def close_page():
