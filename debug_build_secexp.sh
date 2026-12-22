@@ -20,14 +20,14 @@ fi
 unset APPLICATION_ID VERSION_CODE VERSION_NAME APP_NAME
 VERSION_CODE="${VERSION_CODE:-20261211}"
 
-APP_CHINESE_NAME="${APP_CHINESE_NAME:-讯飞}"
+APP_CHINESE_NAME="${APP_CHINESE_NAME:-随手}"
 APP_NAME="${APP_CHINESE_NAME}输入法"
-APP_ICON_PATH="${APP_ICON_PATH:-$PROJECT_DIR/app/icons/iFly_xunfei/official_app_high_icon.png}"
+#APP_ICON_PATH="${APP_ICON_PATH:-$PROJECT_DIR/app/icons/iFly_xunfei/official_app_high_icon.png}"
 # 图标模式：auto=按文件自动判断；legacy=强制旧式位图；adaptive=强制自适应图标。
 APP_ICON_MODE="${APP_ICON_MODE:-auto}"
 
 #APP_NAME="${VERSION_CODE: -4}输入法"
-#APP_ICON_PATH="${APP_ICON_PATH:-$PROJECT_DIR/app/src/main/res/drawable/ic_launcher_foreground.xml}"
+APP_ICON_PATH="${APP_ICON_PATH:-$PROJECT_DIR/app/src/main/res/drawable/ic_launcher_foreground.xml}"
 
 PROJECT_NAME="${PROJECT_DIR##*/}"
 

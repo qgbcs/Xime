@@ -98,6 +98,10 @@ def _click_class():
     return _proxy_class("midea.click", _make_click_class)
 
 
+def _touch_class():
+    return _proxy_class("midea.touch", _make_touch_class)
+
+
 def _seek_class():
     # 键名带 v2：代理类会被 _BRIDGE 跨 reload 复用，改了构造签名必须换键才拿得到新类
     return _proxy_class("midea.seek.v2", _make_seek_class)
@@ -153,6 +157,27 @@ def _make_click_class():
                     _log("click", error)
 
     return OnClickProxy
+
+
+def _make_touch_class():
+    """触摸回调代理：只用一个 fn(view, event)，长按重复由页面自己用 Handler 驱动。"""
+    from android.view import View
+    from java import dynamic_proxy
+
+    class OnTouchProxy(dynamic_proxy(View.OnTouchListener)):
+        def __init__(self, fn=None):
+            super().__init__()
+            self.fn = fn
+
+        def onTouch(self, view, event):
+            if self.fn is not None:
+                try:
+                    return bool(self.fn(view, event))
+                except BaseException as error:
+                    _log("touch", error)
+            return False
+
+    return OnTouchProxy
 
 
 def _key_class():

@@ -475,6 +475,35 @@ def _wait_state(wait):
 _SHORTCUT_MODES = {"heat": ("制热", MODE_HEAT), "cool": ("制冷", MODE_COOL)}
 
 
+def shortcut_templates():
+    """桌面图标模板（约定式依赖注入）：图标管理新建页读取并自动填写配置。
+
+    空调业务参数集中在这里维护，shortcut_ui 不硬编码空调动作；新增常用温度/模式只需加一项。
+    """
+    return [
+        {"key": "midea_off", "label": "空调关机", "icon_text": "关",
+         "bg": "#6B7280", "fg": "#FFFFFF",
+         "module": "feature_midea", "func": "run_shortcut_action",
+         "args": {"action": "off"}},
+        {"key": "midea_cool_26", "label": "制冷26℃", "icon_text": "26",
+         "bg": "#1A73E8", "fg": "#FFFFFF",
+         "module": "feature_midea", "func": "run_shortcut_action",
+         "args": {"action": "cool", "temp": 26}},
+        {"key": "midea_heat_27", "label": "制热27℃", "icon_text": "27",
+         "bg": "#DC2626", "fg": "#FFFFFF",
+         "module": "feature_midea", "func": "run_shortcut_action",
+         "args": {"action": "heat", "temp": 27}},
+        {"key": "midea_cool_24", "label": "制冷24℃", "icon_text": "24",
+         "bg": "#1A73E8", "fg": "#FFFFFF",
+         "module": "feature_midea", "func": "run_shortcut_action",
+         "args": {"action": "cool", "temp": 24}},
+        {"key": "midea_heat_20", "label": "制热20℃", "icon_text": "20",
+         "bg": "#DC2626", "fg": "#FFFFFF",
+         "module": "feature_midea", "func": "run_shortcut_action",
+         "args": {"action": "heat", "temp": 20}},
+    ]
+
+
 def _shortcut_target(args):
     """把快捷方式参数翻译成一次控制帧的 mutate；未知动作返回 (None, "")。"""
     action = str(args.get("action") or "").lower()

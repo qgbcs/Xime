@@ -92,6 +92,16 @@ def _dp(context, value):
     return int(value * density + 0.5)
 
 
+def _status_inset(context):
+    """状态栏高度（px）：FeedbackActivity 为 edge-to-edge，顶栏需自行让出状态栏。"""
+    try:
+        resources = context.getResources()
+        ident = resources.getIdentifier("status_bar_height", "dimen", "android")
+        return int(resources.getDimensionPixelSize(ident)) if ident > 0 else 0
+    except Exception:
+        return 0
+
+
 def _color(value):
     cached = _COLOR_CACHE.get(value)
     if cached is not None:
@@ -398,6 +408,11 @@ def _lp(width, height, weight=0.0):
     return LinearLayout.LayoutParams(width, height, weight)
 
 
+def _ellipsize_end():
+    from android.text import TextUtils
+    return TextUtils.TruncateAt.END
+
+
 def _confirm(context, title, message, on_ok, ok_text="确定"):
     """确认弹窗；确认按钮走 onClick 回调，避免额外写 DialogInterface 代理。"""
     try:
@@ -553,7 +568,7 @@ class _Page:
 
     # ---------------- 一级页骨架
     def _build(self):
-        from android.view import View, ViewGroup
+        from android.view import Gravity, View, ViewGroup
         from android.widget import EditText, LinearLayout, ScrollView
 
         context = self.context
@@ -563,39 +578,45 @@ class _Page:
         root.setLayoutParams(ViewGroup.LayoutParams(-1, -1))
         self.root = root
 
-        # 标题栏
+        # 通用顶部规范：一级页信息栏顶到最顶部（占系统状态栏位置），不放按钮；
+        # 第二行搜索+按钮、第三行筛选，之后才是内容。二级页才需要状态栏 inset 让返回键。
         bar = LinearLayout(context)
         bar.setOrientation(LinearLayout.HORIZONTAL)
         bar.setBackgroundColor(_color(_BAR_BG))
-        bar.setPadding(_dp(context, 12), 0, _dp(context, 10), 0)
+        bar.setPadding(_dp(context, 12), 0, _dp(context, 12), 0)
         root.addView(bar, _lp(-1, _dp(context, 48)))
 
         title = self._text("任务管理", 17, _INK, True)
         title.setGravity(17)
+        title.setSingleLine(True)
         bar.addView(title)
 
         self.chip_summary = self._text("加载中…", 11, _MUTED)
         self.chip_summary.setGravity(17)
-        self.chip_summary.setPadding(_dp(context, 8), 0, _dp(context, 6), 0)
+        self.chip_summary.setSingleLine(True)
+        self.chip_summary.setEllipsize(_ellipsize_end())
+        self.chip_summary.setPadding(_dp(context, 8), 0, 0, 0)
         bar.addView(self._spacer(self.chip_summary))
-
-        self.btn_refresh = self._text("刷新", 13, _ACCENT, True)
-        self.btn_refresh.setGravity(17)
-        self.btn_refresh.setPadding(_dp(context, 10), 0, _dp(context, 10), 0)
-        self.btn_refresh.setOnClickListener(_click_class()(self.reload))
-        bar.addView(self.btn_refresh, _lp(-2, -1))
+        self.main_bar = bar
 
         divider = View(context)
         divider.setBackgroundColor(_color(_LINE))
         root.addView(divider, _lp(-1, 1))
+        self.main_divider = divider
 
-        # 搜索 + 筛选
+        # 搜索 + 刷新 + 筛选
         tools = LinearLayout(context)
         tools.setOrientation(LinearLayout.VERTICAL)
         tools.setBackgroundColor(_color(_BAR_BG))
         tools.setPadding(_dp(context, 10), _dp(context, 6),
                          _dp(context, 10), _dp(context, 6))
         root.addView(tools, _lp(-1, -2))
+        self.main_tools = tools
+
+        search_row = LinearLayout(context)
+        search_row.setOrientation(LinearLayout.HORIZONTAL)
+        search_row.setGravity(Gravity.CENTER_VERTICAL)
+        tools.addView(search_row, _lp(-1, -2))
 
         self.search = EditText(context)
         self.search.setHint("搜索 id / 分组 / 事件 / 函数")
@@ -607,7 +628,16 @@ class _Page:
         self.search.setPadding(_dp(context, 10), _dp(context, 4),
                                _dp(context, 10), _dp(context, 4))
         self.search.addTextChangedListener(_watcher_class()(self._on_query))
-        tools.addView(self.search, _lp(-1, _dp(context, 38)))
+        search_row.addView(self.search, _lp(0, _dp(context, 38), 1.0))
+
+        self.btn_refresh = self._text("刷新", 13, _ACCENT, True)
+        self.btn_refresh.setGravity(17)
+        self.btn_refresh.setBackground(_rounded(context, _SOFT, 9))
+        self.btn_refresh.setOnClickListener(_click_class()(self.reload))
+        self.btn_refresh.setClickable(True)
+        refresh_params = _lp(_dp(context, 54), _dp(context, 38))
+        refresh_params.setMargins(_dp(context, 6), 0, 0, 0)
+        search_row.addView(self.btn_refresh, refresh_params)
 
         filters = self._row(6)
         tools.addView(filters)
@@ -643,6 +673,15 @@ class _Page:
         root.addView(self.status, _lp(-1, -2))
 
         self._install_back()
+
+    def _set_main_chrome(self, visible):
+        """顶部信息栏 + 搜索筛选 + 列表状态条只在列表页显示；二级页隐藏，内容顶格展示。"""
+        for view in (self.main_bar, self.main_divider, self.main_tools, self.status):
+            try:
+                if view is not None:
+                    view.setVisibility(0 if visible else 8)
+            except Exception as error:
+                _log("toggle main chrome", error)
 
     # ---------------- 返回 / 关闭
     def _install_back(self):
@@ -897,6 +936,7 @@ class _Page:
         self.detail_history = []
         self._detail_token += 1
         token = self._detail_token
+        self._set_main_chrome(False)
         self.render_detail()
 
         def worker():
@@ -935,6 +975,7 @@ class _Page:
     def close_detail(self):
         self.detail_id = None
         self._detail_token += 1
+        self._set_main_chrome(True)
         try:
             self.container.removeAllViews()
             self.container.addView(self.list_scroll, _lp(-1, 0, 1.0))
@@ -945,6 +986,7 @@ class _Page:
     def _new_detail_view(self):
         from android.widget import LinearLayout
         try:
+            self._set_main_chrome(False)
             self.container.removeAllViews()
             view = LinearLayout(self.context)
             view.setOrientation(LinearLayout.VERTICAL)
@@ -968,11 +1010,12 @@ class _Page:
         from android.widget import LinearLayout
 
         context = self.context
+        inset = _status_inset(context)
         bar = LinearLayout(context)
         bar.setOrientation(LinearLayout.HORIZONTAL)
         bar.setBackgroundColor(_color(_BAR_BG))
-        bar.setPadding(_dp(context, 4), 0, _dp(context, 10), 0)
-        bar.setLayoutParams(_lp(-1, _dp(context, 48)))
+        bar.setPadding(_dp(context, 4), inset, _dp(context, 10), 0)
+        bar.setLayoutParams(_lp(-1, _dp(context, 48) + inset))
 
         back = self._text("←", 21, _INK, True)
         back.setGravity(17)

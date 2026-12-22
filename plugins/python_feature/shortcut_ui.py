@@ -26,6 +26,7 @@
 import hashlib
 import json
 import os
+import sys
 import threading
 import time
 
@@ -59,7 +60,7 @@ _TARGET_CLASSES = {
     "FeedbackActivity": "com.kingzcheung.xime.ui.feedback.FeedbackActivity",
 }
 
-_FILTERS = (("all", "全部"), ("pinned", "固定"), ("dynamic", "动态"),
+_FILTERS = (("all", "全部"), ("pinned", "固定"),
             ("disabled", "已禁用"), ("manifest", "系统声明"))
 
 
@@ -118,15 +119,19 @@ def _save_bitmap_png(context, bitmap, prefix="icon"):
     return path
 
 
-def _generate_icon_png(context, text="", bg="#1F2937", fg="#FFFFFF"):
+_ICON_BG_DEFAULT = "#1F2937"
+_ICON_FG_DEFAULT = "#FFFFFF"
+
+
+def _generate_icon_png(context, text="", bg=_ICON_BG_DEFAULT, fg=_ICON_FG_DEFAULT):
     """生成文字图标 PNG；text 为空时就是纯色圆角方块图标。"""
     from android.graphics import Bitmap, Canvas, Paint, Typeface
     size = 192
-    bg_a, bg_r, bg_g, bg_b = _normalize_color(bg, "#1F2937")
+    bg_a, bg_r, bg_g, bg_b = _normalize_color(bg, _ICON_BG_DEFAULT)
     text = str(text or "").strip()
     fg_a, fg_r, fg_g, fg_b = 255, 255, 255, 255
     if text:
-        fg_a, fg_r, fg_g, fg_b = _normalize_color(fg, "#FFFFFF")
+        fg_a, fg_r, fg_g, fg_b = _normalize_color(fg, _ICON_FG_DEFAULT)
     bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
     canvas = Canvas(bitmap)
     paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -149,6 +154,22 @@ def _generate_icon_png(context, text="", bg="#1F2937", fg="#FFFFFF"):
         baseline = size / 2.0 - (metrics.ascent + metrics.descent) / 2.0
         canvas.drawText(text, size / 2.0, baseline, paint)
     return _save_bitmap_png(context, bitmap, "text" if text else "solid")
+
+
+def _resolve_icon_path(context, icon_path="", text="", bg=_ICON_BG_DEFAULT,
+                       fg=_ICON_FG_DEFAULT):
+    """新建 / 换图标共用：有 PNG 路径就直接用，否则按文字+背景/前景色生成 PNG。"""
+    path = str(icon_path or "").strip()
+    if path:
+        if not os.path.isfile(path):
+            raise ValueError("图标文件不存在：%s" % path)
+        return path
+    bg_text = str(bg or "").strip() or _ICON_BG_DEFAULT
+    fg_text = str(fg or "").strip() or _ICON_FG_DEFAULT
+    _normalize_color(bg_text, _ICON_BG_DEFAULT)
+    if str(text or "").strip():
+        _normalize_color(fg_text, _ICON_FG_DEFAULT)
+    return _generate_icon_png(context, text, bg_text, fg_text)
 
 
 def _color(value):
@@ -486,17 +507,67 @@ def _dialog_input(context, title, initial, on_ok, hint=""):
 
 
 def _dialog_form(context, title, fields, on_submit, ok_text="确定",
-                 neutral_text=None, on_neutral=None):
-    """多字段表单弹窗：fields = [(标签, 初值, 提示)]，确认时回传按顺序排列的文本列表。"""
+                 neutral_text=None, on_neutral=None, templates=None):
+    """多字段表单弹窗：fields = [(标签, 初值, 提示)]，确认时回传按顺序排列的文本列表。
+    templates = [{"label": ..., "values": [...]}] 时在顶部显示模板按钮，点击自动填充各字段。"""
     try:
         from android.app import AlertDialog
         from android.text import InputType
-        from android.widget import EditText, LinearLayout, ScrollView, TextView
+        from android.view import Gravity
+        from android.widget import EditText, HorizontalScrollView, LinearLayout, ScrollView, TextView
 
         edits = []
         box = LinearLayout(context)
         box.setOrientation(LinearLayout.VERTICAL)
         box.setPadding(_dp(context, 20), _dp(context, 2), _dp(context, 20), _dp(context, 2))
+        if templates:
+            tip = TextView(context)
+            tip.setText("模板（点一下自动填写）")
+            tip.setTextSize(11.0)
+            tip.setTextColor(_color(_MUTED))
+            tip.setPadding(_dp(context, 2), _dp(context, 8), 0, 0)
+            box.addView(tip)
+            row = LinearLayout(context)
+            row.setOrientation(LinearLayout.HORIZONTAL)
+            row.setPadding(0, _dp(context, 2), 0, _dp(context, 2))
+            rail = HorizontalScrollView(context)
+            rail.setHorizontalScrollBarEnabled(False)
+            rail.addView(row)
+            box.addView(rail, _lp(-1, -2))
+            picked = TextView(context)
+            picked.setText("未选择模板，也可直接手动填写")
+            picked.setTextSize(11.0)
+            picked.setTextColor(_color(_MUTED))
+            picked.setPadding(_dp(context, 2), 0, 0, _dp(context, 2))
+            box.addView(picked)
+            for template in templates:
+                values = list(template.get("values") or [])
+                name = str(template.get("label") or "模板")
+
+                def apply(vals=values, label=name):
+                    try:
+                        for index in range(len(edits)):
+                            value = vals[index] if index < len(vals) else ""
+                            edits[index].setText(str(value or ""))
+                        picked.setText("已填入模板：" + label)
+                        picked.setTextColor(_color(_OK))
+                    except Exception as error:
+                        _log("apply template", error)
+
+                button = TextView(context)
+                button.setText(name)
+                button.setTextSize(12.0)
+                button.setTextColor(_color(_ACCENT))
+                button.setGravity(Gravity.CENTER)
+                button.setSingleLine(True)
+                button.setPadding(_dp(context, 10), 0, _dp(context, 10), 0)
+                button.setBackground(_rounded(context, _SOFT, 10))
+                button.setClickable(True)
+                button.setOnClickListener(_click_class()(apply))
+                params = _lp(-2, _dp(context, 34))
+                params.setMargins(0, 0, _dp(context, 6), 0)
+                button.setLayoutParams(params)
+                row.addView(button)
         for label, initial, hint in fields:
             name = TextView(context)
             name.setText(str(label))
@@ -967,6 +1038,87 @@ def _create_shortcut(label, module, func, args, icon_path=None, icon_text=None):
     return payload
 
 
+# ---------------------------------------------------------------- 新建模板
+
+# 通用动作模板放这里；业务能力（如空调不同温度）由对应模块通过 shortcut_templates() 注入。
+_BUILTIN_TEMPLATES = (
+    {"key": "time", "label": "报时", "icon_text": "时",
+     "module": "feature_shortcut", "func": "show_time_action", "args": {}},
+    {"key": "screen-off", "label": "关屏", "icon_text": "屏",
+     "module": "feature_shortcut", "func": "run_screen_off_action", "args": {}},
+)
+_TEMPLATE_MODULES = ("feature_midea", "feature_shortcut")
+
+
+def _provider_templates():
+    """发现功能模块通过 shortcut_templates() 声明的桌面图标模板。
+
+    约定式依赖注入：模块自己决定模板名称/参数（例如空调模块提供关机与不同温度），
+    图标管理只负责收集、去重和展示；模块缺失、抛异常或格式不对都只跳过，不影响新建页。
+    """
+    items = []
+    names = list(_TEMPLATE_MODULES)
+    try:
+        for name, module in list(sys.modules.items()):
+            if name not in names and callable(getattr(module, "shortcut_templates", None)):
+                names.append(name)
+    except Exception as error:
+        _log("template modules", error)
+    for name in names:
+        try:
+            module = sys.modules.get(name)
+            if module is None:
+                import importlib
+                module = importlib.import_module(name)
+            provider = getattr(module, "shortcut_templates", None)
+            if not callable(provider):
+                continue
+            for item in provider() or []:
+                if isinstance(item, dict):
+                    entry = dict(item)
+                    entry.setdefault("source", name)
+                    items.append(entry)
+        except Exception as error:
+            _log("load template provider " + str(name), error)
+    return items
+
+
+def _create_templates():
+    """把内置模板与插件模板归一化成新建弹窗可填的 6 个字段值。"""
+    templates = []
+    seen = set()
+    raw_items = _provider_templates()
+    raw_items.extend(_BUILTIN_TEMPLATES)
+    for item in raw_items:
+        try:
+            module = str(item.get("module") or "").strip()
+            func = str(item.get("func") or "").strip()
+            if not module or not func:
+                continue
+            args = item.get("args")
+            if isinstance(args, (dict, list)):
+                args_text = json.dumps(args, ensure_ascii=False, separators=(",", ":"))
+            else:
+                args_text = str(args or "{}").strip() or "{}"
+            json.loads(args_text)
+            label = str(item.get("label") or "").strip() or module
+            icon_text = str(item.get("icon_text") or item.get("icon") or "").strip()
+            bg = str(item.get("bg") or _ICON_BG_DEFAULT).strip() or _ICON_BG_DEFAULT
+            fg = str(item.get("fg") or _ICON_FG_DEFAULT).strip() or _ICON_FG_DEFAULT
+            key = str(item.get("key") or "") or ("%s|%s|%s" % (module, func, args_text))
+            if key in seen:
+                continue
+            seen.add(key)
+            templates.append({
+                "key": key,
+                "label": label,
+                "values": [label, icon_text, bg, fg, module, func, args_text, ""],
+            })
+        except Exception as error:
+            _log("normalize template", error)
+    return templates
+
+
 # ---------------------------------------------------------------- 输入法菜单项
 
 _MENU_TARGET = "ime.menu.items"
@@ -1206,28 +1358,26 @@ class _Page:
         root.setLayoutParams(ViewGroup.LayoutParams(-1, -1))
         self.root = root
 
-        inset = _status_inset(context)
+        # 通用顶部规范：一级页信息栏顶到最顶部（占系统状态栏位置），不放按钮；
+        # 第二行搜索+按钮、第三行筛选，之后才是内容。二级页才需要状态栏 inset 让返回键。
         bar = LinearLayout(context)
         bar.setOrientation(LinearLayout.HORIZONTAL)
         bar.setGravity(16)
         bar.setBackgroundColor(_color(_BAR_BG))
-        bar.setPadding(_dp(context, 12), inset, _dp(context, 10), 0)
-        root.addView(bar, _lp(-1, _dp(context, 48) + inset))
+        bar.setPadding(_dp(context, 12), 0, _dp(context, 12), 0)
+        root.addView(bar, _lp(-1, _dp(context, 48)))
 
         title = self._text("图标管理", 17, _INK, True)
         title.setGravity(17)
+        title.setSingleLine(True)
         bar.addView(title)
 
         self.chip_summary = self._text("加载中…", 11, _MUTED)
         self.chip_summary.setGravity(17)
-        self.chip_summary.setPadding(_dp(context, 8), 0, _dp(context, 6), 0)
+        self.chip_summary.setSingleLine(True)
+        self.chip_summary.setEllipsize(_ellipsize_end())
+        self.chip_summary.setPadding(_dp(context, 8), 0, 0, 0)
         bar.addView(self._spacer(self.chip_summary))
-
-        self.btn_menu = self._text("菜单项", 13, _ACCENT, True)
-        self.btn_menu.setGravity(17)
-        self.btn_menu.setPadding(_dp(context, 6), 0, _dp(context, 4), 0)
-        self.btn_menu.setOnClickListener(_click_class()(self.open_menu))
-        bar.addView(self.btn_menu, _lp(-2, -1))
         self.main_bar = bar
 
         divider = View(context)
@@ -1249,7 +1399,7 @@ class _Page:
         tools.addView(search_row, _lp(-1, -2))
 
         self.search = EditText(context)
-        self.search.setHint("搜索 标签 / id / 模块 / 函数 / 参数")
+        self.search.setHint("搜索 标签 / id / 模块 / 函数")
         self.search.setTextSize(13.0)
         self.search.setTextColor(_color(_INK))
         self.search.setHintTextColor(_color(_MUTED))
@@ -1265,7 +1415,7 @@ class _Page:
         self.btn_create.setBackground(_rounded(context, _SOFT, 9))
         self.btn_create.setOnClickListener(_click_class()(self.open_create))
         self.btn_create.setClickable(True)
-        create_params = _lp(_dp(context, 58), _dp(context, 38))
+        create_params = _lp(_dp(context, 50), _dp(context, 38))
         create_params.setMargins(_dp(context, 6), 0, 0, 0)
         search_row.addView(self.btn_create, create_params)
 
@@ -1274,9 +1424,18 @@ class _Page:
         self.btn_refresh.setBackground(_rounded(context, _SOFT, 9))
         self.btn_refresh.setOnClickListener(_click_class()(self.reload))
         self.btn_refresh.setClickable(True)
-        refresh_params = _lp(_dp(context, 58), _dp(context, 38))
+        refresh_params = _lp(_dp(context, 50), _dp(context, 38))
         refresh_params.setMargins(_dp(context, 6), 0, 0, 0)
         search_row.addView(self.btn_refresh, refresh_params)
+
+        self.btn_menu = self._text("菜单项", 12, _ACCENT, True)
+        self.btn_menu.setGravity(17)
+        self.btn_menu.setBackground(_rounded(context, _SOFT, 9))
+        self.btn_menu.setOnClickListener(_click_class()(self.open_menu))
+        self.btn_menu.setClickable(True)
+        menu_params = _lp(_dp(context, 54), _dp(context, 38))
+        menu_params.setMargins(_dp(context, 6), 0, 0, 0)
+        search_row.addView(self.btn_menu, menu_params)
 
         filters = self._row(6)
         tools.addView(filters)
@@ -1308,6 +1467,15 @@ class _Page:
         root.addView(self.status, _lp(-1, -2))
 
         self._install_back()
+
+    def _set_main_chrome(self, visible):
+        """顶部信息栏 + 搜索筛选 + 列表状态条只在列表页显示；二级页隐藏，内容顶格展示。"""
+        for view in (self.main_bar, self.main_divider, self.main_tools, self.status):
+            try:
+                if view is not None:
+                    view.setVisibility(0 if visible else 8)
+            except Exception as error:
+                _log("toggle main chrome", error)
 
     # ---------------- 返回 / 关闭
     def _install_back(self):
@@ -1570,12 +1738,14 @@ class _Page:
         self.detail_id = sid
         self.detail_row = row
         self._detail_token += 1
+        self._set_main_chrome(False)
         self.render_detail()
 
     def close_detail(self):
         self.detail_id = None
         self.detail_row = {}
         self._detail_token += 1
+        self._set_main_chrome(True)
         try:
             self.container.removeAllViews()
             self.container.addView(self.list_scroll, _lp(-1, 0, 1.0))
@@ -1586,6 +1756,7 @@ class _Page:
     def _new_detail_view(self):
         from android.widget import LinearLayout
         try:
+            self._set_main_chrome(False)
             self.container.removeAllViews()
             view = LinearLayout(self.context)
             view.setOrientation(LinearLayout.VERTICAL)
@@ -1793,21 +1964,18 @@ class _Page:
         fields = (
             ("图片路径（可选）", "", "完整 PNG/JPG 路径；填了直接用文件"),
             ("图标文字", "", "留空 = 纯色图标；最多 4 字较清晰"),
-            ("背景颜色", "#1F2937", "如 #1F2937 或 1F2937"),
-            ("前景颜色", "#FFFFFF", "如 #FFFFFF 或 FFFFFF；纯色时忽略"),
+            ("背景颜色", _ICON_BG_DEFAULT, "如 #1F2937 或 1F2937"),
+            ("前景颜色", _ICON_FG_DEFAULT, "如 #FFFFFF 或 FFFFFF；纯色时忽略"),
         )
 
         def submit(values):
             values = list(values) + [""] * (4 - len(values))
             path, text, bg, fg = [str(v or "").strip() for v in values[:4]]
-            if path:
-                icon_path = path
-            else:
-                try:
-                    icon_path = _generate_icon_png(self.context, text, bg, fg)
-                except Exception as error:
-                    _toast(self.context, "生成图标失败：%s" % str(error)[:80])
-                    return
+            try:
+                icon_path = _resolve_icon_path(self.context, path, text, bg, fg)
+            except Exception as error:
+                _toast(self.context, "生成图标失败：%s" % str(error)[:80])
+                return
             self._run_background(
                 "shortcut-icon",
                 lambda: _update_shortcut(self.context, sid, icon_path=icon_path))
@@ -2190,15 +2358,18 @@ class _Page:
         fields = (
             ("名称", "快捷动作", "桌面显示名"),
             ("图标文字", "", "1-4 个字；留空用名称"),
+            ("背景颜色", _ICON_BG_DEFAULT, "如 #1F2937 或 1F2937"),
+            ("前景颜色", _ICON_FG_DEFAULT, "如 #FFFFFF 或 FFFFFF"),
             ("模块", "", "Python 模块名，例如 feature_midea"),
             ("函数", "", "签名 func(appContext, argsJson)"),
             ("参数", "{}", "JSON，原样传给函数"),
-            ("图标 PNG 路径", "", "可选；App 可读的绝对路径"),
+            ("图标 PNG 路径", "", "可选；填了优先用文件，不按颜色生成"),
         )
 
         def submit(values):
-            values = list(values) + [""] * (6 - len(values))
-            label, icon_text, module, func, args, icon_path = values[:6]
+            values = list(values) + [""] * (8 - len(values))
+            label, icon_text, bg, fg, module, func, args, icon_path = [
+                str(v or "").strip() for v in values[:8]]
             if not module or not func:
                 _toast(self.context, "模块和函数不能为空")
                 return
@@ -2208,11 +2379,17 @@ class _Page:
                 except Exception:
                     _toast(self.context, "参数不是合法 JSON")
                     return
+            try:
+                resolved_icon = _resolve_icon_path(
+                    self.context, icon_path, icon_text or label or "快捷动作", bg, fg)
+            except Exception as error:
+                _toast(self.context, "生成图标失败：%s" % str(error)[:80])
+                return
 
             def run():
                 try:
                     payload = _create_shortcut(label, module, func, args,
-                                               icon_path or None, icon_text or None)
+                                               resolved_icon, icon_text or None)
                 except BaseException as exc:
                     payload = {"ok": False,
                                "error": "%s: %s" % (type(exc).__name__, exc)}
@@ -2259,7 +2436,8 @@ class _Page:
 
             threading.Thread(target=check, name="shortcut-create-check", daemon=True).start()
 
-        _dialog_form(self.context, "新建桌面图标", fields, submit, "创建")
+        _dialog_form(self.context, "新建桌面图标", fields, submit, "创建",
+                     templates=_create_templates())
 
     def dispose(self):
         self._closed = True
@@ -2449,7 +2627,7 @@ def set_shortcut_icon(shortcut_id, icon_path):
         return _rpc({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)})
 
 
-def generate_icon(text="", bg="#1F2937", fg="#FFFFFF"):
+def generate_icon(text="", bg=_ICON_BG_DEFAULT, fg=_ICON_FG_DEFAULT):
     """RPC：生成文字/纯色图标 PNG，返回应用私有目录绝对路径。"""
     try:
         path = _generate_icon_png(_app_context(), text, bg, fg)
@@ -2484,10 +2662,14 @@ def enable_shortcut(shortcut_id):
 
 
 def create_shortcut_action(label="快捷动作", module="feature_task_ui",
-                           func="shortcut_open", args="{}", icon=None, icon_text=None):
-    """RPC：新建动作图标；App 不在前台时系统会拒绝固定。"""
+                           func="shortcut_open", args="{}", icon=None, icon_text=None,
+                           bg=_ICON_BG_DEFAULT, fg=_ICON_FG_DEFAULT):
+    """RPC：新建动作图标；App 不在前台时系统会拒绝固定。
+    未传 icon 时与页面新建/换图标共用 _resolve_icon_path，按文字+背景/前景色生成。"""
     try:
-        return _rpc(_create_shortcut(label, module, func, args, icon, icon_text))
+        context = _app_context()
+        path = _resolve_icon_path(context, icon, icon_text or label or "快捷动作", bg, fg)
+        return _rpc(_create_shortcut(label, module, func, args, path, icon_text))
     except BaseException as exc:
         return _rpc({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)})
 

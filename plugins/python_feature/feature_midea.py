@@ -2485,6 +2485,10 @@ def _click_class():
     return _proxy_class("midea.click", _make_click_class)
 
 
+def _touch_class():
+    return _proxy_class("midea.touch", _make_touch_class)
+
+
 def _seek_class():
     # 键名带 v2：代理类会被 _BRIDGE 跨 reload 复用，改了构造签名必须换键才拿得到新类
     return _proxy_class("midea.seek.v2", _make_seek_class)
@@ -2542,6 +2546,27 @@ def _make_click_class():
     return OnClickProxy
 
 
+def _make_touch_class():
+    """触摸回调代理：只用一个 fn(view, event)，长按重复由页面自己用 Handler 驱动。"""
+    from android.view import View
+    from java import dynamic_proxy
+
+    class OnTouchProxy(dynamic_proxy(View.OnTouchListener)):
+        def __init__(self, fn=None):
+            super().__init__()
+            self.fn = fn
+
+        def onTouch(self, view, event):
+            if self.fn is not None:
+                try:
+                    return bool(self.fn(view, event))
+                except BaseException as error:
+                    _log("touch", error)
+            return False
+
+    return OnTouchProxy
+
+
 def _key_class():
     return _proxy_class("midea.key", _make_key_class)
 
@@ -2577,12 +2602,20 @@ def _rounded(context, fill, radius_dp, stroke=None, stroke_dp=0):
     return drawable
 
 
+
+_TEMP_LONG_PRESS_MS = 500   # 与系统长按阈值接近：短按一步，按住半秒后开始连续变化
+_TEMP_REPEAT_MS = 110       # 长按后的初始连发间隔
+_TEMP_REPEAT_FAST_MS = 60   # 持续按住后加速
+_TEMP_REPEAT_ACCEL_AFTER = 8
+
+
 class _Page:
     def __init__(self, context):
         self.context = context
         self._closed = False
         self._last_back = 0.0
         self._buttons = {}
+        self._repeat_states = []
         self._build()
 
     # ---------------- 视图
@@ -2608,6 +2641,202 @@ class _Page:
         view.setOnClickListener(_click_class()(on_click))
         view.setClickable(True)
         view.setLayoutParams(LinearLayout.LayoutParams(0, _dp(self.context, height), 1.0))
+        return view
+
+    def _temp_button(self, text, delta):
+        """温度加减按钮：短按 ±0.5℃；按住 0.5 秒后连续变化并加速，松手只下发最终值。"""
+        from android.view import Gravity
+        from android.widget import LinearLayout
+
+        context = self.context
+        view = self._text(text, 18, _INK, True)
+        view.setGravity(Gravity.CENTER)
+        view.setBackground(_rounded(context, _SOFT, 10))
+        view.setLayoutParams(LinearLayout.LayoutParams(0, _dp(context, 40), 1.0))
+        view.setClickable(True)
+
+        state = {
+            "pressed": False,
+            "holding": False,
+            "active": False,
+            "start": 0.0,
+            "target": 0.0,
+            "ticks": 0,
+            "long_runnable": None,
+            "tick_runnable": None,
+        }
+        handler = _handler()
+
+        def remove_callbacks():
+            for key in ("long_runnable", "tick_runnable"):
+                runnable = state.get(key)
+                if runnable is not None:
+                    try:
+                        handler.removeCallbacks(runnable)
+                    except Exception as error:
+                        _log("temp remove callback", error)
+                state[key] = None
+
+        def set_pressed(down):
+            try:
+                view.setAlpha(0.55 if down else 1.0)
+            except Exception as error:
+                _log("temp pressed", error)
+
+        def preview(value):
+            try:
+                label = "%.1f ℃" % float(value)
+                self.temp_set_view.setText(label)
+                self.temp_view.setText(label)
+            except Exception as error:
+                _log("temp preview", error)
+
+        def apply_step():
+            current = float(state["target"])
+            nxt = max(16.0, min(30.0, current + float(delta)))
+            if abs(nxt - current) < 1e-6:
+                state["active"] = False
+                return False
+            state["target"] = nxt
+            preview(nxt)
+            return True
+
+        def schedule_tick(delay):
+            runnable = state.get("tick_proxy")
+            if runnable is None:
+                runnable = _runnable_class()(tick)
+                state["tick_proxy"] = runnable
+            state["tick_runnable"] = runnable
+            handler.postDelayed(runnable, int(delay))
+
+        def tick():
+            state["tick_runnable"] = None
+            if self._closed or not state["active"] or not state["holding"]:
+                return
+            if not apply_step():
+                return
+            state["ticks"] += 1
+            delay = (_TEMP_REPEAT_FAST_MS
+                     if state["ticks"] >= _TEMP_REPEAT_ACCEL_AFTER
+                     else _TEMP_REPEAT_MS)
+            try:
+                schedule_tick(delay)
+            except Exception as error:
+                _log("temp repeat", error)
+                state["active"] = False
+
+        def start_hold():
+            state["long_runnable"] = None
+            if self._closed or not state["pressed"]:
+                return
+            state["holding"] = True
+            state["active"] = True
+            state["ticks"] = 0
+            if not apply_step():
+                return
+            try:
+                schedule_tick(_TEMP_REPEAT_MS)
+            except Exception as error:
+                _log("temp hold start", error)
+                state["active"] = False
+
+        def on_down():
+            remove_callbacks()
+            state["pressed"] = True
+            state["holding"] = False
+            state["active"] = False
+            state["ticks"] = 0
+            state["start"] = float(_ENGINE.snapshot().get("temperature") or 26.0)
+            state["target"] = state["start"]
+            set_pressed(True)
+            proxy = state.get("long_proxy")
+            if proxy is None:
+                proxy = _runnable_class()(start_hold)
+                state["long_proxy"] = proxy
+            state["long_runnable"] = proxy
+            try:
+                handler.postDelayed(proxy, _TEMP_LONG_PRESS_MS)
+            except Exception as error:
+                _log("temp long press", error)
+
+        def on_up():
+            was_holding = state["holding"]
+            start = float(state["start"])
+            final = float(state["target"])
+            state["pressed"] = False
+            state["holding"] = False
+            state["active"] = False
+            remove_callbacks()
+            set_pressed(False)
+            if was_holding:
+                if abs(final - start) > 1e-6:
+                    self._send_temp(final)
+                else:
+                    preview(start)
+                return
+            target = max(16.0, min(30.0, start + float(delta)))
+            if abs(target - start) > 1e-6:
+                self._send_temp(target)
+
+        def cancel_hold():
+            state["pressed"] = False
+            state["holding"] = False
+            state["active"] = False
+            remove_callbacks()
+            set_pressed(False)
+            preview(state["start"])
+
+        def cleanup():
+            state["pressed"] = False
+            state["holding"] = False
+            state["active"] = False
+            remove_callbacks()
+            try:
+                view.setAlpha(1.0)
+            except Exception:
+                pass
+
+        def inside(event):
+            try:
+                x = float(event.getX())
+                y = float(event.getY())
+                width = max(1, int(view.getWidth()))
+                height = max(1, int(view.getHeight()))
+                return 0 <= x < width and 0 <= y < height
+            except Exception:
+                return True
+
+        def on_touch(_view, event):
+            try:
+                from android.view import MotionEvent
+                action = int(event.getActionMasked())
+                if action == int(MotionEvent.ACTION_DOWN):
+                    on_down()
+                    return True
+                if action == int(MotionEvent.ACTION_MOVE):
+                    if state["pressed"] and not inside(event):
+                        cancel_hold()
+                    return True
+                if action == int(MotionEvent.ACTION_UP):
+                    if state["pressed"]:
+                        if inside(event):
+                            on_up()
+                        else:
+                            cancel_hold()
+                    return True
+                if action == int(MotionEvent.ACTION_CANCEL):
+                    if state["pressed"]:
+                        cancel_hold()
+                    return True
+            except Exception as error:
+                _log("temp touch", error)
+                if state["pressed"]:
+                    cancel_hold()
+            return True
+
+        state["cleanup"] = cleanup
+        self._repeat_states.append(state)
+        view.setOnTouchListener(_touch_class()(on_touch))
         return view
 
     def _card(self):
@@ -2849,12 +3078,12 @@ class _Page:
 
         control.addView(self._text("温度", 12, _MUTED))
         row = self._row(4)
-        row.addView(self._button("－", lambda: self.on_temp_delta(-0.5), _SOFT, _INK, 18, 40))
+        row.addView(self._temp_button("－", -0.5))
         self.temp_set_view = self._text("-- ℃", 18, _INK, True)
         self.temp_set_view.setGravity(17)
         self.temp_set_view.setLayoutParams(LinearLayout.LayoutParams(0, -2, 1.4))
         row.addView(self.temp_set_view)
-        row.addView(self._button("＋", lambda: self.on_temp_delta(0.5), _SOFT, _INK, 18, 40))
+        row.addView(self._temp_button("＋", 0.5))
         control.addView(row)
 
         control.addView(self._text("风速", 12, _MUTED))
@@ -3176,9 +3405,9 @@ class _Page:
         _ENGINE.request(lambda ac: setattr(ac, "wind_speed", code), "风速 %s" % WIND_LABELS.get(name, name))
         self._local("fan", name)
 
-    def on_temp_delta(self, delta):
-        state = _ENGINE.snapshot()
-        target = max(16.0, min(30.0, float(state["temperature"]) + delta))
+    def _send_temp(self, target):
+        target = round(float(target) * 2.0) / 2.0
+        target = max(16.0, min(30.0, target))
 
         def mutate(ac):
             ac.temp_set = target
@@ -3186,6 +3415,17 @@ class _Page:
 
         _ENGINE.request(mutate, "温度 %.1f" % target)
         self._local("temperature", target)
+        try:
+            label = "%.1f ℃" % target
+            self.temp_set_view.setText(label)
+            self.temp_view.setText(label)
+        except Exception as error:
+            _log("temp view", error)
+
+    def on_temp_delta(self, delta):
+        state = _ENGINE.snapshot()
+        target = max(16.0, min(30.0, float(state["temperature"]) + float(delta)))
+        self._send_temp(target)
 
     def on_swing_ud(self):
         state = _ENGINE.snapshot()
@@ -3304,6 +3544,14 @@ class _Page:
 
     def dispose(self):
         self._closed = True
+        for state in getattr(self, "_repeat_states", []):
+            cleanup = state.get("cleanup")
+            if cleanup is not None:
+                try:
+                    cleanup()
+                except Exception as error:
+                    _log("repeat cleanup", error)
+        self._repeat_states = []
 
 
 def _install_back_handler(context, page):
@@ -3928,6 +4176,35 @@ def _wait_state(wait):
 # ============================================================ 桌面动作快捷方式
 
 _SHORTCUT_MODES = {"heat": ("制热", MODE_HEAT), "cool": ("制冷", MODE_COOL)}
+
+
+def shortcut_templates():
+    """桌面图标模板（约定式依赖注入）：图标管理新建页读取并自动填写配置。
+
+    空调业务参数集中在这里维护，shortcut_ui 不硬编码空调动作；新增常用温度/模式只需加一项。
+    """
+    return [
+        {"key": "midea_off", "label": "空调关机", "icon_text": "关",
+         "bg": "#6B7280", "fg": "#FFFFFF",
+         "module": "feature_midea", "func": "run_shortcut_action",
+         "args": {"action": "off"}},
+        {"key": "midea_cool_26", "label": "制冷26℃", "icon_text": "26",
+         "bg": "#1A73E8", "fg": "#FFFFFF",
+         "module": "feature_midea", "func": "run_shortcut_action",
+         "args": {"action": "cool", "temp": 26}},
+        {"key": "midea_heat_27", "label": "制热27℃", "icon_text": "27",
+         "bg": "#DC2626", "fg": "#FFFFFF",
+         "module": "feature_midea", "func": "run_shortcut_action",
+         "args": {"action": "heat", "temp": 27}},
+        {"key": "midea_cool_24", "label": "制冷24℃", "icon_text": "24",
+         "bg": "#1A73E8", "fg": "#FFFFFF",
+         "module": "feature_midea", "func": "run_shortcut_action",
+         "args": {"action": "cool", "temp": 24}},
+        {"key": "midea_heat_20", "label": "制热20℃", "icon_text": "20",
+         "bg": "#DC2626", "fg": "#FFFFFF",
+         "module": "feature_midea", "func": "run_shortcut_action",
+         "args": {"action": "heat", "temp": 20}},
+    ]
 
 
 def _shortcut_target(args):
