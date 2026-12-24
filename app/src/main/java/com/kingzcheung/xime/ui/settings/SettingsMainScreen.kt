@@ -83,12 +83,12 @@ import androidx.compose.ui.focus.onFocusEvent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.chaquo.python.Python
 import com.kingzcheung.xime.MainActivity
 import com.kingzcheung.xime.settings.SettingItems
 import com.kingzcheung.xime.settings.SettingsPreferences
+import com.kingzcheung.xime.ui.keyboard.AppFonts
 import com.kingzcheung.xime.util.LauncherIconController
 import com.kingzcheung.xime.util.RpcUiController
 import org.json.JSONObject
@@ -702,7 +702,7 @@ private fun InlineLogView() {
                         .verticalScroll(scrollState)
                         .then(if (autoWrap) Modifier else Modifier.horizontalScroll(horizontalScrollState)),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = AppFonts.monospaceFontFamily,
                     style = MaterialTheme.typography.bodySmall,
                     softWrap = autoWrap
                 )

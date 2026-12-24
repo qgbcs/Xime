@@ -20,6 +20,7 @@ import java.io.File
 object AppFonts {
     private const val TAG = "AppFonts"
     private const val CHAI_PUA_FONT = "ChaiPUA-0.2.7-snow.ttf"
+    private const val MONOSPACE_FONT = "DroidSansMono.ttf"
 
     private var initialized = false
     private lateinit var assetManager: AssetManager
@@ -37,6 +38,11 @@ object AppFonts {
     /** ChaiPUA FontFamily，用于 Compose Text */
     val chaiPuaFontFamily: FontFamily by lazy {
         FontFamily(Font(CHAI_PUA_FONT, assetManager))
+    }
+
+    /** 内置等宽字体：部分 ROM（如 ColorOS）会把系统 monospace 替换为比例字体 */
+    val monospaceFontFamily: FontFamily by lazy {
+        FontFamily(Font(MONOSPACE_FONT, assetManager))
     }
 
     // ── 自定义字体缓存 ──
