@@ -79,6 +79,8 @@ class _Page:
         self._curve_pinch_start_zoom = 1.0
         self._curve_zoom_scroll_proxy = None
         self._curve_zoom_target_x = None
+        self._curve_ticker_active = False
+        self._curve_last_running = False
         self.scroll = None
         self._build()
 
@@ -574,8 +576,25 @@ class _Page:
         except Exception as error:
             _log("curve zoom scroll", error)
 
-    def _schedule_curve_tick(self):
+    def _curve_is_running(self):
+        try:
+            return bool((_ENGINE.snapshot().get("curve") or {}).get("running"))
+        except Exception:
+            return False
+
+    def _ensure_curve_tick(self):
         if self._closed or self._curve_tick_proxy is None:
+            return
+        if not self._curve_is_running():
+            self._curve_ticker_active = False
+            return
+        if self._curve_ticker_active:
+            return
+        self._curve_ticker_active = True
+        self._schedule_curve_tick()
+
+    def _schedule_curve_tick(self):
+        if self._closed or self._curve_tick_proxy is None or not self._curve_ticker_active:
             return
         try:
             _handler().postDelayed(self._curve_tick_proxy, 1000)
@@ -584,12 +603,20 @@ class _Page:
 
     def _curve_tick(self):
         if self._closed:
+            self._curve_ticker_active = False
             return
+        running = self._curve_is_running()
         try:
             self._update_curve_status()
+            if running:
+                self._draw_curve()
         except Exception as error:
             _log("curve tick update", error)
-        self._schedule_curve_tick()
+        if running:
+            self._curve_ticker_active = True
+            self._schedule_curve_tick()
+        else:
+            self._curve_ticker_active = False
 
     def _scroll_curve_end(self):
         if self._closed:
@@ -606,11 +633,77 @@ class _Page:
         need = max(10, int(float(total) * 1.25 + 0.999))
         return ((need + 9) // 10) * 10
 
+    def _curve_effective_segments(self):
+        result = []
+        preview = self._curve_drag_preview
+        for pos, item in enumerate(self.curve_segments):
+            temp = item[0]
+            minutes = float(item[1])
+            if preview is not None and pos == self._curve_drag_index:
+                temp, minutes = preview[0], float(preview[1])
+            result.append((temp, minutes))
+        return result
+
+    def _curve_build_xmap(self, layout):
+        """按时间比例分配横向宽度，但每段至少保留最小可见宽度，避免短段被圆点完全盖住。"""
+        segments = self._curve_effective_segments()
+        layout["seg_minutes"] = []
+        layout["seg_starts"] = []
+        layout["seg_bounds"] = [layout["left"]]
+        if not segments:
+            return
+        span = max(1.0, layout["right"] - layout["left"])
+        total = sum(float(m) for _, m in segments)
+        used = span * min(0.98, max(0.05, float(total) / max(1.0, layout["max_x"])))
+        zoom = max(_CURVE_MIN_ZOOM, min(_CURVE_MAX_ZOOM, float(getattr(self, "_curve_zoom", 1.0))))
+        min_w = float(_dp(self.context, 32)) * max(0.5, min(1.0, zoom))
+        count = len(segments)
+        if min_w * count > used:
+            min_w = used / float(count)
+        widths = [0.0] * count
+        fixed = [False] * count
+        remaining = used
+        while True:
+            free = [i for i in range(count) if not fixed[i]]
+            if not free:
+                break
+            free_minutes = sum(float(segments[i][1]) for i in free)
+            if free_minutes <= 0:
+                for i in free:
+                    widths[i] = min_w
+                    fixed[i] = True
+                remaining = max(0.0, remaining - min_w * len(free))
+                continue
+            changed = False
+            for i in free:
+                raw = remaining * float(segments[i][1]) / free_minutes
+                if raw < min_w:
+                    widths[i] = min_w
+                    fixed[i] = True
+                    remaining = max(0.0, remaining - min_w)
+                    changed = True
+            if not changed:
+                for i in free:
+                    widths[i] = remaining * float(segments[i][1]) / free_minutes
+                    fixed[i] = True
+                remaining = 0.0
+                break
+        bounds = [layout["left"]]
+        starts = []
+        cum = 0.0
+        for index in range(count):
+            starts.append(cum)
+            cum += float(segments[index][1])
+            bounds.append(bounds[-1] + widths[index])
+        layout["seg_minutes"] = [float(m) for _, m in segments]
+        layout["seg_starts"] = starts
+        layout["seg_bounds"] = bounds
+
     def _curve_layout(self, axis_max=None):
         d = lambda value: _dp(self.context, value)
         left = float(d(34))
         right = float(self.curve_w - d(8))
-        return {
+        layout = {
             "left": left,
             "right": right,
             "y_off": float(d(14)),
@@ -619,10 +712,42 @@ class _Page:
             "y_fan": float(self.curve_h - d(48)),
             "max_x": float(axis_max if axis_max else self._curve_axis_max()),
         }
+        self._curve_build_xmap(layout)
+        return layout
 
     def _curve_x(self, cum, layout):
+        bounds = layout.get("seg_bounds") or []
+        minutes = layout.get("seg_minutes") or []
+        starts = layout.get("seg_starts") or []
+        if bounds and minutes and starts and len(bounds) == len(minutes) + 1:
+            value = float(cum)
+            if value <= 0.0:
+                return bounds[0]
+            for index, seg_minutes in enumerate(minutes):
+                end = starts[index] + seg_minutes
+                if value <= end + 1e-9:
+                    if seg_minutes <= 0:
+                        return bounds[index + 1]
+                    frac = max(0.0, min(1.0, (value - starts[index]) / seg_minutes))
+                    return bounds[index] + (bounds[index + 1] - bounds[index]) * frac
+            return bounds[-1]
         span = max(1.0, layout["right"] - layout["left"])
         return layout["left"] + span * float(cum) / max(1.0, layout["max_x"])
+
+    def _curve_cum_from_x(self, x, layout):
+        bounds = layout.get("seg_bounds") or []
+        minutes = layout.get("seg_minutes") or []
+        starts = layout.get("seg_starts") or []
+        if bounds and minutes and starts and len(bounds) == len(minutes) + 1:
+            value = max(bounds[0], min(bounds[-1], float(x)))
+            for index, seg_minutes in enumerate(minutes):
+                if value <= bounds[index + 1] + 1e-9:
+                    width = bounds[index + 1] - bounds[index]
+                    frac = 0.0 if width <= 0 else max(0.0, min(1.0, (value - bounds[index]) / width))
+                    return starts[index] + frac * seg_minutes
+            return starts[-1] + minutes[-1]
+        span = max(1.0, layout["right"] - layout["left"])
+        return (float(x) - layout["left"]) / span * layout["max_x"]
 
     def _curve_y(self, temp, layout):
         value = float(temp)
@@ -726,6 +851,9 @@ class _Page:
                 "ring": make("#FFFFFF"),
                 "ring_stroke": make(_ACCENT, 2.0),
                 "sel": make(_ACCENT, 1.5),
+                "run": make("#D93025"),
+                "run_ring": make("#FFFFFF"),
+                "run_label": make("#D93025", 0.0, 9.0, align_center),
             }
         return self._curve_paints
 
@@ -790,6 +918,18 @@ class _Page:
                 if last_label_x is None or label_x - last_label_x >= _dp(self.context, 30):
                     canvas.drawText("%d分" % int(round(cum)), label_x, self.curve_h - _dp(self.context, 8), paints["x_text"])
                     last_label_x = label_x
+            try:
+                curve = _ENGINE.snapshot().get("curve") or {}
+                if curve.get("running") and curve.get("current_temp") is not None:
+                    position_minutes = float(curve.get("position_minutes") or 0.0)
+                    run_x = self._curve_x(position_minutes, layout)
+                    run_x = max(left, min(right, run_x))
+                    run_y = self._curve_y(curve.get("current_temp"), layout)
+                    radius = _dp(self.context, 7)
+                    canvas.drawCircle(run_x, run_y, float(radius + _dp(self.context, 3)), paints["run_ring"])
+                    canvas.drawCircle(run_x, run_y, float(radius), paints["run"])
+            except Exception as error:
+                _log("draw curve run", error)
             self.curve_view.invalidate()
         except Exception as error:
             _log("draw curve", error)
@@ -834,6 +974,7 @@ class _Page:
             self._sync_curve_text_from_segments()
             self._update_curve_status()
             self._curve_schedule_autosave()
+            self._curve_push_live_update()
             self._draw_curve()
 
         runnable = _runnable_class()(fire)
@@ -943,8 +1084,7 @@ class _Page:
         adj_y = y - self._curve_drag_offset[1]
         temp = self._curve_temp_from_y(adj_y, layout)
         prev = sum(float(item[1]) for item in self.curve_segments[:index])
-        span = max(1.0, layout["right"] - layout["left"])
-        cum = (adj_x - layout["left"]) / span * layout["max_x"]
+        cum = self._curve_cum_from_x(adj_x, layout)
         max_duration = max(1.0, min(99.0, layout["max_x"] - prev))
         duration = max(1.0, min(max_duration, cum - prev))
         preview = self._curve_drag_preview
@@ -984,10 +1124,20 @@ class _Page:
         self._sync_curve_text_from_segments()
         self._update_curve_status()
         self._curve_schedule_autosave()
+        self._curve_push_live_update()
         self._draw_curve()
 
     def _sync_curve_text_from_segments(self):
         self._curve_set_text(format_curve_text(self.curve_segments))
+
+    def _curve_push_live_update(self):
+        try:
+            curve = _ENGINE.snapshot().get("curve") or {}
+            if curve.get("running") and self.curve_segments:
+                segments = [[float(item[0]), int(item[1])] for item in self.curve_segments]
+                _ENGINE.update_curve(segments)
+        except Exception as error:
+            _log("curve live update", error)
 
     def _on_curve_text(self, text):
         if self._curve_syncing:
@@ -1005,6 +1155,7 @@ class _Page:
             if changed:
                 self._update_curve_status()
                 self._curve_schedule_autosave()
+                self._curve_push_live_update()
                 self._draw_curve()
             desired = format_curve_text(segments)
             if desired != text:
@@ -1036,7 +1187,8 @@ class _Page:
     def _update_curve_status(self):
         try:
             curve = _ENGINE.snapshot().get("curve") or {}
-            if curve.get("running"):
+            running = bool(curve.get("running"))
+            if running:
                 index = max(1, int(curve.get("index") or 0))
                 count = int(curve.get("count") or 0)
                 seg_total = int(curve.get("segment_seconds") or 0)
@@ -1056,6 +1208,15 @@ class _Page:
                 color = _MUTED
             self.curve_status.setText(text)
             self.curve_status.setTextColor(_color(color))
+            if running:
+                self._ensure_curve_tick()
+                if not self._curve_last_running:
+                    self._curve_last_running = True
+                    self._draw_curve()
+            elif self._curve_last_running:
+                self._curve_last_running = False
+                self._curve_ticker_active = False
+                self._draw_curve()
         except Exception as error:
             _log("curve status", error)
 
@@ -1202,6 +1363,59 @@ class _Page:
         except Exception as error:
             _log("curve dialog", error)
 
+    def on_curve_new(self):
+        try:
+            self._curve_autosave_now()
+            template = [[float(item[0]), int(item[1])] for item in _DEFAULT_CURVE]
+            template_text = format_curve_text(template)
+            existing_names = set(str(item.get("name") or "") for item in self._saved_curves)
+            if template_text and template_text not in existing_names:
+                default_name = template_text
+            else:
+                index = 1
+                default_name = "新曲线%d" % index
+                while default_name in existing_names:
+                    index += 1
+                    default_name = "新曲线%d" % index
+
+            def confirm(name):
+                name = str(name or "").strip() or default_name
+                if not name:
+                    return
+                new_segments = [[float(item[0]), int(item[1])] for item in _DEFAULT_CURVE]
+                new_text = format_curve_text(new_segments)
+                self.curve_segments = new_segments
+                self._curve_current_name = name
+                self._curve_name_is_default = (name == new_text)
+                kept = []
+                placed = False
+                for item in self._saved_curves:
+                    item_name = str(item.get("name") or "")
+                    if item_name == name:
+                        if not placed:
+                            kept.append({"name": name, "text": new_text})
+                            placed = True
+                        continue
+                    kept.append(item)
+                if not placed:
+                    kept.append({"name": name, "text": new_text})
+                self._saved_curves = kept
+                self._curve_write_store()
+                self._curve_rebuild_canvas()
+                self._sync_curve_text_from_segments()
+                self._update_curve_status()
+                self._curve_push_live_update()
+                self._draw_curve()
+                try:
+                    self.curve_scroll.scrollTo(0, 0)
+                except Exception:
+                    pass
+                _toast(self.context, "已新增曲线：%s" % name)
+
+            self._curve_ask_name("新增曲线（重名会覆盖）", default_name, confirm)
+        except Exception as error:
+            _log("curve new", error)
+
     def on_curve_save(self):
         try:
             if not self.curve_segments:
@@ -1313,6 +1527,7 @@ class _Page:
                 self._curve_set_text(canonical)
                 self._update_curve_status()
                 self._curve_schedule_autosave()
+                self._curve_push_live_update()
                 self._draw_curve()
                 _toast(self.context, "已恢复曲线：%s" % name)
 
@@ -1393,6 +1608,7 @@ class _Page:
         self._sync_curve_text_from_segments()
         self._update_curve_status()
         self._curve_schedule_autosave()
+        self._curve_push_live_update()
         self._draw_curve()
         try:
             proxy = getattr(self, "_curve_scroll_end_proxy", None)
@@ -1412,6 +1628,7 @@ class _Page:
         self._sync_curve_text_from_segments()
         self._update_curve_status()
         self._curve_schedule_autosave()
+        self._curve_push_live_update()
         self._draw_curve()
 
     def on_curve_start(self):
@@ -1426,11 +1643,13 @@ class _Page:
             return
         _toast(self.context, "曲线已启动")
         self._update_curve_status()
+        self._draw_curve()
 
     def on_curve_stop(self):
         active = _ENGINE.stop_curve("已停止温度曲线")
         _toast(self.context, "已停止曲线" if active else "曲线未在运行")
         self._update_curve_status()
+        self._draw_curve()
 
     def _pad_for_ime(self, root):
         """Android 15 强制 edge-to-edge 后 adjustResize 失效，监听 WindowInsets 让出键盘高度。"""
@@ -1795,6 +2014,7 @@ class _Page:
 
         row = self._row(8)
         row.setPadding(_dp(context, 12), 0, _dp(context, 12), 0)
+        row.addView(self._button("新增曲线", self.on_curve_new, _SOFT, _INK, 12, 34))
         row.addView(self._button("保存曲线", self.on_curve_save, _SOFT, _INK, 12, 34))
         row.addView(self._button("曲线列表", self.on_curve_list, _SOFT, _INK, 12, 34))
         row.addView(self._button("重命名", self.on_curve_rename, _SOFT, _INK, 12, 34))
@@ -1804,10 +2024,9 @@ class _Page:
         self.curve_status.setPadding(_dp(context, 12), _dp(context, 4), _dp(context, 12), 0)
         curve_card.addView(self.curve_status)
         body.addView(curve_card)
+        self._curve_tick_proxy = _runnable_class()(self._curve_tick)
         self._draw_curve()
         self._update_curve_status()
-        self._curve_tick_proxy = _runnable_class()(self._curve_tick)
-        self._schedule_curve_tick()
 
         # 日志卡片
         log_card = self._card()

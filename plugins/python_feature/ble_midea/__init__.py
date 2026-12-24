@@ -49,6 +49,7 @@ from .api import (
     timing,
     curve_start,
     curve_stop,
+    curve_watchdog,
     open_midea,
     _rpc,
     _launch_host,
@@ -79,5 +80,6 @@ __all__ = [
     "timing",
     "curve_start",
     "curve_stop",
+    "curve_watchdog",
     "open_midea",
 ]

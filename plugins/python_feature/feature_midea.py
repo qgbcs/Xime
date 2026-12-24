@@ -1956,28 +1956,36 @@ class Engine:
             data["scan_left"] = self.scan_left
             data["devices"] = list(self.devices)
             curve = self.curve
+            segments = [list(item) for item in (curve.get("segments") or [])] if curve else []
+            total_minutes = sum(int(item[1]) for item in segments) if segments else 0
             info = {
                 "running": curve is not None,
-                "index": int(curve.get("active") or 0) if curve else 0,
-                "count": len(curve.get("segments") or []) if curve else 0,
-                "total": int(curve.get("total") or 0) if curve else 0,
-                "segment_seconds": int(curve.get("segment_seconds") or 0) if curve else 0,
+                "index": 0,
+                "count": len(segments),
+                "total": total_minutes,
+                "segment_seconds": 0,
                 "segment_elapsed": 0,
                 "segment_remaining": 0,
                 "total_elapsed": 0,
-                "total_remaining": int((curve.get("total") or 0) * 60) if curve else 0,
-                "segments": [list(item) for item in curve.get("segments") or []] if curve else [],
+                "total_remaining": int(total_minutes * 60),
+                "segments": segments,
+                "current_temp": None,
+                "position_minutes": 0.0,
+                "started_at": float(curve.get("started_at") or 0.0) if curve else None,
             }
-            if curve and info["segment_seconds"]:
-                now = time.monotonic()
-                seg_total = float(info["segment_seconds"])
-                seg_elapsed = max(0.0, min(seg_total, now - float(curve.get("segment_start") or 0.0)))
-                total_elapsed = float(curve.get("elapsed_base") or 0.0) + seg_elapsed
-                total_seconds = float(info["total"]) * 60.0
-                info["segment_elapsed"] = int(seg_elapsed)
-                info["segment_remaining"] = int(round(max(0.0, seg_total - seg_elapsed)))
-                info["total_elapsed"] = int(total_elapsed)
-                info["total_remaining"] = int(round(max(0.0, total_seconds - total_elapsed)))
+            if curve:
+                pos = self._curve_position(curve, time.time())
+                if pos is not None:
+                    info["index"] = int(pos["index"]) + 1
+                    info["segment_seconds"] = int(pos["segment_seconds"])
+                    info["segment_elapsed"] = int(pos["segment_elapsed"])
+                    info["segment_remaining"] = int(pos["segment_remaining"])
+                    info["total_elapsed"] = int(pos["elapsed"])
+                    info["total_remaining"] = int(max(0.0, float(pos["total_seconds"]) - float(pos["elapsed"])))
+                    info["current_temp"] = pos["temp"]
+                    info["position_minutes"] = float(pos["elapsed"]) / 60.0
+                else:
+                    info["total_remaining"] = 0
             data["curve"] = info
             return data
 
@@ -2121,10 +2129,15 @@ class Engine:
                 self.op = None
                 self.curve = None
                 self._state["connection"] = "idle"
+            self._clear_curve_run()
+            self._sync_curve_task(False)
             self.note("已断开")
             return
         if kind == "op":
             self._start_op(payload)
+            return
+        if kind == "curve_update":
+            self._apply_curve_update(payload)
             return
 
     def _start_handshake(self):
@@ -2272,6 +2285,7 @@ class Engine:
         # 0xC0 固定状态帧不含角度，握手后逐个属性发 0xB1 查询（失败只降级）
         self.queue_angle_query(2.0)
         self._start_op({"kind": "query", "label": "初始查询"})
+        self._try_resume_saved_curve()
 
     def _apply_status(self, status):
         mode_name = status.get("mode_name") or "cool"
@@ -2427,20 +2441,176 @@ class Engine:
             _log("queue angle query", error)
 
     # ---------------- 温度曲线
-    def start_curve(self, segments):
-        """启动多段温度曲线：88=关机，77=纯吹风，16-30=温度；模式全程保持不变。"""
+    def _clean_curve_segments(self, segments):
         try:
             cleaned = []
             for item in segments or []:
                 temp = _normalize_curve_temp(item[0])
                 minutes = int(item[1])
-                if temp is None:
-                    return False
-                if minutes < 1 or minutes > 99:
-                    return False
+                if temp is None or minutes < 1 or minutes > 99:
+                    return None
                 cleaned.append([temp, minutes])
+            return cleaned or None
         except Exception:
-            cleaned = []
+            return None
+
+    def _curve_position(self, curve, now):
+        """按墙上时钟计算当前位于哪一段及段内进度；已结束返回 None。"""
+        try:
+            segments = curve.get("segments") or []
+            if not segments:
+                return None
+            started_at = float(curve.get("started_at") or 0.0)
+            elapsed = max(0.0, float(now) - started_at)
+            total_seconds = float(sum(int(item[1]) for item in segments) * 60)
+            if elapsed >= total_seconds:
+                return None
+            cum = 0.0
+            for index, item in enumerate(segments):
+                seg_seconds = float(int(item[1]) * 60)
+                if elapsed < cum + seg_seconds or index == len(segments) - 1:
+                    seg_elapsed = max(0.0, min(seg_seconds, elapsed - cum))
+                    return {
+                        "elapsed": elapsed,
+                        "index": index,
+                        "temp": item[0],
+                        "minutes": int(item[1]),
+                        "segment_start": cum,
+                        "segment_seconds": seg_seconds,
+                        "segment_elapsed": seg_elapsed,
+                        "segment_remaining": max(0.0, seg_seconds - seg_elapsed),
+                        "total_seconds": total_seconds,
+                    }
+                cum += seg_seconds
+        except Exception as error:
+            _log("curve position", error)
+        return None
+
+    def _curve_run_path(self):
+        import os
+        base = None
+        try:
+            import runtime_pip
+            base = getattr(runtime_pip, "FILES_DIR", None)
+        except Exception:
+            pass
+        if not base:
+            try:
+                context = self.context
+                if context is not None:
+                    base = context.getFilesDir().getAbsolutePath()
+            except Exception:
+                pass
+        if not base:
+            try:
+                base = os.path.dirname(os.path.abspath(__file__))
+            except Exception:
+                base = "."
+        return os.path.join(str(base), "midea_curve_run.json")
+
+    def _save_curve_run(self):
+        try:
+            import json, os
+            path = self._curve_run_path()
+            with self.lock:
+                curve = self.curve
+                if curve is None:
+                    payload = {"running": False}
+                else:
+                    payload = {
+                        "running": True,
+                        "segments": [list(item) for item in curve.get("segments") or []],
+                        "started_at": float(curve.get("started_at") or 0.0),
+                        "mode": int(curve.get("mode") or MODE_COOL),
+                        "in_fan": bool(curve.get("in_fan")),
+                        "index": int(curve.get("index") or 0),
+                        "active": int(curve.get("active") or 0),
+                        "device": str(self._state.get("address") or ""),
+                        "last_sync": time.time(),
+                    }
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False)
+            os.replace(tmp, path)
+            return True
+        except Exception as error:
+            _log("save curve run", error)
+            return False
+
+    def _clear_curve_run(self):
+        try:
+            import os
+            path = self._curve_run_path()
+            if os.path.exists(path):
+                os.remove(path)
+        except Exception as error:
+            _log("clear curve run", error)
+
+    def load_curve_run(self):
+        try:
+            import json, os
+            path = self._curve_run_path()
+            if not os.path.exists(path):
+                return None
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if not isinstance(data, dict) or not data.get("running"):
+                return None
+            cleaned = self._clean_curve_segments(data.get("segments") or [])
+            started_at = float(data.get("started_at") or 0.0)
+            if not cleaned or started_at <= 0:
+                return None
+            mode = int(data.get("mode") or MODE_COOL)
+            if mode <= 0:
+                mode = MODE_COOL
+            return {
+                "segments": cleaned,
+                "started_at": started_at,
+                "mode": mode,
+                "in_fan": bool(data.get("in_fan")),
+                "device": str(data.get("device") or ""),
+            }
+        except Exception as error:
+            _log("load curve run", error)
+            return None
+
+    def save_curve_run(self):
+        self._save_curve_run()
+        self._sync_curve_task(True)
+
+    def clear_curve_run(self):
+        self._clear_curve_run()
+        self._sync_curve_task(False)
+
+    def sync_curve_task(self, enabled):
+        self._sync_curve_task(enabled)
+
+    def _sync_curve_task(self, enabled):
+        """曲线运行时才登记 10 分钟 watchdog 任务，停止后立即移除，不影响主流程。"""
+        try:
+            import task_manager
+            tid = "midea_curve_watchdog"
+            existing = task_manager.list_tasks()
+            if enabled:
+                if tid not in existing:
+                    task_manager.add_task(
+                        tid,
+                        interval=600,
+                        code="import feature_midea\nprint(feature_midea.curve_watchdog())",
+                        group="midea",
+                        timeout=90,
+                        retry=1,
+                        catchup=True,
+                    )
+            else:
+                if tid in existing:
+                    task_manager.remove_task(tid)
+        except Exception as error:
+            _log("curve task sync", error)
+
+    def start_curve(self, segments):
+        """启动多段温度曲线：88=关机，77=纯吹风，16-30=温度；模式全程保持不变。"""
+        cleaned = self._clean_curve_segments(segments)
         if not cleaned:
             self.set_error("曲线为空或格式不合法")
             return False
@@ -2451,60 +2621,182 @@ class Engine:
             else:
                 connected = True
                 mode = int(getattr(self.ac, "mode", MODE_COOL) or MODE_COOL)
+                if mode <= 0:
+                    mode = MODE_COOL
                 self.curve = {
                     "segments": cleaned,
+                    "started_at": time.time(),
                     "index": 0,
                     "active": 0,
-                    "next": time.monotonic(),
                     "mode": mode,
                     "in_fan": False,
-                    "total": sum(item[1] for item in cleaned),
+                    "applied_index": -1,
+                    "applied_temp": None,
+                    "total": sum(int(item[1]) for item in cleaned),
                 }
         if not connected:
             self.set_error("尚未连接")
             return False
+        self._save_curve_run()
+        self._sync_curve_task(True)
         self.note("曲线开始：共 %d 段，%d 分钟" % (
-            len(cleaned), sum(item[1] for item in cleaned)))
+            len(cleaned), sum(int(item[1]) for item in cleaned)))
+        self._publish()
         return True
 
     def stop_curve(self, message=None):
-        """停止当前温度曲线；没有曲线在跑时返回 False。"""
+        """停止当前温度曲线并清理持久化/watchdog；没有曲线在跑时返回 False。"""
         with self.lock:
             active = self.curve is not None
             self.curve = None
+        self._clear_curve_run()
+        self._sync_curve_task(False)
         if active:
             self.note(message or "温度曲线已停止")
+            self._publish()
         return active
 
-    def _tick_curve(self, now):
+    def update_curve(self, segments):
+        """运行中动态修改曲线；由引擎线程按红点之后的时间重新映射并实时生效。"""
+        try:
+            self.put(("curve_update", [list(item) for item in segments or []]))
+            return True
+        except Exception as error:
+            _log("update curve queue", error)
+            return False
+
+    def _apply_curve_update(self, segments):
+        cleaned = self._clean_curve_segments(segments)
+        if not cleaned:
+            return False
+        finish = False
         with self.lock:
             curve = self.curve
-            if curve is None or self.phase != "biz" or now < curve["next"]:
+            if curve is None or self.phase != "biz":
+                return False
+            curve["segments"] = cleaned
+            curve["total"] = sum(int(item[1]) for item in cleaned)
+            pos = self._curve_position(curve, time.time())
+            if pos is None:
+                self.curve = None
+                finish = True
+            else:
+                if (int(curve.get("applied_index", -1)) != int(pos["index"])
+                        or curve.get("applied_temp") != pos["temp"]):
+                    curve["applied_index"] = -1
+                    curve["applied_temp"] = None
+                curve["index"] = int(pos["index"])
+                curve["active"] = int(pos["index"]) + 1
+        if finish:
+            self._clear_curve_run()
+            self._sync_curve_task(False)
+            self.note("温度曲线已结束（缩短后越过当前进度）")
+            self._publish()
+            return True
+        self._save_curve_run()
+        self._sync_curve_task(True)
+        return True
+
+    def resume_curve(self, state):
+        """进程重启/断线重连后按持久化状态恢复曲线；已过期则清理。"""
+        try:
+            if not isinstance(state, dict):
+                return False
+            cleaned = self._clean_curve_segments(state.get("segments") or [])
+            started_at = float(state.get("started_at") or 0.0)
+            if not cleaned or started_at <= 0:
+                return False
+            now = time.time()
+            total_seconds = sum(int(item[1]) for item in cleaned) * 60.0
+            if now - started_at >= total_seconds:
+                self._clear_curve_run()
+                self._sync_curve_task(False)
+                return False
+            mode = int(state.get("mode") or MODE_COOL)
+            if mode <= 0:
+                mode = MODE_COOL
+            with self.lock:
+                if self.phase != "biz":
+                    return False
+                self.curve = {
+                    "segments": cleaned,
+                    "started_at": started_at,
+                    "mode": mode,
+                    "in_fan": bool(state.get("in_fan")),
+                    "index": 0,
+                    "active": 0,
+                    "applied_index": -1,
+                    "applied_temp": None,
+                    "total": sum(int(item[1]) for item in cleaned),
+                }
+            self._sync_curve_task(True)
+            self._save_curve_run()
+            self.note("恢复温度曲线：共 %d 段" % len(cleaned))
+            self._publish()
+            return True
+        except Exception as error:
+            _log("resume curve", error)
+            return False
+
+    def _try_resume_saved_curve(self):
+        try:
+            with self.lock:
+                if self.curve is not None:
+                    return False
+            state = self.load_curve_run()
+            if not state:
+                return False
+            return self.resume_curve(state)
+        except Exception as error:
+            _log("try resume curve", error)
+            return False
+
+    def _tick_curve(self, now=None):
+        if now is None:
+            now = time.time()
+        finished = False
+        need_apply = False
+        temp = 0
+        minutes = 0
+        index = 0
+        segments = []
+        prev_in_fan = False
+        saved_mode = MODE_COOL
+        with self.lock:
+            curve = self.curve
+            if curve is None:
                 return
-            index = int(curve["index"])
-            segments = curve["segments"]
-            if index >= len(segments):
+            if self.phase != "biz" or self.op is not None:
+                return
+            pos = self._curve_position(curve, now)
+            if pos is None:
                 self.curve = None
                 finished = True
-                temp = minutes = 0
-                prev_in_fan = False
-                saved_mode = MODE_COOL
             else:
-                finished = False
-                temp, minutes = int(segments[index][0]), int(segments[index][1])
-                if self.op is not None:
-                    return
-                prev_in_fan = bool(curve.get("in_fan"))
-                saved_mode = int(curve.get("mode") or MODE_COOL)
-                curve["index"] = index + 1
+                segments = [list(item) for item in (curve.get("segments") or [])]
+                index = int(pos["index"])
+                temp = pos["temp"]
+                minutes = int(pos["minutes"])
+                need_apply = (int(curve.get("applied_index", -1)) != index
+                              or curve.get("applied_temp") != temp)
+                curve["index"] = index
                 curve["active"] = index + 1
-                curve["next"] = now + minutes * 60.0
-                curve["in_fan"] = temp == CURVE_FAN
-                curve["segment_start"] = now
-                curve["segment_seconds"] = minutes * 60
-                curve["elapsed_base"] = sum(int(item[1]) for item in segments[:index]) * 60
+                if need_apply:
+                    prev_in_fan = bool(curve.get("in_fan"))
+                    saved_mode = int(curve.get("mode") or MODE_COOL)
+                    curve["in_fan"] = temp == CURVE_FAN
+                    curve["applied_index"] = index
+                    curve["applied_temp"] = temp
+                    curve["segment_seconds"] = int(pos["segment_seconds"])
+                    curve["segment_start"] = now - float(pos["segment_elapsed"])
+                    curve["elapsed_base"] = int(pos["segment_start"])
         if finished:
+            self._clear_curve_run()
+            self._sync_curve_task(False)
             self.note("温度曲线已完成")
+            self._publish()
+            return
+        if not need_apply:
             return
 
         def mutate(ac):
@@ -2530,6 +2822,8 @@ class Engine:
             desc = "%d℃" % temp
         label = "曲线 %d/%d %s %d分" % (index + 1, len(segments), desc, minutes)
         self._start_op({"mutate": mutate, "label": label, "payload_builder": None})
+        self._save_curve_run()
+        self._sync_curve_task(True)
 
     def send_raw(self, payload):
         """直接写一帧业务数据：不进 op 队列、不重传，失败只记日志（不污染主流程）。"""
@@ -2620,7 +2914,8 @@ class Engine:
                 self.set_error("业务无回包: %s" % op.get("label", ""))
             else:
                 self._send_op()
-        self._tick_curve(now)
+        if self.curve is not None:
+            self._tick_curve()
 
 
 # ============================================================ 界面
@@ -2966,6 +3261,8 @@ class _Page:
         self._curve_pinch_start_zoom = 1.0
         self._curve_zoom_scroll_proxy = None
         self._curve_zoom_target_x = None
+        self._curve_ticker_active = False
+        self._curve_last_running = False
         self.scroll = None
         self._build()
 
@@ -3461,8 +3758,25 @@ class _Page:
         except Exception as error:
             _log("curve zoom scroll", error)
 
-    def _schedule_curve_tick(self):
+    def _curve_is_running(self):
+        try:
+            return bool((_ENGINE.snapshot().get("curve") or {}).get("running"))
+        except Exception:
+            return False
+
+    def _ensure_curve_tick(self):
         if self._closed or self._curve_tick_proxy is None:
+            return
+        if not self._curve_is_running():
+            self._curve_ticker_active = False
+            return
+        if self._curve_ticker_active:
+            return
+        self._curve_ticker_active = True
+        self._schedule_curve_tick()
+
+    def _schedule_curve_tick(self):
+        if self._closed or self._curve_tick_proxy is None or not self._curve_ticker_active:
             return
         try:
             _handler().postDelayed(self._curve_tick_proxy, 1000)
@@ -3471,12 +3785,20 @@ class _Page:
 
     def _curve_tick(self):
         if self._closed:
+            self._curve_ticker_active = False
             return
+        running = self._curve_is_running()
         try:
             self._update_curve_status()
+            if running:
+                self._draw_curve()
         except Exception as error:
             _log("curve tick update", error)
-        self._schedule_curve_tick()
+        if running:
+            self._curve_ticker_active = True
+            self._schedule_curve_tick()
+        else:
+            self._curve_ticker_active = False
 
     def _scroll_curve_end(self):
         if self._closed:
@@ -3493,11 +3815,77 @@ class _Page:
         need = max(10, int(float(total) * 1.25 + 0.999))
         return ((need + 9) // 10) * 10
 
+    def _curve_effective_segments(self):
+        result = []
+        preview = self._curve_drag_preview
+        for pos, item in enumerate(self.curve_segments):
+            temp = item[0]
+            minutes = float(item[1])
+            if preview is not None and pos == self._curve_drag_index:
+                temp, minutes = preview[0], float(preview[1])
+            result.append((temp, minutes))
+        return result
+
+    def _curve_build_xmap(self, layout):
+        """按时间比例分配横向宽度，但每段至少保留最小可见宽度，避免短段被圆点完全盖住。"""
+        segments = self._curve_effective_segments()
+        layout["seg_minutes"] = []
+        layout["seg_starts"] = []
+        layout["seg_bounds"] = [layout["left"]]
+        if not segments:
+            return
+        span = max(1.0, layout["right"] - layout["left"])
+        total = sum(float(m) for _, m in segments)
+        used = span * min(0.98, max(0.05, float(total) / max(1.0, layout["max_x"])))
+        zoom = max(_CURVE_MIN_ZOOM, min(_CURVE_MAX_ZOOM, float(getattr(self, "_curve_zoom", 1.0))))
+        min_w = float(_dp(self.context, 32)) * max(0.5, min(1.0, zoom))
+        count = len(segments)
+        if min_w * count > used:
+            min_w = used / float(count)
+        widths = [0.0] * count
+        fixed = [False] * count
+        remaining = used
+        while True:
+            free = [i for i in range(count) if not fixed[i]]
+            if not free:
+                break
+            free_minutes = sum(float(segments[i][1]) for i in free)
+            if free_minutes <= 0:
+                for i in free:
+                    widths[i] = min_w
+                    fixed[i] = True
+                remaining = max(0.0, remaining - min_w * len(free))
+                continue
+            changed = False
+            for i in free:
+                raw = remaining * float(segments[i][1]) / free_minutes
+                if raw < min_w:
+                    widths[i] = min_w
+                    fixed[i] = True
+                    remaining = max(0.0, remaining - min_w)
+                    changed = True
+            if not changed:
+                for i in free:
+                    widths[i] = remaining * float(segments[i][1]) / free_minutes
+                    fixed[i] = True
+                remaining = 0.0
+                break
+        bounds = [layout["left"]]
+        starts = []
+        cum = 0.0
+        for index in range(count):
+            starts.append(cum)
+            cum += float(segments[index][1])
+            bounds.append(bounds[-1] + widths[index])
+        layout["seg_minutes"] = [float(m) for _, m in segments]
+        layout["seg_starts"] = starts
+        layout["seg_bounds"] = bounds
+
     def _curve_layout(self, axis_max=None):
         d = lambda value: _dp(self.context, value)
         left = float(d(34))
         right = float(self.curve_w - d(8))
-        return {
+        layout = {
             "left": left,
             "right": right,
             "y_off": float(d(14)),
@@ -3506,10 +3894,42 @@ class _Page:
             "y_fan": float(self.curve_h - d(48)),
             "max_x": float(axis_max if axis_max else self._curve_axis_max()),
         }
+        self._curve_build_xmap(layout)
+        return layout
 
     def _curve_x(self, cum, layout):
+        bounds = layout.get("seg_bounds") or []
+        minutes = layout.get("seg_minutes") or []
+        starts = layout.get("seg_starts") or []
+        if bounds and minutes and starts and len(bounds) == len(minutes) + 1:
+            value = float(cum)
+            if value <= 0.0:
+                return bounds[0]
+            for index, seg_minutes in enumerate(minutes):
+                end = starts[index] + seg_minutes
+                if value <= end + 1e-9:
+                    if seg_minutes <= 0:
+                        return bounds[index + 1]
+                    frac = max(0.0, min(1.0, (value - starts[index]) / seg_minutes))
+                    return bounds[index] + (bounds[index + 1] - bounds[index]) * frac
+            return bounds[-1]
         span = max(1.0, layout["right"] - layout["left"])
         return layout["left"] + span * float(cum) / max(1.0, layout["max_x"])
+
+    def _curve_cum_from_x(self, x, layout):
+        bounds = layout.get("seg_bounds") or []
+        minutes = layout.get("seg_minutes") or []
+        starts = layout.get("seg_starts") or []
+        if bounds and minutes and starts and len(bounds) == len(minutes) + 1:
+            value = max(bounds[0], min(bounds[-1], float(x)))
+            for index, seg_minutes in enumerate(minutes):
+                if value <= bounds[index + 1] + 1e-9:
+                    width = bounds[index + 1] - bounds[index]
+                    frac = 0.0 if width <= 0 else max(0.0, min(1.0, (value - bounds[index]) / width))
+                    return starts[index] + frac * seg_minutes
+            return starts[-1] + minutes[-1]
+        span = max(1.0, layout["right"] - layout["left"])
+        return (float(x) - layout["left"]) / span * layout["max_x"]
 
     def _curve_y(self, temp, layout):
         value = float(temp)
@@ -3613,6 +4033,9 @@ class _Page:
                 "ring": make("#FFFFFF"),
                 "ring_stroke": make(_ACCENT, 2.0),
                 "sel": make(_ACCENT, 1.5),
+                "run": make("#D93025"),
+                "run_ring": make("#FFFFFF"),
+                "run_label": make("#D93025", 0.0, 9.0, align_center),
             }
         return self._curve_paints
 
@@ -3677,6 +4100,18 @@ class _Page:
                 if last_label_x is None or label_x - last_label_x >= _dp(self.context, 30):
                     canvas.drawText("%d分" % int(round(cum)), label_x, self.curve_h - _dp(self.context, 8), paints["x_text"])
                     last_label_x = label_x
+            try:
+                curve = _ENGINE.snapshot().get("curve") or {}
+                if curve.get("running") and curve.get("current_temp") is not None:
+                    position_minutes = float(curve.get("position_minutes") or 0.0)
+                    run_x = self._curve_x(position_minutes, layout)
+                    run_x = max(left, min(right, run_x))
+                    run_y = self._curve_y(curve.get("current_temp"), layout)
+                    radius = _dp(self.context, 7)
+                    canvas.drawCircle(run_x, run_y, float(radius + _dp(self.context, 3)), paints["run_ring"])
+                    canvas.drawCircle(run_x, run_y, float(radius), paints["run"])
+            except Exception as error:
+                _log("draw curve run", error)
             self.curve_view.invalidate()
         except Exception as error:
             _log("draw curve", error)
@@ -3721,6 +4156,7 @@ class _Page:
             self._sync_curve_text_from_segments()
             self._update_curve_status()
             self._curve_schedule_autosave()
+            self._curve_push_live_update()
             self._draw_curve()
 
         runnable = _runnable_class()(fire)
@@ -3830,8 +4266,7 @@ class _Page:
         adj_y = y - self._curve_drag_offset[1]
         temp = self._curve_temp_from_y(adj_y, layout)
         prev = sum(float(item[1]) for item in self.curve_segments[:index])
-        span = max(1.0, layout["right"] - layout["left"])
-        cum = (adj_x - layout["left"]) / span * layout["max_x"]
+        cum = self._curve_cum_from_x(adj_x, layout)
         max_duration = max(1.0, min(99.0, layout["max_x"] - prev))
         duration = max(1.0, min(max_duration, cum - prev))
         preview = self._curve_drag_preview
@@ -3871,10 +4306,20 @@ class _Page:
         self._sync_curve_text_from_segments()
         self._update_curve_status()
         self._curve_schedule_autosave()
+        self._curve_push_live_update()
         self._draw_curve()
 
     def _sync_curve_text_from_segments(self):
         self._curve_set_text(format_curve_text(self.curve_segments))
+
+    def _curve_push_live_update(self):
+        try:
+            curve = _ENGINE.snapshot().get("curve") or {}
+            if curve.get("running") and self.curve_segments:
+                segments = [[float(item[0]), int(item[1])] for item in self.curve_segments]
+                _ENGINE.update_curve(segments)
+        except Exception as error:
+            _log("curve live update", error)
 
     def _on_curve_text(self, text):
         if self._curve_syncing:
@@ -3892,6 +4337,7 @@ class _Page:
             if changed:
                 self._update_curve_status()
                 self._curve_schedule_autosave()
+                self._curve_push_live_update()
                 self._draw_curve()
             desired = format_curve_text(segments)
             if desired != text:
@@ -3923,7 +4369,8 @@ class _Page:
     def _update_curve_status(self):
         try:
             curve = _ENGINE.snapshot().get("curve") or {}
-            if curve.get("running"):
+            running = bool(curve.get("running"))
+            if running:
                 index = max(1, int(curve.get("index") or 0))
                 count = int(curve.get("count") or 0)
                 seg_total = int(curve.get("segment_seconds") or 0)
@@ -3943,6 +4390,15 @@ class _Page:
                 color = _MUTED
             self.curve_status.setText(text)
             self.curve_status.setTextColor(_color(color))
+            if running:
+                self._ensure_curve_tick()
+                if not self._curve_last_running:
+                    self._curve_last_running = True
+                    self._draw_curve()
+            elif self._curve_last_running:
+                self._curve_last_running = False
+                self._curve_ticker_active = False
+                self._draw_curve()
         except Exception as error:
             _log("curve status", error)
 
@@ -4089,6 +4545,59 @@ class _Page:
         except Exception as error:
             _log("curve dialog", error)
 
+    def on_curve_new(self):
+        try:
+            self._curve_autosave_now()
+            template = [[float(item[0]), int(item[1])] for item in _DEFAULT_CURVE]
+            template_text = format_curve_text(template)
+            existing_names = set(str(item.get("name") or "") for item in self._saved_curves)
+            if template_text and template_text not in existing_names:
+                default_name = template_text
+            else:
+                index = 1
+                default_name = "新曲线%d" % index
+                while default_name in existing_names:
+                    index += 1
+                    default_name = "新曲线%d" % index
+
+            def confirm(name):
+                name = str(name or "").strip() or default_name
+                if not name:
+                    return
+                new_segments = [[float(item[0]), int(item[1])] for item in _DEFAULT_CURVE]
+                new_text = format_curve_text(new_segments)
+                self.curve_segments = new_segments
+                self._curve_current_name = name
+                self._curve_name_is_default = (name == new_text)
+                kept = []
+                placed = False
+                for item in self._saved_curves:
+                    item_name = str(item.get("name") or "")
+                    if item_name == name:
+                        if not placed:
+                            kept.append({"name": name, "text": new_text})
+                            placed = True
+                        continue
+                    kept.append(item)
+                if not placed:
+                    kept.append({"name": name, "text": new_text})
+                self._saved_curves = kept
+                self._curve_write_store()
+                self._curve_rebuild_canvas()
+                self._sync_curve_text_from_segments()
+                self._update_curve_status()
+                self._curve_push_live_update()
+                self._draw_curve()
+                try:
+                    self.curve_scroll.scrollTo(0, 0)
+                except Exception:
+                    pass
+                _toast(self.context, "已新增曲线：%s" % name)
+
+            self._curve_ask_name("新增曲线（重名会覆盖）", default_name, confirm)
+        except Exception as error:
+            _log("curve new", error)
+
     def on_curve_save(self):
         try:
             if not self.curve_segments:
@@ -4200,6 +4709,7 @@ class _Page:
                 self._curve_set_text(canonical)
                 self._update_curve_status()
                 self._curve_schedule_autosave()
+                self._curve_push_live_update()
                 self._draw_curve()
                 _toast(self.context, "已恢复曲线：%s" % name)
 
@@ -4280,6 +4790,7 @@ class _Page:
         self._sync_curve_text_from_segments()
         self._update_curve_status()
         self._curve_schedule_autosave()
+        self._curve_push_live_update()
         self._draw_curve()
         try:
             proxy = getattr(self, "_curve_scroll_end_proxy", None)
@@ -4299,6 +4810,7 @@ class _Page:
         self._sync_curve_text_from_segments()
         self._update_curve_status()
         self._curve_schedule_autosave()
+        self._curve_push_live_update()
         self._draw_curve()
 
     def on_curve_start(self):
@@ -4313,11 +4825,13 @@ class _Page:
             return
         _toast(self.context, "曲线已启动")
         self._update_curve_status()
+        self._draw_curve()
 
     def on_curve_stop(self):
         active = _ENGINE.stop_curve("已停止温度曲线")
         _toast(self.context, "已停止曲线" if active else "曲线未在运行")
         self._update_curve_status()
+        self._draw_curve()
 
     def _pad_for_ime(self, root):
         """Android 15 强制 edge-to-edge 后 adjustResize 失效，监听 WindowInsets 让出键盘高度。"""
@@ -4682,6 +5196,7 @@ class _Page:
 
         row = self._row(8)
         row.setPadding(_dp(context, 12), 0, _dp(context, 12), 0)
+        row.addView(self._button("新增曲线", self.on_curve_new, _SOFT, _INK, 12, 34))
         row.addView(self._button("保存曲线", self.on_curve_save, _SOFT, _INK, 12, 34))
         row.addView(self._button("曲线列表", self.on_curve_list, _SOFT, _INK, 12, 34))
         row.addView(self._button("重命名", self.on_curve_rename, _SOFT, _INK, 12, 34))
@@ -4691,10 +5206,9 @@ class _Page:
         self.curve_status.setPadding(_dp(context, 12), _dp(context, 4), _dp(context, 12), 0)
         curve_card.addView(self.curve_status)
         body.addView(curve_card)
+        self._curve_tick_proxy = _runnable_class()(self._curve_tick)
         self._draw_curve()
         self._update_curve_status()
-        self._curve_tick_proxy = _runnable_class()(self._curve_tick)
-        self._schedule_curve_tick()
 
         # 日志卡片
         log_card = self._card()
@@ -5717,6 +6231,61 @@ def curve_stop():
         return _rpc({"ok": True, "stopped": bool(active), "state": _ENGINE.snapshot()})
     except Exception as error:
         return _rpc({"ok": False, "error": "%s: %s" % (type(error).__name__, error)})
+
+
+def curve_watchdog():
+    """task_manager 每 10 分钟调用：同步运行中曲线；进程重启/断线时自动恢复。
+
+    未开启曲线时由自身清理任务，不产生常驻负担；所有异常只降级。
+    """
+    try:
+        state = _ENGINE.load_curve_run()
+        if not state:
+            _ENGINE.sync_curve_task(False)
+            return "idle"
+        started_at = float(state.get("started_at") or 0.0)
+        total_seconds = sum(int(item[1]) for item in (state.get("segments") or [])) * 60.0
+        if time.time() - started_at >= total_seconds:
+            _ENGINE.clear_curve_run()
+            _ENGINE.stop_curve("曲线已结束")
+            return "finished"
+        snapshot = _ENGINE.snapshot()
+        if (snapshot.get("curve") or {}).get("running"):
+            _ENGINE.save_curve_run()
+            return "synced"
+        context = None
+        page = _ACTIVE.get("page")
+        if page is not None:
+            context = page.context
+        if context is None:
+            try:
+                from android.app import ActivityThread
+                context = ActivityThread.currentApplication()
+            except Exception as error:
+                _log("watchdog context", error)
+        if context is None:
+            return "no_context"
+        _ENGINE.start()
+        _ENGINE.attach(context, _refresh_page)
+        error = _shortcut_connect(context)
+        if error:
+            _ENGINE.note("曲线同步：连接失败 %s" % error)
+            return "connect_failed: %s" % error
+        snapshot = _ENGINE.snapshot()
+        if (snapshot.get("curve") or {}).get("running"):
+            _ENGINE.save_curve_run()
+            return "synced"
+        if time.time() - started_at >= total_seconds:
+            _ENGINE.clear_curve_run()
+            _ENGINE.stop_curve("曲线已结束")
+            return "finished"
+        if _ENGINE.resume_curve(state):
+            _ENGINE.note("曲线 watchdog 已恢复运行")
+            return "resumed"
+        return "resume_failed"
+    except Exception as error:
+        _log("curve watchdog", error)
+        return "error: %s" % error
 
 
 def _wait_state(wait):

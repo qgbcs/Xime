@@ -484,6 +484,61 @@ def curve_stop():
         return _rpc({"ok": False, "error": "%s: %s" % (type(error).__name__, error)})
 
 
+def curve_watchdog():
+    """task_manager 每 10 分钟调用：同步运行中曲线；进程重启/断线时自动恢复。
+
+    未开启曲线时由自身清理任务，不产生常驻负担；所有异常只降级。
+    """
+    try:
+        state = _ENGINE.load_curve_run()
+        if not state:
+            _ENGINE.sync_curve_task(False)
+            return "idle"
+        started_at = float(state.get("started_at") or 0.0)
+        total_seconds = sum(int(item[1]) for item in (state.get("segments") or [])) * 60.0
+        if time.time() - started_at >= total_seconds:
+            _ENGINE.clear_curve_run()
+            _ENGINE.stop_curve("曲线已结束")
+            return "finished"
+        snapshot = _ENGINE.snapshot()
+        if (snapshot.get("curve") or {}).get("running"):
+            _ENGINE.save_curve_run()
+            return "synced"
+        context = None
+        page = _ACTIVE.get("page")
+        if page is not None:
+            context = page.context
+        if context is None:
+            try:
+                from android.app import ActivityThread
+                context = ActivityThread.currentApplication()
+            except Exception as error:
+                _log("watchdog context", error)
+        if context is None:
+            return "no_context"
+        _ENGINE.start()
+        _ENGINE.attach(context, _refresh_page)
+        error = _shortcut_connect(context)
+        if error:
+            _ENGINE.note("曲线同步：连接失败 %s" % error)
+            return "connect_failed: %s" % error
+        snapshot = _ENGINE.snapshot()
+        if (snapshot.get("curve") or {}).get("running"):
+            _ENGINE.save_curve_run()
+            return "synced"
+        if time.time() - started_at >= total_seconds:
+            _ENGINE.clear_curve_run()
+            _ENGINE.stop_curve("曲线已结束")
+            return "finished"
+        if _ENGINE.resume_curve(state):
+            _ENGINE.note("曲线 watchdog 已恢复运行")
+            return "resumed"
+        return "resume_failed"
+    except Exception as error:
+        _log("curve watchdog", error)
+        return "error: %s" % error
+
+
 def _wait_state(wait):
     """等到引擎记录“操作完成/错误”，最多 wait 秒。"""
     deadline = time.time() + float(wait or 15.0)
