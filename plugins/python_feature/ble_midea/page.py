@@ -1324,7 +1324,7 @@ class _Page:
                 row.setPadding(_dp(context, 12), _dp(context, 12), _dp(context, 12), _dp(context, 12))
                 row.setBackground(_rounded(context, _SOFT, 8))
                 row.setClickable(True)
-                row.setOnClickListener(_click_class()(lambda view, i=idx: choose(i)))
+                row.setOnClickListener(_click_class()(lambda i=idx: choose(i)))
                 params = _ListLayout.LayoutParams(-1, -2)
                 if idx < len(labels) - 1:
                     params.setMargins(0, 0, 0, _dp(context, 6))
