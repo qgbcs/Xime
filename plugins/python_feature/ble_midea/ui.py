@@ -140,6 +140,60 @@ def _make_seek_class():
     return SeekProxy
 
 
+def _dialog_click_class():
+    return _proxy_class("midea.dialogclick.v1", _make_dialog_click_class)
+
+
+def _make_dialog_click_class():
+    from android.content import DialogInterface
+    from java import dynamic_proxy
+
+    class DialogClickProxy(dynamic_proxy(DialogInterface.OnClickListener)):
+        def __init__(self, fn=None):
+            super().__init__()
+            self.fn = fn
+
+        def onClick(self, dialog, which):
+            if self.fn is not None:
+                try:
+                    self.fn(dialog, int(which))
+                except BaseException as error:
+                    _log("dialog click", error)
+
+    return DialogClickProxy
+
+
+def _text_watch_class():
+    return _proxy_class("midea.textwatch.v1", _make_text_watch_class)
+
+
+def _make_text_watch_class():
+    """EditText 文本变化代理：曲线数字框输入时实时同步上方曲线。"""
+    from android.text import TextWatcher
+    from java import dynamic_proxy
+
+    class TextWatchProxy(dynamic_proxy(TextWatcher)):
+        def __init__(self, fn=None):
+            super().__init__()
+            self.fn = fn
+
+        def afterTextChanged(self, s):
+            if self.fn is not None:
+                try:
+                    text = s.toString() if hasattr(s, "toString") else str(s)
+                    self.fn(str(text))
+                except BaseException as error:
+                    _log("text watch", error)
+
+        def beforeTextChanged(self, s, start, count, after):
+            return None
+
+        def onTextChanged(self, s, start, before, count):
+            return None
+
+    return TextWatchProxy
+
+
 def _make_click_class():
     from android.view import View
     from java import dynamic_proxy

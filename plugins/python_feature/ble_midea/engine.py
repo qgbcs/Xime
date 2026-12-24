@@ -1,5 +1,5 @@
 # @pkg 模块：协议引擎：后台线程串行执行握手/查询/控制
-from .ac import ACState, MODE_COOL, QUERY_PROPS, WIND_AUTO, build_control_frame, build_property_query, build_query_frame, parse_angle_blocks, parse_property_reply, parse_property_values, parse_status_frame  # @pkg
+from .ac import ACState, CURVE_FAN, CURVE_OFF, MODE_COOL, MODE_FAN, QUERY_PROPS, WIND_AUTO, _normalize_curve_temp, build_control_frame, build_property_query, build_query_frame, clear_timing_fields, parse_angle_blocks, parse_property_reply, parse_property_values, parse_status_frame  # @pkg
 from .base import _hex, _log, _post, _trace, queue, secrets, threading, time  # @pkg
 from .frames import Handshake  # @pkg
 from .kdf import create_keypair, derive_session_key  # @pkg
@@ -27,6 +27,7 @@ class Engine:
         self.ac = ACState()
         self.status = None
         self.op = None
+        self.curve = None
         self.error = None
         self.logs = []
         self.devices = []
@@ -105,6 +106,30 @@ class Engine:
             data["scanning"] = self.scanning
             data["scan_left"] = self.scan_left
             data["devices"] = list(self.devices)
+            curve = self.curve
+            info = {
+                "running": curve is not None,
+                "index": int(curve.get("active") or 0) if curve else 0,
+                "count": len(curve.get("segments") or []) if curve else 0,
+                "total": int(curve.get("total") or 0) if curve else 0,
+                "segment_seconds": int(curve.get("segment_seconds") or 0) if curve else 0,
+                "segment_elapsed": 0,
+                "segment_remaining": 0,
+                "total_elapsed": 0,
+                "total_remaining": int((curve.get("total") or 0) * 60) if curve else 0,
+                "segments": [list(item) for item in curve.get("segments") or []] if curve else [],
+            }
+            if curve and info["segment_seconds"]:
+                now = time.monotonic()
+                seg_total = float(info["segment_seconds"])
+                seg_elapsed = max(0.0, min(seg_total, now - float(curve.get("segment_start") or 0.0)))
+                total_elapsed = float(curve.get("elapsed_base") or 0.0) + seg_elapsed
+                total_seconds = float(info["total"]) * 60.0
+                info["segment_elapsed"] = int(seg_elapsed)
+                info["segment_remaining"] = int(round(max(0.0, seg_total - seg_elapsed)))
+                info["total_elapsed"] = int(total_elapsed)
+                info["total_remaining"] = int(round(max(0.0, total_seconds - total_elapsed)))
+            data["curve"] = info
             return data
 
     def _publish(self):
@@ -173,6 +198,7 @@ class Engine:
             self.ac = ACState()
             self.status = None
             self.op = None
+            self.curve = None
             self._recv = b""
             self._state.update({"connection": "connecting", "address": item["address"],
                                 "device": item.get("name") or item["address"], "error": None,
@@ -212,6 +238,7 @@ class Engine:
                 self.ble.close()
             with self.lock:
                 self.phase = ""
+                self.curve = None
                 self._state["connection"] = "idle"
             return
         if kind == "ready":
@@ -221,6 +248,7 @@ class Engine:
             with self.lock:
                 self.phase = ""
                 self.op = None
+                self.curve = None
                 self._state["connection"] = "idle"
             self.note("链路断开: %s" % payload)
             self._publish()
@@ -243,6 +271,7 @@ class Engine:
             with self.lock:
                 self.phase = ""
                 self.op = None
+                self.curve = None
                 self._state["connection"] = "idle"
             self.note("已断开")
             return
@@ -500,6 +529,9 @@ class Engine:
                         mutate(self.ac)
                     self.ac.order = self._next_order()
                     payload = build_control_frame(self.ac)
+                    # 定时字段只随本次控制帧生效一次；之后重启/快捷方式/曲线等控制帧不能
+                    # 再带着旧定时，否则每次开机都会把设备端倒计时重新武装成循环关机。
+                    clear_timing_fields(self.ac)
             except Exception as error:
                 self.set_error("构造帧失败: %s" % error)
                 return
@@ -545,6 +577,111 @@ class Engine:
                 self._angle_due = time.monotonic() + float(delay or 0.0)
         except Exception as error:
             _log("queue angle query", error)
+
+    # ---------------- 温度曲线
+    def start_curve(self, segments):
+        """启动多段温度曲线：88=关机，77=纯吹风，16-30=温度；模式全程保持不变。"""
+        try:
+            cleaned = []
+            for item in segments or []:
+                temp = _normalize_curve_temp(item[0])
+                minutes = int(item[1])
+                if temp is None:
+                    return False
+                if minutes < 1 or minutes > 99:
+                    return False
+                cleaned.append([temp, minutes])
+        except Exception:
+            cleaned = []
+        if not cleaned:
+            self.set_error("曲线为空或格式不合法")
+            return False
+        with self.lock:
+            if self.phase != "biz":
+                connected = False
+                mode = MODE_COOL
+            else:
+                connected = True
+                mode = int(getattr(self.ac, "mode", MODE_COOL) or MODE_COOL)
+                self.curve = {
+                    "segments": cleaned,
+                    "index": 0,
+                    "active": 0,
+                    "next": time.monotonic(),
+                    "mode": mode,
+                    "in_fan": False,
+                    "total": sum(item[1] for item in cleaned),
+                }
+        if not connected:
+            self.set_error("尚未连接")
+            return False
+        self.note("曲线开始：共 %d 段，%d 分钟" % (
+            len(cleaned), sum(item[1] for item in cleaned)))
+        return True
+
+    def stop_curve(self, message=None):
+        """停止当前温度曲线；没有曲线在跑时返回 False。"""
+        with self.lock:
+            active = self.curve is not None
+            self.curve = None
+        if active:
+            self.note(message or "温度曲线已停止")
+        return active
+
+    def _tick_curve(self, now):
+        with self.lock:
+            curve = self.curve
+            if curve is None or self.phase != "biz" or now < curve["next"]:
+                return
+            index = int(curve["index"])
+            segments = curve["segments"]
+            if index >= len(segments):
+                self.curve = None
+                finished = True
+                temp = minutes = 0
+                prev_in_fan = False
+                saved_mode = MODE_COOL
+            else:
+                finished = False
+                temp, minutes = int(segments[index][0]), int(segments[index][1])
+                if self.op is not None:
+                    return
+                prev_in_fan = bool(curve.get("in_fan"))
+                saved_mode = int(curve.get("mode") or MODE_COOL)
+                curve["index"] = index + 1
+                curve["active"] = index + 1
+                curve["next"] = now + minutes * 60.0
+                curve["in_fan"] = temp == CURVE_FAN
+                curve["segment_start"] = now
+                curve["segment_seconds"] = minutes * 60
+                curve["elapsed_base"] = sum(int(item[1]) for item in segments[:index]) * 60
+        if finished:
+            self.note("温度曲线已完成")
+            return
+
+        def mutate(ac):
+            if temp == CURVE_FAN:
+                ac.run_status = 1
+                ac.mode = MODE_FAN
+            elif temp == CURVE_OFF:
+                if prev_in_fan:
+                    ac.mode = saved_mode
+                ac.run_status = 0
+            else:
+                if prev_in_fan:
+                    ac.mode = saved_mode
+                ac.run_status = 1
+                ac.temp_set = float(temp)
+                ac.temp_set2 = float(temp)
+
+        if temp == CURVE_OFF:
+            desc = "关"
+        elif temp == CURVE_FAN:
+            desc = "风"
+        else:
+            desc = "%d℃" % temp
+        label = "曲线 %d/%d %s %d分" % (index + 1, len(segments), desc, minutes)
+        self._start_op({"mutate": mutate, "label": label, "payload_builder": None})
 
     def send_raw(self, payload):
         """直接写一帧业务数据：不进 op 队列、不重传，失败只记日志（不污染主流程）。"""
@@ -635,5 +772,6 @@ class Engine:
                 self.set_error("业务无回包: %s" % op.get("label", ""))
             else:
                 self._send_op()
+        self._tick_curve(now)
 
 

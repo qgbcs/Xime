@@ -47,6 +47,8 @@ from .api import (
     query_angle,
     feature,
     timing,
+    curve_start,
+    curve_stop,
     open_midea,
     _rpc,
     _launch_host,
@@ -75,5 +77,7 @@ __all__ = [
     "query_angle",
     "feature",
     "timing",
+    "curve_start",
+    "curve_stop",
     "open_midea",
 ]

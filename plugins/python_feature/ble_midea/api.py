@@ -1,5 +1,5 @@
 # @pkg 模块：对外入口：build_view / RPC 接口
-from .ac import FEATURE_LABELS, FRAME_FEATURES, MODE_BY_NAME, MODE_COOL, MODE_HEAT, PROP_FEATURES, WIND_BY_NAME, build_angle_payload, build_prop_payload, build_screen_toggle, snap_angle  # @pkg
+from .ac import FEATURE_LABELS, FRAME_FEATURES, MODE_BY_NAME, MODE_COOL, MODE_HEAT, PROP_FEATURES, WIND_BY_NAME, build_angle_payload, build_prop_payload, build_screen_toggle, parse_curve_text, snap_angle  # @pkg
 from .auto import _auto_connect, _config_path, _find_device, _load_auto, _refresh_page, _save_auto, _start_scan  # @pkg
 from .base import _ACTIVE, _log, _post, _toast, json, threading, time  # @pkg
 from .page import _Page, _install_back_handler  # @pkg
@@ -452,6 +452,36 @@ def timing(kind, minutes=0, wait=15.0):
              "on": "%d 分钟后开机" % minutes}.get(kind, "取消定时")
     _ENGINE.request(mutate, label)
     return _wait_state(wait)
+
+
+def curve_start(t="", wait=0.0):
+    """RPC：启动温度曲线。t 形如 '2701 2501 2608'（每 4 位：2 位温度/88/77 + 2 位分钟）。"""
+    try:
+        if isinstance(t, (list, tuple)):
+            segments = [[int(item[0]), int(item[1])] for item in t]
+            error = ""
+        else:
+            segments, error = parse_curve_text(t)
+        if not segments:
+            return _rpc({"ok": False, "error": error or "曲线为空"})
+        if not _ENGINE.start_curve(segments):
+            snapshot = _ENGINE.snapshot()
+            return _rpc({"ok": False, "error": snapshot.get("error") or "启动失败",
+                         "state": snapshot})
+        if float(wait or 0) > 0:
+            time.sleep(float(wait))
+        return _rpc({"ok": True, "segments": segments, "state": _ENGINE.snapshot()})
+    except Exception as error:
+        return _rpc({"ok": False, "error": "%s: %s" % (type(error).__name__, error)})
+
+
+def curve_stop():
+    """RPC：停止温度曲线。"""
+    try:
+        active = _ENGINE.stop_curve("已停止温度曲线")
+        return _rpc({"ok": True, "stopped": bool(active), "state": _ENGINE.snapshot()})
+    except Exception as error:
+        return _rpc({"ok": False, "error": "%s: %s" % (type(error).__name__, error)})
 
 
 def _wait_state(wait):

@@ -17,6 +17,102 @@ MODE_LABELS = {"auto": "自动", "cool": "制冷", "dry": "除湿",
                "heat": "制热", "fan": "送风", "smart_dry": "智干燥"}
 WIND_LABELS = {"low": "低", "mid": "中", "high": "高", "full": "强劲", "auto": "自动"}
 
+# 温度曲线文本：每 4 位一段，前两位是温度或特殊状态，后两位是该段分钟数
+CURVE_OFF = 88   # 关机（后续温度段会重新开机，模式保持不变）
+CURVE_FAN = 77   # 纯吹风（后续温度段恢复原模式）
+CURVE_TEMP_MIN, CURVE_TEMP_MAX = 16, 30
+CURVE_MIN_MIN, CURVE_MAX_MIN = 1, 99
+
+
+def _normalize_curve_temp(value):
+    try:
+        number = float(value)
+    except Exception:
+        return None
+    if abs(number - CURVE_OFF) < 1e-6:
+        return CURVE_OFF
+    if abs(number - CURVE_FAN) < 1e-6:
+        return CURVE_FAN
+    if number < CURVE_TEMP_MIN or number > CURVE_TEMP_MAX:
+        return None
+    doubled = int(number * 2.0 + 0.5)
+    if abs(number * 2.0 - doubled) > 1e-6:
+        return None
+    snapped = doubled / 2.0
+    if abs(snapped - round(snapped)) < 1e-6:
+        return int(round(snapped))
+    return snapped
+
+
+def parse_curve_text(text):
+    """解析温度曲线文本，返回 (segments, error)。
+
+    每段支持两种写法：
+      - 整数温度/特殊状态：4 位，如 2701（27℃ 1 分钟）、8801（关机 1 分钟）
+      - 带 0.5℃ 小数：如 28.5_99（28.5℃ 99 分钟）
+    段之间空格可选；分钟数 1-99；解析失败返回 (None, 错误说明)。
+    """
+    raw = str(text or "")
+    pos = 0
+    length = len(raw)
+    segments = []
+    while pos < length:
+        while pos < length and raw[pos].isspace():
+            pos += 1
+        if pos >= length:
+            break
+        piece = raw[pos:pos + 7]
+        if (len(piece) == 7 and piece[0:2].isdigit() and piece[2] == "."
+                and piece[3].isdigit() and piece[4] == "_" and piece[5:7].isdigit()):
+            temp_token = piece[:4]
+            minutes = int(piece[5:7])
+            pos += 7
+        elif pos + 4 <= length and raw[pos:pos + 4].isdigit():
+            piece = raw[pos:pos + 4]
+            temp_token = piece[:2]
+            minutes = int(piece[2:4])
+            pos += 4
+        else:
+            return None, "第 %d 段格式错误，应为 2801 或 28.5_99" % (len(segments) + 1)
+        temp = _normalize_curve_temp(temp_token)
+        if temp is None:
+            return None, "第 %d 段温度只能是 16-30（0.5 步进）或 77/88" % (len(segments) + 1)
+        if minutes < CURVE_MIN_MIN or minutes > CURVE_MAX_MIN:
+            return None, "第 %d 段分钟数需在 1-99" % (len(segments) + 1)
+        segments.append([temp, minutes])
+    if not segments:
+        return None, "曲线为空"
+    return segments, ""
+
+
+def format_curve_text(segments):
+    """把曲线段列表格式化成 '2805 28.5_99 2630' 这样的文本。"""
+    parts = []
+    for item in segments or []:
+        try:
+            temp = _normalize_curve_temp(item[0])
+            minutes = int(item[1])
+        except Exception:
+            continue
+        if temp is None:
+            continue
+        temp_float = float(temp)
+        if abs(temp_float - round(temp_float)) < 1e-6:
+            parts.append("%02d%02d" % (int(round(temp_float)), minutes))
+        else:
+            parts.append("%.1f_%02d" % (temp_float, minutes))
+    return " ".join(parts)
+
+
+def clear_timing_fields(state):
+    """清空控制帧里的定时字段：定时/曲线帧只生效一次，后续帧不能再带着旧定时重发。"""
+    state.timing_type = 0
+    state.timing_is_valid = 0
+    state.timing_on_switch = 0
+    state.timing_off_switch = 0
+    state.timing_on_minute = 0
+    state.timing_off_minute = 0
+
 # 美居 app 的功能开关：属性帧（0xB0 单个属性块）与 0x40 控制帧两套下发方式。
 # 属性 id 与 lua 插件 ac22040057.dec.lua 的 jsonToData 分支一致。
 PROP_FEATURES = {

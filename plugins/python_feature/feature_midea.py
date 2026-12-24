@@ -501,6 +501,102 @@ MODE_LABELS = {"auto": "自动", "cool": "制冷", "dry": "除湿",
                "heat": "制热", "fan": "送风", "smart_dry": "智干燥"}
 WIND_LABELS = {"low": "低", "mid": "中", "high": "高", "full": "强劲", "auto": "自动"}
 
+# 温度曲线文本：每 4 位一段，前两位是温度或特殊状态，后两位是该段分钟数
+CURVE_OFF = 88   # 关机（后续温度段会重新开机，模式保持不变）
+CURVE_FAN = 77   # 纯吹风（后续温度段恢复原模式）
+CURVE_TEMP_MIN, CURVE_TEMP_MAX = 16, 30
+CURVE_MIN_MIN, CURVE_MAX_MIN = 1, 99
+
+
+def _normalize_curve_temp(value):
+    try:
+        number = float(value)
+    except Exception:
+        return None
+    if abs(number - CURVE_OFF) < 1e-6:
+        return CURVE_OFF
+    if abs(number - CURVE_FAN) < 1e-6:
+        return CURVE_FAN
+    if number < CURVE_TEMP_MIN or number > CURVE_TEMP_MAX:
+        return None
+    doubled = int(number * 2.0 + 0.5)
+    if abs(number * 2.0 - doubled) > 1e-6:
+        return None
+    snapped = doubled / 2.0
+    if abs(snapped - round(snapped)) < 1e-6:
+        return int(round(snapped))
+    return snapped
+
+
+def parse_curve_text(text):
+    """解析温度曲线文本，返回 (segments, error)。
+
+    每段支持两种写法：
+      - 整数温度/特殊状态：4 位，如 2701（27℃ 1 分钟）、8801（关机 1 分钟）
+      - 带 0.5℃ 小数：如 28.5_99（28.5℃ 99 分钟）
+    段之间空格可选；分钟数 1-99；解析失败返回 (None, 错误说明)。
+    """
+    raw = str(text or "")
+    pos = 0
+    length = len(raw)
+    segments = []
+    while pos < length:
+        while pos < length and raw[pos].isspace():
+            pos += 1
+        if pos >= length:
+            break
+        piece = raw[pos:pos + 7]
+        if (len(piece) == 7 and piece[0:2].isdigit() and piece[2] == "."
+                and piece[3].isdigit() and piece[4] == "_" and piece[5:7].isdigit()):
+            temp_token = piece[:4]
+            minutes = int(piece[5:7])
+            pos += 7
+        elif pos + 4 <= length and raw[pos:pos + 4].isdigit():
+            piece = raw[pos:pos + 4]
+            temp_token = piece[:2]
+            minutes = int(piece[2:4])
+            pos += 4
+        else:
+            return None, "第 %d 段格式错误，应为 2801 或 28.5_99" % (len(segments) + 1)
+        temp = _normalize_curve_temp(temp_token)
+        if temp is None:
+            return None, "第 %d 段温度只能是 16-30（0.5 步进）或 77/88" % (len(segments) + 1)
+        if minutes < CURVE_MIN_MIN or minutes > CURVE_MAX_MIN:
+            return None, "第 %d 段分钟数需在 1-99" % (len(segments) + 1)
+        segments.append([temp, minutes])
+    if not segments:
+        return None, "曲线为空"
+    return segments, ""
+
+
+def format_curve_text(segments):
+    """把曲线段列表格式化成 '2805 28.5_99 2630' 这样的文本。"""
+    parts = []
+    for item in segments or []:
+        try:
+            temp = _normalize_curve_temp(item[0])
+            minutes = int(item[1])
+        except Exception:
+            continue
+        if temp is None:
+            continue
+        temp_float = float(temp)
+        if abs(temp_float - round(temp_float)) < 1e-6:
+            parts.append("%02d%02d" % (int(round(temp_float)), minutes))
+        else:
+            parts.append("%.1f_%02d" % (temp_float, minutes))
+    return " ".join(parts)
+
+
+def clear_timing_fields(state):
+    """清空控制帧里的定时字段：定时/曲线帧只生效一次，后续帧不能再带着旧定时重发。"""
+    state.timing_type = 0
+    state.timing_is_valid = 0
+    state.timing_on_switch = 0
+    state.timing_off_switch = 0
+    state.timing_on_minute = 0
+    state.timing_off_minute = 0
+
 # 美居 app 的功能开关：属性帧（0xB0 单个属性块）与 0x40 控制帧两套下发方式。
 # 属性 id 与 lua 插件 ac22040057.dec.lua 的 jsonToData 分支一致。
 PROP_FEATURES = {
@@ -1780,6 +1876,7 @@ class Engine:
         self.ac = ACState()
         self.status = None
         self.op = None
+        self.curve = None
         self.error = None
         self.logs = []
         self.devices = []
@@ -1858,6 +1955,30 @@ class Engine:
             data["scanning"] = self.scanning
             data["scan_left"] = self.scan_left
             data["devices"] = list(self.devices)
+            curve = self.curve
+            info = {
+                "running": curve is not None,
+                "index": int(curve.get("active") or 0) if curve else 0,
+                "count": len(curve.get("segments") or []) if curve else 0,
+                "total": int(curve.get("total") or 0) if curve else 0,
+                "segment_seconds": int(curve.get("segment_seconds") or 0) if curve else 0,
+                "segment_elapsed": 0,
+                "segment_remaining": 0,
+                "total_elapsed": 0,
+                "total_remaining": int((curve.get("total") or 0) * 60) if curve else 0,
+                "segments": [list(item) for item in curve.get("segments") or []] if curve else [],
+            }
+            if curve and info["segment_seconds"]:
+                now = time.monotonic()
+                seg_total = float(info["segment_seconds"])
+                seg_elapsed = max(0.0, min(seg_total, now - float(curve.get("segment_start") or 0.0)))
+                total_elapsed = float(curve.get("elapsed_base") or 0.0) + seg_elapsed
+                total_seconds = float(info["total"]) * 60.0
+                info["segment_elapsed"] = int(seg_elapsed)
+                info["segment_remaining"] = int(round(max(0.0, seg_total - seg_elapsed)))
+                info["total_elapsed"] = int(total_elapsed)
+                info["total_remaining"] = int(round(max(0.0, total_seconds - total_elapsed)))
+            data["curve"] = info
             return data
 
     def _publish(self):
@@ -1925,6 +2046,7 @@ class Engine:
             self.ac = ACState()
             self.status = None
             self.op = None
+            self.curve = None
             self._recv = b""
             self._state.update({"connection": "connecting", "address": item["address"],
                                 "device": item.get("name") or item["address"], "error": None,
@@ -1964,6 +2086,7 @@ class Engine:
                 self.ble.close()
             with self.lock:
                 self.phase = ""
+                self.curve = None
                 self._state["connection"] = "idle"
             return
         if kind == "ready":
@@ -1973,6 +2096,7 @@ class Engine:
             with self.lock:
                 self.phase = ""
                 self.op = None
+                self.curve = None
                 self._state["connection"] = "idle"
             self.note("链路断开: %s" % payload)
             self._publish()
@@ -1995,6 +2119,7 @@ class Engine:
             with self.lock:
                 self.phase = ""
                 self.op = None
+                self.curve = None
                 self._state["connection"] = "idle"
             self.note("已断开")
             return
@@ -2252,6 +2377,9 @@ class Engine:
                         mutate(self.ac)
                     self.ac.order = self._next_order()
                     payload = build_control_frame(self.ac)
+                    # 定时字段只随本次控制帧生效一次；之后重启/快捷方式/曲线等控制帧不能
+                    # 再带着旧定时，否则每次开机都会把设备端倒计时重新武装成循环关机。
+                    clear_timing_fields(self.ac)
             except Exception as error:
                 self.set_error("构造帧失败: %s" % error)
                 return
@@ -2297,6 +2425,111 @@ class Engine:
                 self._angle_due = time.monotonic() + float(delay or 0.0)
         except Exception as error:
             _log("queue angle query", error)
+
+    # ---------------- 温度曲线
+    def start_curve(self, segments):
+        """启动多段温度曲线：88=关机，77=纯吹风，16-30=温度；模式全程保持不变。"""
+        try:
+            cleaned = []
+            for item in segments or []:
+                temp = _normalize_curve_temp(item[0])
+                minutes = int(item[1])
+                if temp is None:
+                    return False
+                if minutes < 1 or minutes > 99:
+                    return False
+                cleaned.append([temp, minutes])
+        except Exception:
+            cleaned = []
+        if not cleaned:
+            self.set_error("曲线为空或格式不合法")
+            return False
+        with self.lock:
+            if self.phase != "biz":
+                connected = False
+                mode = MODE_COOL
+            else:
+                connected = True
+                mode = int(getattr(self.ac, "mode", MODE_COOL) or MODE_COOL)
+                self.curve = {
+                    "segments": cleaned,
+                    "index": 0,
+                    "active": 0,
+                    "next": time.monotonic(),
+                    "mode": mode,
+                    "in_fan": False,
+                    "total": sum(item[1] for item in cleaned),
+                }
+        if not connected:
+            self.set_error("尚未连接")
+            return False
+        self.note("曲线开始：共 %d 段，%d 分钟" % (
+            len(cleaned), sum(item[1] for item in cleaned)))
+        return True
+
+    def stop_curve(self, message=None):
+        """停止当前温度曲线；没有曲线在跑时返回 False。"""
+        with self.lock:
+            active = self.curve is not None
+            self.curve = None
+        if active:
+            self.note(message or "温度曲线已停止")
+        return active
+
+    def _tick_curve(self, now):
+        with self.lock:
+            curve = self.curve
+            if curve is None or self.phase != "biz" or now < curve["next"]:
+                return
+            index = int(curve["index"])
+            segments = curve["segments"]
+            if index >= len(segments):
+                self.curve = None
+                finished = True
+                temp = minutes = 0
+                prev_in_fan = False
+                saved_mode = MODE_COOL
+            else:
+                finished = False
+                temp, minutes = int(segments[index][0]), int(segments[index][1])
+                if self.op is not None:
+                    return
+                prev_in_fan = bool(curve.get("in_fan"))
+                saved_mode = int(curve.get("mode") or MODE_COOL)
+                curve["index"] = index + 1
+                curve["active"] = index + 1
+                curve["next"] = now + minutes * 60.0
+                curve["in_fan"] = temp == CURVE_FAN
+                curve["segment_start"] = now
+                curve["segment_seconds"] = minutes * 60
+                curve["elapsed_base"] = sum(int(item[1]) for item in segments[:index]) * 60
+        if finished:
+            self.note("温度曲线已完成")
+            return
+
+        def mutate(ac):
+            if temp == CURVE_FAN:
+                ac.run_status = 1
+                ac.mode = MODE_FAN
+            elif temp == CURVE_OFF:
+                if prev_in_fan:
+                    ac.mode = saved_mode
+                ac.run_status = 0
+            else:
+                if prev_in_fan:
+                    ac.mode = saved_mode
+                ac.run_status = 1
+                ac.temp_set = float(temp)
+                ac.temp_set2 = float(temp)
+
+        if temp == CURVE_OFF:
+            desc = "关"
+        elif temp == CURVE_FAN:
+            desc = "风"
+        else:
+            desc = "%d℃" % temp
+        label = "曲线 %d/%d %s %d分" % (index + 1, len(segments), desc, minutes)
+        self._start_op({"mutate": mutate, "label": label, "payload_builder": None})
 
     def send_raw(self, payload):
         """直接写一帧业务数据：不进 op 队列、不重传，失败只记日志（不污染主流程）。"""
@@ -2387,6 +2620,7 @@ class Engine:
                 self.set_error("业务无回包: %s" % op.get("label", ""))
             else:
                 self._send_op()
+        self._tick_curve(now)
 
 
 # ============================================================ 界面
@@ -2527,6 +2761,60 @@ def _make_seek_class():
     return SeekProxy
 
 
+def _dialog_click_class():
+    return _proxy_class("midea.dialogclick.v1", _make_dialog_click_class)
+
+
+def _make_dialog_click_class():
+    from android.content import DialogInterface
+    from java import dynamic_proxy
+
+    class DialogClickProxy(dynamic_proxy(DialogInterface.OnClickListener)):
+        def __init__(self, fn=None):
+            super().__init__()
+            self.fn = fn
+
+        def onClick(self, dialog, which):
+            if self.fn is not None:
+                try:
+                    self.fn(dialog, int(which))
+                except BaseException as error:
+                    _log("dialog click", error)
+
+    return DialogClickProxy
+
+
+def _text_watch_class():
+    return _proxy_class("midea.textwatch.v1", _make_text_watch_class)
+
+
+def _make_text_watch_class():
+    """EditText 文本变化代理：曲线数字框输入时实时同步上方曲线。"""
+    from android.text import TextWatcher
+    from java import dynamic_proxy
+
+    class TextWatchProxy(dynamic_proxy(TextWatcher)):
+        def __init__(self, fn=None):
+            super().__init__()
+            self.fn = fn
+
+        def afterTextChanged(self, s):
+            if self.fn is not None:
+                try:
+                    text = s.toString() if hasattr(s, "toString") else str(s)
+                    self.fn(str(text))
+                except BaseException as error:
+                    _log("text watch", error)
+
+        def beforeTextChanged(self, s, start, count, after):
+            return None
+
+        def onTextChanged(self, s, start, before, count):
+            return None
+
+    return TextWatchProxy
+
+
 def _make_click_class():
     from android.view import View
     from java import dynamic_proxy
@@ -2607,6 +2895,49 @@ _TEMP_LONG_PRESS_MS = 500   # 与系统长按阈值接近：短按一步，按�
 _TEMP_REPEAT_MS = 110       # 长按后的初始连发间隔
 _TEMP_REPEAT_FAST_MS = 60   # 持续按住后加速
 _TEMP_REPEAT_ACCEL_AFTER = 8
+_CURVE_LONG_PRESS_MS = 600
+_CURVE_MIN_ZOOM = 0.12
+_CURVE_MAX_ZOOM = 3.0
+_DEFAULT_CURVE = [[28, 10], [27, 10], [26, 30]]
+
+
+def _fmt_seconds(seconds):
+    seconds = max(0, int(seconds or 0))
+    minutes, sec = divmod(seconds, 60)
+    if minutes >= 60:
+        hours, minutes = divmod(minutes, 60)
+        return "%d时%02d分%02d秒" % (hours, minutes, sec)
+    return "%d分%02d秒" % (minutes, sec)
+
+
+def _fmt_temp_label(temp):
+    value = float(temp)
+    if abs(value - CURVE_OFF) < 1e-6:
+        return "关"
+    if abs(value - CURVE_FAN) < 1e-6:
+        return "风"
+    if abs(value - round(value)) < 1e-6:
+        return str(int(round(value)))
+    return "%.1f" % value
+
+
+def _focus_class():
+    from android.view import View
+    from java import dynamic_proxy
+
+    class FocusProxy(dynamic_proxy(View.OnFocusChangeListener)):
+        def __init__(self, fn=None):
+            super().__init__()
+            self.fn = fn
+
+        def onFocusChange(self, view, has_focus):
+            if self.fn is not None:
+                try:
+                    self.fn(view, bool(has_focus))
+                except BaseException as error:
+                    _log("focus", error)
+
+    return FocusProxy
 
 
 class _Page:
@@ -2616,6 +2947,26 @@ class _Page:
         self._last_back = 0.0
         self._buttons = {}
         self._repeat_states = []
+        self._curve_drag_index = None
+        self._curve_drag_axis = None
+        self._curve_drag_preview = None
+        self._curve_drag_offset = (0.0, 0.0)
+        self._curve_long_runnable = None
+        self._curve_tick_proxy = None
+        self._curve_scroll_end_proxy = None
+        self._curve_down = (0.0, 0.0)
+        self._saved_curves = []
+        self._curve_current_name = ""
+        self._curve_name_is_default = False
+        self._curve_autosave_proxy = None
+        self._curve_reveal_proxy = None
+        self._curve_zoom = 1.0
+        self._curve_pinch_active = False
+        self._curve_pinch_start_dist = 0.0
+        self._curve_pinch_start_zoom = 1.0
+        self._curve_zoom_scroll_proxy = None
+        self._curve_zoom_target_x = None
+        self.scroll = None
         self._build()
 
     # ---------------- 视图
@@ -2986,6 +3337,1070 @@ class _Page:
         except Exception as error:
             _log("angle value", error)
 
+    # ---------------- 温度曲线
+    def _curve_text(self):
+        try:
+            editable = self.curve_input.getText()
+            return editable.toString() if hasattr(editable, "toString") else str(editable)
+        except Exception:
+            return ""
+
+    def _curve_set_text(self, text):
+        self._curve_syncing = True
+        try:
+            if self._curve_text() != str(text):
+                self.curve_input.setText(str(text))
+        except Exception as error:
+            _log("curve set text", error)
+        finally:
+            self._curve_syncing = False
+
+    def _curve_content_width(self):
+        count = max(1, len(self.curve_segments))
+        zoom = max(_CURVE_MIN_ZOOM, min(_CURVE_MAX_ZOOM, float(getattr(self, "_curve_zoom", 1.0))))
+        need = _dp(self.context, 42) + count * _dp(self.context, 64) * zoom
+        return max(int(self.curve_viewport_w), int(need))
+
+    def _curve_rebuild_canvas(self):
+        from android.graphics import Bitmap, Canvas
+        from android.widget import FrameLayout as _Frame
+        width = self._curve_content_width()
+        if getattr(self, "curve_bitmap", None) is None or getattr(self, "curve_w", 0) != width:
+            self.curve_w = width
+            self.curve_bitmap = Bitmap.createBitmap(self.curve_w, self.curve_h, Bitmap.Config.ARGB_8888)
+            self.curve_canvas = Canvas(self.curve_bitmap)
+            if getattr(self, "curve_view", None) is not None:
+                self.curve_view.setLayoutParams(_Frame.LayoutParams(self.curve_w, self.curve_h))
+                self.curve_view.setImageBitmap(self.curve_bitmap)
+
+    def _curve_disallow(self, flag):
+        try:
+            parent = getattr(self, "curve_scroll", None)
+            if parent is not None:
+                parent.requestDisallowInterceptTouchEvent(bool(flag))
+        except Exception as error:
+            _log("curve disallow", error)
+
+    def _curve_pinch_distance(self, event):
+        try:
+            dx = float(event.getX(0)) - float(event.getX(1))
+            dy = float(event.getY(0)) - float(event.getY(1))
+            return max(1.0, (dx * dx + dy * dy) ** 0.5)
+        except Exception:
+            return 1.0
+
+    def _curve_begin_pinch(self, event):
+        self._curve_cancel_long()
+        self._curve_drag_index = None
+        self._curve_drag_axis = None
+        self._curve_drag_preview = None
+        self._sync_curve_text_from_segments()
+        self._curve_pinch_active = True
+        self._curve_pinch_start_dist = self._curve_pinch_distance(event)
+        self._curve_pinch_start_zoom = float(self._curve_zoom)
+        self._curve_disallow(True)
+        self._draw_curve()
+
+    def _curve_end_pinch(self):
+        if not self._curve_pinch_active:
+            return
+        self._curve_pinch_active = False
+        self._curve_disallow(False)
+
+    def _curve_update_pinch(self, event):
+        try:
+            distance = self._curve_pinch_distance(event)
+            ratio = distance / max(1.0, float(self._curve_pinch_start_dist))
+            new_zoom = self._curve_pinch_start_zoom * ratio
+            new_zoom = max(_CURVE_MIN_ZOOM, min(_CURVE_MAX_ZOOM, new_zoom))
+            if abs(new_zoom - float(self._curve_zoom)) < 0.002:
+                return
+            old_width = max(1, int(getattr(self, "curve_w", 0) or self._curve_content_width()))
+            scroll = self.curve_scroll
+            viewport = max(1, int(scroll.getWidth()))
+            scroll_x = int(scroll.getScrollX())
+            center_frac = (scroll_x + viewport * 0.5) / float(old_width)
+            self._curve_zoom = new_zoom
+            self._curve_rebuild_canvas()
+            self._draw_curve()
+            new_width = max(1, int(self.curve_w))
+            target = int(center_frac * new_width - viewport * 0.5)
+            limit = max(0, new_width - viewport)
+            self._curve_zoom_target_x = max(0, min(limit, target))
+            self._post_curve_zoom_scroll()
+        except Exception as error:
+            _log("curve pinch", error)
+
+    def _post_curve_zoom_scroll(self):
+        try:
+            proxy = getattr(self, "_curve_zoom_scroll_proxy", None)
+            if proxy is None:
+                proxy = _runnable_class()(self._apply_curve_zoom_scroll)
+                self._curve_zoom_scroll_proxy = proxy
+            handler = _handler()
+            try:
+                handler.removeCallbacks(proxy)
+            except Exception:
+                pass
+            handler.postDelayed(proxy, 16)
+        except Exception as error:
+            _log("curve zoom scroll schedule", error)
+
+    def _apply_curve_zoom_scroll(self):
+        try:
+            if self._closed:
+                return
+            target = getattr(self, "_curve_zoom_target_x", None)
+            if target is None:
+                return
+            scroll = self.curve_scroll
+            viewport = int(scroll.getWidth())
+            width = int(getattr(self, "curve_w", 0))
+            limit = max(0, width - viewport)
+            scroll.scrollTo(max(0, min(limit, int(target))), 0)
+        except Exception as error:
+            _log("curve zoom scroll", error)
+
+    def _schedule_curve_tick(self):
+        if self._closed or self._curve_tick_proxy is None:
+            return
+        try:
+            _handler().postDelayed(self._curve_tick_proxy, 1000)
+        except Exception as error:
+            _log("curve tick", error)
+
+    def _curve_tick(self):
+        if self._closed:
+            return
+        try:
+            self._update_curve_status()
+        except Exception as error:
+            _log("curve tick update", error)
+        self._schedule_curve_tick()
+
+    def _scroll_curve_end(self):
+        if self._closed:
+            return
+        try:
+            from android.view import View
+            self.curve_scroll.fullScroll(View.FOCUS_RIGHT)
+        except Exception as error:
+            _log("curve scroll end run", error)
+
+    def _curve_axis_max(self, total=None):
+        if total is None:
+            total = sum(float(item[1]) for item in self.curve_segments)
+        need = max(10, int(float(total) * 1.25 + 0.999))
+        return ((need + 9) // 10) * 10
+
+    def _curve_layout(self, axis_max=None):
+        d = lambda value: _dp(self.context, value)
+        left = float(d(34))
+        right = float(self.curve_w - d(8))
+        return {
+            "left": left,
+            "right": right,
+            "y_off": float(d(14)),
+            "y_30": float(d(32)),
+            "y_16": float(self.curve_h - d(76)),
+            "y_fan": float(self.curve_h - d(48)),
+            "max_x": float(axis_max if axis_max else self._curve_axis_max()),
+        }
+
+    def _curve_x(self, cum, layout):
+        span = max(1.0, layout["right"] - layout["left"])
+        return layout["left"] + span * float(cum) / max(1.0, layout["max_x"])
+
+    def _curve_y(self, temp, layout):
+        value = float(temp)
+        if abs(value - CURVE_OFF) < 1e-6:
+            return layout["y_off"]
+        if abs(value - CURVE_FAN) < 1e-6:
+            return layout["y_fan"]
+        value = max(16.0, min(30.0, value))
+        ratio = (30.0 - value) / 14.0
+        return layout["y_30"] + ratio * (layout["y_16"] - layout["y_30"])
+
+    def _curve_point_xy(self, index, layout):
+        cum = 0.0
+        for pos, item in enumerate(self.curve_segments):
+            temp = item[0]
+            minutes = float(item[1])
+            preview = self._curve_drag_preview
+            if preview is not None and pos == self._curve_drag_index:
+                temp, minutes = preview[0], float(preview[1])
+            cum += minutes
+            if pos == index:
+                return self._curve_x(cum, layout), self._curve_y(temp, layout)
+        return layout["left"], layout["y_16"]
+
+    def _curve_temp_from_y(self, y, layout):
+        """连续映射 y -> 温度（拖动中不吸附，松手才吸附）。"""
+        if y <= (layout["y_off"] + layout["y_30"]) / 2.0:
+            return float(CURVE_OFF)
+        if y >= (layout["y_16"] + layout["y_fan"]) / 2.0:
+            return float(CURVE_FAN)
+        value = 30.0 - (y - layout["y_30"]) / max(1.0, layout["y_16"] - layout["y_30"]) * 14.0
+        return max(16.0, min(30.0, value))
+
+    def _curve_snap_temp(self, temp):
+        value = float(temp)
+        if abs(value - CURVE_OFF) < 1e-6:
+            return CURVE_OFF
+        if abs(value - CURVE_FAN) < 1e-6:
+            return CURVE_FAN
+        value = max(16.0, min(30.0, value))
+        snapped = int(value * 2.0 + 0.5) / 2.0
+        if abs(snapped - round(snapped)) < 1e-6:
+            return int(round(snapped))
+        return snapped
+
+    def _curve_effective_items(self, layout):
+        items = []
+        cum = 0.0
+        preview = self._curve_drag_preview
+        for pos, item in enumerate(self.curve_segments):
+            temp = item[0]
+            minutes = float(item[1])
+            if preview is not None and pos == self._curve_drag_index:
+                temp, minutes = preview[0], float(preview[1])
+            cum += minutes
+            items.append((temp, cum))
+        return items
+
+    def _curve_paint(self):
+        if getattr(self, "_curve_paints", None) is None:
+            from android.graphics import Paint, Typeface
+            align_center = Paint.Align.CENTER
+            align_right = Paint.Align.RIGHT
+            align_left = Paint.Align.LEFT
+
+            def make(color, stroke=0.0, text_size=0.0, align=None):
+                paint = Paint()
+                paint.setAntiAlias(True)
+                value = int(_color(color))
+                # 不能直接 setColor(int)：Python int 会被 Chaquopy 选成 setColor(long) 重载，
+                # 把普通 ARGB 当成 ColorLong 解析而抛 Invalid ID。setARGB 没有重载歧义。
+                paint.setARGB((value >> 24) & 0xFF, (value >> 16) & 0xFF,
+                              (value >> 8) & 0xFF, value & 0xFF)
+                if stroke > 0:
+                    paint.setStyle(Paint.Style.STROKE)
+                    paint.setStrokeWidth(float(_dp(self.context, stroke)))
+                    paint.setStrokeCap(Paint.Cap.ROUND)
+                if text_size > 0:
+                    paint.setTextSize(float(_dp(self.context, text_size)))
+                    try:
+                        paint.setTypeface(Typeface.DEFAULT_BOLD)
+                    except Exception:
+                        pass
+                if align is not None:
+                    paint.setTextAlign(align)
+                return paint
+
+            self._curve_paints = {
+                "bg": make(_SOFT),
+                "grid": make("#E5E7EB", 1.0),
+                "axis_text": make(_MUTED, 0.0, 9.0, align_right),
+                "x_text": make(_MUTED, 0.0, 9.0, align_center),
+                "label": make(_INK, 0.0, 10.0, align_center),
+                "label_left": make(_INK, 0.0, 10.0, align_left),
+                "off": make("#6B7280", 2.5),
+                "fan": make(_OK, 2.5),
+                "line": make(_ACCENT, 2.5),
+                "off_fill": make("#6B7280"),
+                "fan_fill": make(_OK),
+                "fill": make(_ACCENT),
+                "ring": make("#FFFFFF"),
+                "ring_stroke": make(_ACCENT, 2.0),
+                "sel": make(_ACCENT, 1.5),
+            }
+        return self._curve_paints
+
+    def _draw_curve(self):
+        try:
+            canvas = self.curve_canvas
+            paints = self._curve_paint()
+            canvas.drawRect(0.0, 0.0, float(self.curve_w), float(self.curve_h), paints["bg"])
+            layout = self._curve_layout(self._curve_drag_axis)
+            left, right = layout["left"], layout["right"]
+            pad = _dp(self.context, 6)
+            for temp in range(30, 15, -1):
+                y = self._curve_y(temp, layout)
+                if temp % 2 == 0:
+                    canvas.drawLine(left, y, right, y, paints["grid"])
+                canvas.drawText(str(temp), left - pad, y + _dp(self.context, 3), paints["axis_text"])
+            canvas.drawText("关", left - pad, layout["y_off"] + _dp(self.context, 3), paints["axis_text"])
+            canvas.drawText("风", left - pad, layout["y_fan"] + _dp(self.context, 3), paints["axis_text"])
+            items = self._curve_effective_items(layout)
+            if not items:
+                self.curve_view.invalidate()
+                return
+            prev_x = left
+            prev_y = None
+            coords = []
+            for item in items:
+                temp = float(item[0])
+                cum = float(item[1])
+                x = self._curve_x(cum, layout)
+                y = self._curve_y(temp, layout)
+                is_off = abs(temp - CURVE_OFF) < 1e-6
+                is_fan = abs(temp - CURVE_FAN) < 1e-6
+                key = "off" if is_off else ("fan" if is_fan else "line")
+                paint = paints[key]
+                if prev_y is not None:
+                    canvas.drawLine(prev_x, prev_y, prev_x, y, paint)
+                canvas.drawLine(prev_x, y, x, y, paint)
+                coords.append((x, y, temp, cum))
+                prev_x = x
+                prev_y = y
+            last_label_x = None
+            for index, (x, y, temp, cum) in enumerate(coords):
+                is_off = abs(temp - CURVE_OFF) < 1e-6
+                is_fan = abs(temp - CURVE_FAN) < 1e-6
+                fill_key = "off_fill" if is_off else ("fan_fill" if is_fan else "fill")
+                radius = _dp(self.context, 8 if index == self._curve_drag_index else 6)
+                canvas.drawCircle(x, y, float(radius + _dp(self.context, 2)), paints["ring"])
+                canvas.drawCircle(x, y, float(radius), paints[fill_key])
+                if index == self._curve_drag_index:
+                    canvas.drawCircle(x, y, float(radius + _dp(self.context, 4)), paints["sel"])
+                label_x = max(left + _dp(self.context, 16), min(right - _dp(self.context, 14), x))
+                if is_off:
+                    canvas.drawText("关机", min(right - _dp(self.context, 24), x + _dp(self.context, 10)),
+                                    y + _dp(self.context, 3), paints["label_left"])
+                elif is_fan:
+                    canvas.drawText("吹风", min(right - _dp(self.context, 24), x + _dp(self.context, 10)),
+                                    y + _dp(self.context, 3), paints["label_left"])
+                else:
+                    show_temp = self._curve_snap_temp(temp) if index == self._curve_drag_index else temp
+                    canvas.drawText("%s°" % _fmt_temp_label(show_temp), label_x,
+                                    y - _dp(self.context, 10), paints["label"])
+                if last_label_x is None or label_x - last_label_x >= _dp(self.context, 30):
+                    canvas.drawText("%d分" % int(round(cum)), label_x, self.curve_h - _dp(self.context, 8), paints["x_text"])
+                    last_label_x = label_x
+            self.curve_view.invalidate()
+        except Exception as error:
+            _log("draw curve", error)
+
+    def _curve_hit(self, x, y):
+        layout = self._curve_layout()
+        limit = _dp(self.context, 26) ** 2
+        for index in range(len(self.curve_segments) - 1, -1, -1):
+            px, py = self._curve_point_xy(index, layout)
+            dx = x - px
+            dy = y - py
+            if dx * dx + dy * dy <= limit:
+                return index
+        return None
+
+    def _curve_cancel_long(self):
+        runnable = self._curve_long_runnable
+        self._curve_long_runnable = None
+        if runnable is not None:
+            try:
+                _handler().removeCallbacks(runnable)
+            except Exception as error:
+                _log("curve cancel long", error)
+
+    def _curve_schedule_long(self, index):
+        self._curve_cancel_long()
+
+        def fire():
+            self._curve_long_runnable = None
+            if self._closed or self._curve_drag_index != index:
+                return
+            if len(self.curve_segments) <= 1:
+                _toast(self.context, "至少保留一段")
+                return
+            if 0 <= index < len(self.curve_segments):
+                del self.curve_segments[index]
+            self._curve_drag_index = None
+            self._curve_drag_axis = None
+            self._curve_drag_preview = None
+            self._curve_disallow(False)
+            self._curve_rebuild_canvas()
+            self._sync_curve_text_from_segments()
+            self._update_curve_status()
+            self._curve_schedule_autosave()
+            self._draw_curve()
+
+        runnable = _runnable_class()(fire)
+        self._curve_long_runnable = runnable
+        try:
+            _handler().postDelayed(runnable, int(_CURVE_LONG_PRESS_MS))
+        except Exception as error:
+            _log("curve long press", error)
+            self._curve_long_runnable = None
+
+    def _curve_touch(self, view, event):
+        try:
+            from android.view import MotionEvent
+            action = int(event.getActionMasked())
+            x = float(event.getX())
+            y = float(event.getY())
+            count = int(event.getPointerCount())
+            if count >= 2:
+                if action == int(MotionEvent.ACTION_CANCEL):
+                    self._curve_end_pinch()
+                    return True
+                if not self._curve_pinch_active:
+                    self._curve_begin_pinch(event)
+                    return True
+                if action == int(MotionEvent.ACTION_MOVE):
+                    self._curve_update_pinch(event)
+                return True
+            if self._curve_pinch_active:
+                if action in (int(MotionEvent.ACTION_UP), int(MotionEvent.ACTION_CANCEL)):
+                    self._curve_end_pinch()
+                return True
+            if action == int(MotionEvent.ACTION_DOWN):
+                index = self._curve_hit(x, y)
+                if index is None:
+                    return False
+                layout = self._curve_layout()
+                px, py = self._curve_point_xy(index, layout)
+                self._curve_cancel_long()
+                self._curve_drag_index = index
+                self._curve_drag_axis = self._curve_axis_max()
+                self._curve_drag_offset = (x - px, y - py)
+                item = self.curve_segments[index]
+                self._curve_drag_preview = [float(item[0]), float(item[1])]
+                self._curve_down = (x, y)
+                self._curve_disallow(True)
+                self._curve_schedule_long(index)
+                self._draw_curve()
+                return True
+            if action == int(MotionEvent.ACTION_MOVE):
+                if self._curve_drag_index is None:
+                    return False
+                dx = abs(x - self._curve_down[0])
+                dy = abs(y - self._curve_down[1])
+                if dx > _dp(self.context, 4) or dy > _dp(self.context, 4):
+                    self._curve_cancel_long()
+                self._curve_update_preview(x, y)
+                return True
+            if action in (int(MotionEvent.ACTION_UP), int(MotionEvent.ACTION_CANCEL)):
+                self._curve_disallow(False)
+                if self._curve_drag_index is None:
+                    self._curve_drag_preview = None
+                    return False
+                self._curve_cancel_long()
+                if action == int(MotionEvent.ACTION_UP):
+                    self._curve_commit_drag()
+                else:
+                    self._curve_drag_index = None
+                    self._curve_drag_axis = None
+                    self._curve_drag_preview = None
+                    self._draw_curve()
+                return True
+        except Exception as error:
+            _log("curve touch", error)
+        return False
+
+    def _curve_scroll_touch(self, view, event):
+        try:
+            from android.view import MotionEvent
+            action = int(event.getActionMasked())
+            count = int(event.getPointerCount())
+            if action == int(MotionEvent.ACTION_DOWN):
+                return False
+            if count >= 2:
+                if action == int(MotionEvent.ACTION_CANCEL):
+                    self._curve_end_pinch()
+                    return True
+                if not self._curve_pinch_active:
+                    self._curve_begin_pinch(event)
+                    return True
+                if action == int(MotionEvent.ACTION_MOVE):
+                    self._curve_update_pinch(event)
+                return True
+            if self._curve_pinch_active:
+                if action in (int(MotionEvent.ACTION_UP), int(MotionEvent.ACTION_CANCEL)):
+                    self._curve_end_pinch()
+                return True
+        except Exception as error:
+            _log("curve scroll touch", error)
+        return False
+
+    def _curve_update_preview(self, x, y):
+        index = self._curve_drag_index
+        if index is None or not (0 <= index < len(self.curve_segments)):
+            return
+        layout = self._curve_layout(self._curve_drag_axis)
+        adj_x = x - self._curve_drag_offset[0]
+        adj_y = y - self._curve_drag_offset[1]
+        temp = self._curve_temp_from_y(adj_y, layout)
+        prev = sum(float(item[1]) for item in self.curve_segments[:index])
+        span = max(1.0, layout["right"] - layout["left"])
+        cum = (adj_x - layout["left"]) / span * layout["max_x"]
+        max_duration = max(1.0, min(99.0, layout["max_x"] - prev))
+        duration = max(1.0, min(max_duration, cum - prev))
+        preview = self._curve_drag_preview
+        if preview is None:
+            preview = [float(self.curve_segments[index][0]), float(self.curve_segments[index][1])]
+            self._curve_drag_preview = preview
+        if abs(preview[0] - temp) < 1e-4 and abs(preview[1] - duration) < 1e-4:
+            return
+        preview[0] = temp
+        preview[1] = duration
+        # 拖动过程中同步刷新下方数值框（按 0.5℃/整数分钟预览）
+        try:
+            snap_temp = self._curve_snap_temp(temp)
+            snap_minutes = max(1, min(99, int(duration + 0.5)))
+            preview_segments = []
+            for pos, item in enumerate(self.curve_segments):
+                if pos == index:
+                    preview_segments.append([snap_temp, snap_minutes])
+                else:
+                    preview_segments.append([item[0], int(item[1])])
+            self._curve_set_text(format_curve_text(preview_segments))
+        except Exception as error:
+            _log("curve preview text", error)
+        self._draw_curve()
+
+    def _curve_commit_drag(self):
+        index = self._curve_drag_index
+        preview = self._curve_drag_preview
+        if index is not None and preview is not None and 0 <= index < len(self.curve_segments):
+            temp = self._curve_snap_temp(preview[0])
+            minutes = max(1, min(99, int(float(preview[1]) + 0.5)))
+            self.curve_segments[index] = [temp, minutes]
+        self._curve_drag_index = None
+        self._curve_drag_axis = None
+        self._curve_drag_preview = None
+        self._curve_rebuild_canvas()
+        self._sync_curve_text_from_segments()
+        self._update_curve_status()
+        self._curve_schedule_autosave()
+        self._draw_curve()
+
+    def _sync_curve_text_from_segments(self):
+        self._curve_set_text(format_curve_text(self.curve_segments))
+
+    def _on_curve_text(self, text):
+        if self._curve_syncing:
+            return
+        try:
+            text = str(text or "")
+            if not text.strip():
+                return
+            segments, _error = parse_curve_text(text)
+            if not segments:
+                return
+            changed = format_curve_text(self.curve_segments) != format_curve_text(segments)
+            self.curve_segments = segments
+            self._curve_rebuild_canvas()
+            if changed:
+                self._update_curve_status()
+                self._curve_schedule_autosave()
+                self._draw_curve()
+            desired = format_curve_text(segments)
+            if desired != text:
+                try:
+                    sel = int(self.curve_input.getSelectionStart())
+                except Exception:
+                    sel = len(text)
+                content_before = sum(1 for ch in text[:max(0, sel)] if not ch.isspace())
+                self._curve_syncing = True
+                try:
+                    self.curve_input.setText(desired)
+                    seen = 0
+                    pos = len(desired)
+                    if content_before <= 0:
+                        pos = 0
+                    else:
+                        for index, ch in enumerate(desired):
+                            if not ch.isspace():
+                                seen += 1
+                                if seen == content_before:
+                                    pos = index + 1
+                                    break
+                    self.curve_input.setSelection(min(len(desired), max(0, pos)))
+                finally:
+                    self._curve_syncing = False
+        except Exception as error:
+            _log("curve text", error)
+
+    def _update_curve_status(self):
+        try:
+            curve = _ENGINE.snapshot().get("curve") or {}
+            if curve.get("running"):
+                index = max(1, int(curve.get("index") or 0))
+                count = int(curve.get("count") or 0)
+                seg_total = int(curve.get("segment_seconds") or 0)
+                if seg_total > 0:
+                    seg_elapsed = max(0, int(curve.get("segment_elapsed") or 0))
+                    seg_remaining = max(0, int(curve.get("segment_remaining") or (seg_total - seg_elapsed)))
+                    total_remaining = max(0, int(curve.get("total_remaining") or 0))
+                    text = "曲线运行中 %d/%d · 本段已过 %s · 本段剩 %s · 总剩 %s" % (
+                        index, count, _fmt_seconds(seg_elapsed),
+                        _fmt_seconds(seg_remaining), _fmt_seconds(total_remaining))
+                else:
+                    text = "曲线运行中 %d/%d · 准备中" % (index, count)
+                color = _OK
+            else:
+                total = sum(int(item[1]) for item in self.curve_segments)
+                text = "曲线未运行（共 %d 段，%d 分钟）" % (len(self.curve_segments), total)
+                color = _MUTED
+            self.curve_status.setText(text)
+            self.curve_status.setTextColor(_color(color))
+        except Exception as error:
+            _log("curve status", error)
+
+    def _curve_store_path(self):
+        try:
+            import os
+            base = self.context.getFilesDir().getAbsolutePath()
+            return os.path.join(base, "midea_curves.json")
+        except Exception as error:
+            _log("curve store path", error)
+            return None
+
+    def _curve_load_store(self):
+        self._saved_curves = []
+        try:
+            import json, os
+            path = self._curve_store_path()
+            if not path or not os.path.isfile(path):
+                return
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            items = data.get("items") if isinstance(data, dict) else data
+            saved = []
+            for item in items or []:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "").strip()
+                text_value = str(item.get("text") or "").strip()
+                if name and text_value:
+                    saved.append({"name": name, "text": text_value})
+            self._saved_curves = saved
+            current = data.get("current") if isinstance(data, dict) else None
+            if isinstance(current, dict):
+                segments, _error = parse_curve_text(current.get("text") or "")
+                if segments:
+                    self.curve_segments = segments
+                    name = str(current.get("name") or "").strip()
+                    self._curve_current_name = name
+                    self._curve_name_is_default = (name == format_curve_text(segments))
+        except Exception as error:
+            _log("curve load store", error)
+
+    def _curve_write_store(self):
+        try:
+            import json
+            path = self._curve_store_path()
+            if not path:
+                return False
+            payload = {
+                "items": self._saved_curves,
+                "current": {
+                    "name": self._curve_current_name,
+                    "text": format_curve_text(self.curve_segments),
+                },
+            }
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False)
+            return True
+        except Exception as error:
+            _log("curve write store", error)
+            return False
+
+    def _curve_schedule_autosave(self, delay=500):
+        if self._closed:
+            return
+        try:
+            if self._curve_autosave_proxy is None:
+                self._curve_autosave_proxy = _runnable_class()(self._curve_autosave_now)
+            handler = _handler()
+            handler.removeCallbacks(self._curve_autosave_proxy)
+            handler.postDelayed(self._curve_autosave_proxy, int(delay))
+        except Exception as error:
+            _log("curve autosave schedule", error)
+
+    def _curve_autosave_now(self):
+        try:
+            text_value = format_curve_text(self.curve_segments)
+            if not text_value:
+                return
+            name = str(self._curve_current_name or "").strip()
+            is_default_name = bool(self._curve_name_is_default or not name or name == text_value)
+            if is_default_name:
+                new_name = text_value
+                kept = []
+                placed = False
+                for item in self._saved_curves:
+                    item_name = str(item.get("name") or "")
+                    if name and name != new_name and item_name == name:
+                        continue
+                    if item_name == new_name:
+                        if not placed:
+                            kept.append({"name": new_name, "text": text_value})
+                            placed = True
+                        continue
+                    kept.append(item)
+                if not placed:
+                    kept.append({"name": new_name, "text": text_value})
+                self._saved_curves = kept
+                self._curve_current_name = new_name
+                self._curve_name_is_default = True
+            else:
+                kept = []
+                placed = False
+                for item in self._saved_curves:
+                    item_name = str(item.get("name") or "")
+                    if item_name == name:
+                        if not placed:
+                            kept.append({"name": name, "text": text_value})
+                            placed = True
+                        continue
+                    kept.append(item)
+                if not placed:
+                    kept.append({"name": name, "text": text_value})
+                self._saved_curves = kept
+                self._curve_name_is_default = False
+            self._curve_write_store()
+        except Exception as error:
+            _log("curve autosave", error)
+
+    def _curve_ask_name(self, title, default_name, on_confirm):
+        try:
+            from android.app import AlertDialog
+            from android.widget import EditText
+            context = self.context
+            edit = EditText(context)
+            edit.setSingleLine(True)
+            edit.setTextColor(_color(_INK))
+            edit.setTextSize(15.0)
+            edit.setHint("不填则用数值框内容作为名字")
+            edit.setHintTextColor(_color(_MUTED))
+            if default_name:
+                edit.setText(str(default_name))
+                try:
+                    edit.setSelection(len(str(default_name)))
+                except Exception:
+                    pass
+            builder = AlertDialog.Builder(context)
+            builder.setTitle(str(title))
+            builder.setView(edit)
+            builder.setPositiveButton("确定", _dialog_click_class()(
+                lambda dialog, which: on_confirm(str(edit.getText().toString()))))
+            builder.setNegativeButton("取消", _dialog_click_class()(lambda dialog, which: None))
+            builder.show()
+        except Exception as error:
+            _log("curve dialog", error)
+
+    def on_curve_save(self):
+        try:
+            if not self.curve_segments:
+                _toast(self.context, "曲线为空")
+                return
+            self._curve_autosave_now()
+            text_value = format_curve_text(self.curve_segments)
+            if self._curve_current_name and not self._curve_name_is_default:
+                default_name = self._curve_current_name
+            else:
+                default_name = text_value
+
+            def confirm(name):
+                name = str(name or "").strip() or text_value
+                if not name:
+                    _toast(self.context, "曲线为空")
+                    return
+                old_name = self._curve_current_name
+                kept = []
+                placed = False
+                for item in self._saved_curves:
+                    item_name = str(item.get("name") or "")
+                    if old_name and old_name != name and item_name == old_name:
+                        continue
+                    if item_name == name:
+                        if not placed:
+                            kept.append({"name": name, "text": text_value})
+                            placed = True
+                        continue
+                    kept.append(item)
+                if not placed:
+                    kept.append({"name": name, "text": text_value})
+                self._saved_curves = kept
+                self._curve_current_name = name
+                self._curve_name_is_default = (name == text_value)
+                self._curve_write_store()
+                _toast(self.context, "已保存曲线：%s" % name)
+
+            self._curve_ask_name("保存曲线（重名会覆盖）", default_name, confirm)
+        except Exception as error:
+            _log("curve save", error)
+
+    def on_curve_list(self):
+        try:
+            self._curve_autosave_now()
+            if not self._saved_curves:
+                _toast(self.context, "还没有保存的曲线")
+                return
+            from android.app import AlertDialog
+            current_text = format_curve_text(self.curve_segments)
+            snapshot = _ENGINE.snapshot().get("curve") or {}
+            running_text = ""
+            if snapshot.get("running"):
+                running_text = format_curve_text(snapshot.get("segments") or [])
+            entries = []
+            for idx, item in enumerate(self._saved_curves):
+                entries.append({
+                    "name": str(item.get("name") or ""),
+                    "text": str(item.get("text") or "").strip(),
+                    "saved_index": idx,
+                })
+            if running_text and not any(entry["text"] == running_text for entry in entries):
+                entries.append({"name": running_text, "text": running_text, "saved_index": -1})
+            labels = []
+            for entry in entries:
+                name = entry["name"]
+                text_value = entry["text"]
+                prefix = ""
+                if text_value == current_text:
+                    prefix += "(当前)"
+                if running_text and text_value == running_text:
+                    prefix += "(运行)"
+                if name == text_value or not text_value:
+                    label = prefix + name
+                else:
+                    preview = text_value if len(text_value) <= 18 else text_value[:18] + "…"
+                    label = "%s%s  %s" % (prefix, name, preview)
+                labels.append(label)
+
+            from android.widget import LinearLayout as _ListLayout, ScrollView, TextView
+            from android.view import View
+            context = self.context
+            box = _ListLayout(context)
+            box.setOrientation(_ListLayout.VERTICAL)
+            box.setPadding(_dp(context, 6), _dp(context, 2), _dp(context, 6), _dp(context, 2))
+            holder = {"dialog": None}
+
+            def choose(idx):
+                dialog = holder.get("dialog")
+                if dialog is not None:
+                    try:
+                        dialog.dismiss()
+                    except Exception:
+                        pass
+                if not (0 <= idx < len(entries)):
+                    return
+                entry = entries[idx]
+                name = entry["name"]
+                text_value = entry["text"]
+                segments, error = parse_curve_text(text_value)
+                if not segments:
+                    _toast(self.context, "曲线数据无效：%s" % (error or ""))
+                    return
+                self.curve_segments = segments
+                self._curve_current_name = name
+                canonical = format_curve_text(segments)
+                self._curve_name_is_default = (name == canonical)
+                self._curve_rebuild_canvas()
+                self._curve_set_text(canonical)
+                self._update_curve_status()
+                self._curve_schedule_autosave()
+                self._draw_curve()
+                _toast(self.context, "已恢复曲线：%s" % name)
+
+            for idx, label in enumerate(labels):
+                row = TextView(context)
+                row.setText(label)
+                row.setTextSize(14.0)
+                row.setTextColor(_color(_INK))
+                row.setPadding(_dp(context, 12), _dp(context, 12), _dp(context, 12), _dp(context, 12))
+                row.setBackground(_rounded(context, _SOFT, 8))
+                row.setClickable(True)
+                row.setOnClickListener(_click_class()(lambda view, i=idx: choose(i)))
+                params = _ListLayout.LayoutParams(-1, -2)
+                if idx < len(labels) - 1:
+                    params.setMargins(0, 0, 0, _dp(context, 6))
+                box.addView(row, params)
+
+            scroller = ScrollView(context)
+            scroller.addView(box)
+            builder = AlertDialog.Builder(context)
+            builder.setTitle("曲线列表（点选恢复）")
+            builder.setView(scroller)
+            builder.setNegativeButton("取消", _dialog_click_class()(lambda dialog, which: None))
+            dialog = builder.create()
+            holder["dialog"] = dialog
+            dialog.show()
+        except Exception as error:
+            _log("curve list", error)
+
+    def on_curve_rename(self):
+        try:
+            self._curve_autosave_now()
+            name = self._curve_current_name
+            if not name:
+                _toast(self.context, "请先在曲线列表选择要重命名的曲线")
+                return
+
+            def confirm(new_name):
+                new_name = str(new_name or "").strip() or format_curve_text(self.curve_segments)
+                if not new_name:
+                    return
+                old_name = self._curve_current_name
+                text_value = format_curve_text(self.curve_segments)
+                kept = []
+                placed = False
+                for item in self._saved_curves:
+                    item_name = str(item.get("name") or "")
+                    if item_name == old_name and old_name != new_name:
+                        continue
+                    if item_name == new_name:
+                        if not placed:
+                            kept.append({"name": new_name, "text": text_value})
+                            placed = True
+                        continue
+                    kept.append(item)
+                if not placed:
+                    kept.append({"name": new_name, "text": text_value})
+                self._saved_curves = kept
+                self._curve_current_name = new_name
+                self._curve_name_is_default = (new_name == text_value)
+                self._curve_write_store()
+                _toast(self.context, "已重命名为：%s" % new_name)
+
+            self._curve_ask_name("重命名曲线", name, confirm)
+        except Exception as error:
+            _log("curve rename", error)
+
+    def on_curve_add(self):
+        last = self.curve_segments[-1] if self.curve_segments else [26, 10]
+        try:
+            temp = float(last[0])
+        except Exception:
+            temp = 26.0
+        if abs(temp - CURVE_OFF) < 1e-6 or abs(temp - CURVE_FAN) < 1e-6:
+            temp = 26.0
+        self.curve_segments.append([temp, 10])
+        self._curve_rebuild_canvas()
+        self._sync_curve_text_from_segments()
+        self._update_curve_status()
+        self._curve_schedule_autosave()
+        self._draw_curve()
+        try:
+            proxy = getattr(self, "_curve_scroll_end_proxy", None)
+            if proxy is None:
+                proxy = _runnable_class()(self._scroll_curve_end)
+                self._curve_scroll_end_proxy = proxy
+            _handler().postDelayed(proxy, 60)
+        except Exception as error:
+            _log("curve scroll end", error)
+
+    def on_curve_del(self):
+        if len(self.curve_segments) <= 1:
+            _toast(self.context, "至少保留一段")
+            return
+        self.curve_segments.pop()
+        self._curve_rebuild_canvas()
+        self._sync_curve_text_from_segments()
+        self._update_curve_status()
+        self._curve_schedule_autosave()
+        self._draw_curve()
+
+    def on_curve_start(self):
+        segments = [[float(item[0]), int(item[1])] for item in self.curve_segments]
+        if not segments:
+            _toast(self.context, "曲线为空")
+            return
+        self._curve_autosave_now()
+        if not _ENGINE.start_curve(segments):
+            error = _ENGINE.snapshot().get("error") or "启动失败"
+            _toast(self.context, "启动失败：%s" % error)
+            return
+        _toast(self.context, "曲线已启动")
+        self._update_curve_status()
+
+    def on_curve_stop(self):
+        active = _ENGINE.stop_curve("已停止温度曲线")
+        _toast(self.context, "已停止曲线" if active else "曲线未在运行")
+        self._update_curve_status()
+
+    def _pad_for_ime(self, root):
+        """Android 15 强制 edge-to-edge 后 adjustResize 失效，监听 WindowInsets 让出键盘高度。"""
+        try:
+            from android.os import Build
+            if int(Build.VERSION.SDK_INT) < 35:
+                return
+            from android.view import View, WindowInsets
+            from java import dynamic_proxy
+
+            page = self
+            ime_type = WindowInsets.Type.ime()
+            nav_type = WindowInsets.Type.navigationBars()
+            status_type = WindowInsets.Type.statusBars()
+
+            class OnInsetsProxy(dynamic_proxy(View.OnApplyWindowInsetsListener)):
+                def __init__(self, fn=None):
+                    super().__init__()
+                    self.fn = fn
+
+                def onApplyWindowInsets(self, view, insets):
+                    if self.fn is not None:
+                        try:
+                            self.fn(view, insets)
+                        except BaseException as error:
+                            _log("insets", error)
+                    return insets
+
+            def apply_insets(view, insets):
+                ime = int(insets.getInsets(ime_type).bottom)
+                nav = int(insets.getInsets(nav_type).bottom)
+                status = int(insets.getInsets(status_type).top)
+                view.setPadding(0, status, 0, max(ime, nav))
+                if ime > 0:
+                    page._reveal_curve_input(220)
+
+            root.setOnApplyWindowInsetsListener(OnInsetsProxy(apply_insets))
+            root.requestApplyInsets()
+        except Exception as error:
+            _log("pad for ime", error)
+
+    def _on_curve_input_focus(self, view, has_focus):
+        if has_focus:
+            self._reveal_curve_input(260)
+
+    def _reveal_curve_input(self, delay=220):
+        try:
+            proxy = getattr(self, "_curve_reveal_proxy", None)
+            if proxy is None:
+                proxy = _runnable_class()(self._reveal_curve_input_now)
+                self._curve_reveal_proxy = proxy
+            handler = _handler()
+            try:
+                handler.removeCallbacks(proxy)
+            except Exception:
+                pass
+            handler.postDelayed(proxy, int(delay))
+        except Exception as error:
+            _log("curve reveal schedule", error)
+
+    def _reveal_curve_input_now(self):
+        try:
+            if self._closed:
+                return
+            view = getattr(self, "curve_input", None)
+            scroll = getattr(self, "scroll", None)
+            if view is None or scroll is None or not view.hasFocus():
+                return
+            loc = [0, 0]
+            view.getLocationInWindow(loc)
+            scroll_loc = [0, 0]
+            scroll.getLocationInWindow(scroll_loc)
+            top = int(loc[1])
+            bottom = top + int(view.getHeight())
+            visible_top = int(scroll_loc[1]) + _dp(self.context, 12)
+            visible_bottom = int(scroll_loc[1]) + int(scroll.getHeight()) - _dp(self.context, 48)
+            if bottom > visible_bottom:
+                scroll.smoothScrollBy(0, bottom - visible_bottom)
+            elif top < visible_top:
+                scroll.smoothScrollBy(0, top - visible_top)
+        except Exception as error:
+            _log("curve reveal", error)
+
     def _build(self):
         from android.view import ViewGroup
         from android.widget import LinearLayout, ScrollView, TextView
@@ -2996,13 +4411,20 @@ class _Page:
         root.setBackgroundColor(_color(_PAGE_BG))
         root.setLayoutParams(ViewGroup.LayoutParams(-1, -1))
         self.root = root
+        self._pad_for_ime(root)
 
         scroll = ScrollView(context)
         scroll.setLayoutParams(LinearLayout.LayoutParams(-1, -1))
+        self.scroll = scroll
         body = LinearLayout(context)
         body.setOrientation(LinearLayout.VERTICAL)
         body.setPadding(_dp(context, 10), 0, _dp(context, 10), _dp(context, 12))
         body.setLayoutParams(LinearLayout.LayoutParams(-1, -2))
+        try:
+            body.setClipChildren(False)
+            body.setClipToPadding(False)
+        except Exception as error:
+            _log("body clip", error)
         scroll.addView(body)
         root.addView(scroll)
         self.body = body
@@ -3181,6 +4603,99 @@ class _Page:
         timing_card.addView(row)
         body.addView(timing_card)
 
+        # 温度曲线卡片（多段温度定时，曲线图与数字框双向同步）
+        metrics = context.getResources().getDisplayMetrics()
+        screen_w = max(360, int(metrics.widthPixels))
+        curve_card = self._card()
+        # 曲线图和数字框左右顶格：抵消 body 的 10dp 内边距并按屏幕宽度撑满
+        card_params = LinearLayout.LayoutParams(screen_w, -2)
+        card_params.setMargins(-_dp(context, 10), _dp(context, 8), -_dp(context, 10), 0)
+        curve_card.setLayoutParams(card_params)
+        curve_card.setPadding(0, _dp(context, 9), 0, _dp(context, 9))
+        self.curve_segments = [list(item) for item in _DEFAULT_CURVE]
+        self._curve_syncing = False
+        self._curve_load_store()
+
+        title = self._text("温度曲线（多段定时）", 14, _INK, True)
+        title.setPadding(_dp(context, 12), 0, _dp(context, 12), 0)
+        curve_card.addView(title)
+        hint = self._text("拖动圆点调节，松手吸附0.5℃；长按圆点删除；88=关机 77=吹风", 11, _MUTED)
+        hint.setPadding(_dp(context, 12), _dp(context, 4), _dp(context, 12), 0)
+        curve_card.addView(hint)
+
+        from android.widget import EditText, HorizontalScrollView, ImageView
+        self.curve_viewport_w = screen_w
+        self.curve_h = _dp(context, 360)
+        self.curve_scroll = HorizontalScrollView(context)
+        self.curve_scroll.setLayoutParams(LinearLayout.LayoutParams(-1, self.curve_h + _dp(context, 12)))
+        self.curve_scroll.setHorizontalScrollBarEnabled(True)
+        self.curve_scroll.setScrollbarFadingEnabled(False)
+        self.curve_scroll.setOnTouchListener(_touch_class()(self._curve_scroll_touch))
+        try:
+            self.curve_scroll.setBackgroundColor(_color(_SOFT))
+        except Exception as error:
+            _log("curve scroll bg", error)
+        self.curve_view = ImageView(context)
+        self.curve_view.setScaleType(ImageView.ScaleType.FIT_XY)
+        self.curve_view.setOnTouchListener(_touch_class()(self._curve_touch))
+        self.curve_scroll.addView(self.curve_view)
+        curve_card.addView(self.curve_scroll)
+        self._curve_rebuild_canvas()
+
+        row = self._row(6)
+        row.setPadding(_dp(context, 12), 0, _dp(context, 12), 0)
+        row.addView(self._button("＋ 加一段", self.on_curve_add, _SOFT, _INK, 12, 34))
+        row.addView(self._button("删除末段", self.on_curve_del, _SOFT, _INK, 12, 34))
+        curve_card.addView(row)
+
+        self.curve_input = EditText(context)
+        self.curve_input.setHint("如 2810 28.5_99（整数4位；小数用 温度_分钟）")
+        self.curve_input.setTextSize(15.0)
+        self.curve_input.setTextColor(_color(_INK))
+        self.curve_input.setHintTextColor(_color(_MUTED))
+        self.curve_input.setSingleLine(True)
+        self.curve_input.setGravity(17)
+        self.curve_input.setPadding(_dp(context, 10), _dp(context, 4),
+                                    _dp(context, 10), _dp(context, 4))
+        self.curve_input.setBackground(_rounded(context, _SOFT, 0))
+        self.curve_input.setLayoutParams(LinearLayout.LayoutParams(-1, _dp(context, 44)))
+        try:
+            from android.text import InputType
+            from android.text.method import DigitsKeyListener
+            self.curve_input.setInputType(InputType.TYPE_CLASS_NUMBER)
+            self.curve_input.setKeyListener(DigitsKeyListener.getInstance("0123456789 ._"))
+        except Exception as error:
+            _log("curve input", error)
+        self._curve_set_text(format_curve_text(self.curve_segments))
+        self.curve_input.addTextChangedListener(_text_watch_class()(self._on_curve_text))
+        try:
+            self.curve_input.setOnFocusChangeListener(_focus_class()(self._on_curve_input_focus))
+        except Exception as error:
+            _log("curve input focus", error)
+        curve_card.addView(self.curve_input)
+
+        row = self._row(8)
+        row.setPadding(_dp(context, 12), 0, _dp(context, 12), 0)
+        row.addView(self._button("启动曲线", self.on_curve_start, _ACCENT, "#FFFFFF", 13, 36))
+        row.addView(self._button("停止曲线", self.on_curve_stop, _SOFT, _INK, 13, 36))
+        curve_card.addView(row)
+
+        row = self._row(8)
+        row.setPadding(_dp(context, 12), 0, _dp(context, 12), 0)
+        row.addView(self._button("保存曲线", self.on_curve_save, _SOFT, _INK, 12, 34))
+        row.addView(self._button("曲线列表", self.on_curve_list, _SOFT, _INK, 12, 34))
+        row.addView(self._button("重命名", self.on_curve_rename, _SOFT, _INK, 12, 34))
+        curve_card.addView(row)
+
+        self.curve_status = self._text("", 11, _MUTED)
+        self.curve_status.setPadding(_dp(context, 12), _dp(context, 4), _dp(context, 12), 0)
+        curve_card.addView(self.curve_status)
+        body.addView(curve_card)
+        self._draw_curve()
+        self._update_curve_status()
+        self._curve_tick_proxy = _runnable_class()(self._curve_tick)
+        self._schedule_curve_tick()
+
         # 日志卡片
         log_card = self._card()
         log_card.addView(self._text("日志", 14, _INK, True))
@@ -3300,6 +4815,7 @@ class _Page:
                 self.timing_view.setText("已发送：%d 分钟后开机" % int(timing.get("minutes") or 0))
             else:
                 self.timing_view.setText("未设定定时")
+            self._update_curve_status()
             logs = state.get("logs") or []
             self.log_view.setText("\n".join(logs[-6:]))
         except Exception as error:
@@ -3544,6 +5060,22 @@ class _Page:
 
     def dispose(self):
         self._closed = True
+        self._curve_cancel_long()
+        self._curve_drag_index = None
+        self._curve_drag_axis = None
+        self._curve_drag_preview = None
+        self._curve_disallow(False)
+        try:
+            self._curve_autosave_now()
+        except Exception as error:
+            _log("curve flush on dispose", error)
+        for attr in ("_curve_tick_proxy", "_curve_scroll_end_proxy", "_curve_autosave_proxy", "_curve_reveal_proxy", "_curve_zoom_scroll_proxy"):
+            proxy = getattr(self, attr, None)
+            if proxy is not None:
+                try:
+                    _handler().removeCallbacks(proxy)
+                except Exception as error:
+                    _log("curve cancel proxy", error)
         for state in getattr(self, "_repeat_states", []):
             cleanup = state.get("cleanup")
             if cleanup is not None:
@@ -4155,6 +5687,36 @@ def timing(kind, minutes=0, wait=15.0):
              "on": "%d 分钟后开机" % minutes}.get(kind, "取消定时")
     _ENGINE.request(mutate, label)
     return _wait_state(wait)
+
+
+def curve_start(t="", wait=0.0):
+    """RPC：启动温度曲线。t 形如 '2701 2501 2608'（每 4 位：2 位温度/88/77 + 2 位分钟）。"""
+    try:
+        if isinstance(t, (list, tuple)):
+            segments = [[int(item[0]), int(item[1])] for item in t]
+            error = ""
+        else:
+            segments, error = parse_curve_text(t)
+        if not segments:
+            return _rpc({"ok": False, "error": error or "曲线为空"})
+        if not _ENGINE.start_curve(segments):
+            snapshot = _ENGINE.snapshot()
+            return _rpc({"ok": False, "error": snapshot.get("error") or "启动失败",
+                         "state": snapshot})
+        if float(wait or 0) > 0:
+            time.sleep(float(wait))
+        return _rpc({"ok": True, "segments": segments, "state": _ENGINE.snapshot()})
+    except Exception as error:
+        return _rpc({"ok": False, "error": "%s: %s" % (type(error).__name__, error)})
+
+
+def curve_stop():
+    """RPC：停止温度曲线。"""
+    try:
+        active = _ENGINE.stop_curve("已停止温度曲线")
+        return _rpc({"ok": True, "stopped": bool(active), "state": _ENGINE.snapshot()})
+    except Exception as error:
+        return _rpc({"ok": False, "error": "%s: %s" % (type(error).__name__, error)})
 
 
 def _wait_state(wait):
