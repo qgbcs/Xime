@@ -25,8 +25,10 @@
   * tar 使用 pax 格式打包并保留纳秒 mtime，解包时不重置 mtime：AGP 的
     configure_fingerprint.bin 记录 size+mtime，ninja 的 .ninja_deps 记录产物
     mtime，只有原样保留这些时间戳才能让 configure/ninja 认为无需重配重编
-  * 恢复成功后写 .xime_build_cache_restored 标记（1=缓存提交与 HEAD 一致且
-    构建根目录未变），debug_build_secexp.sh 在 clone 完 snappy/librime 等源码后
+  * 恢复成功后写 .xime_build_cache_restored 标记（1=缓存提交与 HEAD 一致，或
+    提交不同但原生输入指纹一致，且构建根目录未变）；提交不同不代表原生代码
+    变了，只要 app/src/main/jni、CMake 配置、原生构建参数与固定提交号没动就
+    继续复用缓存里的 .o/.a。debug_build_secexp.sh 在 clone 完 snappy/librime 等源码后
     把原生源码 mtime 统一调旧，再按 configure_fingerprint.bin 还原 CMake 配置
     相关文件的 mtime，避免 ninja 全量重编和 AGP 判定 LAST_MODIFIED_CHANGED
   * 恢复时跳过 CMake configure，Rime.cmake 在 configure 阶段生成的源码补丁
@@ -49,6 +51,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -115,6 +118,58 @@ OVERRIDE_FILES = [
     "app/src/main/jni/librime-lua-deps/lua5.4/liolib.c",
     "app/src/main/jni/librime/src/rime/algo/syllabifier.cc",
 ]
+
+# ------------------------------------------------- 原生输入指纹（提交不同也能复用）
+# 提交不同不等于原生代码变了：xime 的多数提交只动 Kotlin/资源。缓存里的 .o/.a
+# 与 CMake 配置只有在原生输入变化时才必须重编，所以给“原生输入”算一个指纹：
+# push 时写进清单，restore 时按当前 HEAD 重算，一致就仍然写 marker=1 复用。
+#   覆盖范围：
+#     * app/src/main/jni 下全部受版本控制的文件；librime / librime-lua /
+#       librime-lua-deps / octagram / predict 的版本以子模块指针形式包含在内
+#     * app/CMakeLists.txt 与 app/src/main/cpp（存在时）
+#     * app/build.gradle.kts 里与原生构建相关的行（ndk / abi / cpp / cmake）
+#     * debug_build_secexp.sh、scripts/*.sh、scripts/*.py 里出现的 40 位提交号
+#       （librime 等源码在构建时才按提交号重新拉取，改号即原生代码变了）
+NATIVE_TREE_PATHS = ["app/src/main/jni", "app/CMakeLists.txt", "app/src/main/cpp"]
+NATIVE_GRADLE_FILE = "app/build.gradle.kts"
+NATIVE_GRADLE_PATTERN = re.compile(
+    r"ndk|abi|cpp|[Cc]make|CMAKE|externalNativeBuild|arguments"
+)
+NATIVE_PIN_GLOBS = ["debug_build_secexp.sh", "scripts/*.sh", "scripts/*.py"]
+COMMIT_SHA_PATTERN = re.compile(r"(?<![0-9a-zA-Z])[0-9a-f]{40}(?![0-9a-zA-Z])")
+
+
+def native_fingerprint(project: Path) -> dict:
+    """算原生输入指纹；git 信息读不到时返回 {}（调用方按“不一致”保守处理）。
+
+    工作区里原生源码有未提交修改时带上 DIRTY 标记，让别处的缓存不会误判复用。
+    """
+    tree = git_output(["ls-tree", "-r", "HEAD", "--", *NATIVE_TREE_PATHS], project)
+    if not tree:
+        return {}
+    dirty = git_output(
+        ["status", "--porcelain", "--untracked-files=no", "--", *NATIVE_TREE_PATHS],
+        project,
+    )
+    gradle_lines = []
+    gradle_path = project / NATIVE_GRADLE_FILE
+    if gradle_path.is_file():
+        text = gradle_path.read_text(encoding="utf-8", errors="replace")
+        gradle_lines = [
+            line.strip() for line in text.splitlines() if NATIVE_GRADLE_PATTERN.search(line)
+        ]
+    pins = set()
+    for pattern in NATIVE_PIN_GLOBS:
+        for path in sorted(project.glob(pattern)):
+            if path.is_file():
+                text = path.read_text(encoding="utf-8", errors="replace")
+                pins.update(COMMIT_SHA_PATTERN.findall(text))
+    payload = "\n".join([tree, "DIRTY" if dirty else "CLEAN", *gradle_lines, *sorted(pins)])
+    return {
+        "digest": hashlib.sha256(payload.encode("utf-8")).hexdigest(),
+        "git_files": len(tree.splitlines()),
+        "pins": len(pins),
+    }
 
 
 def log(message: str) -> None:
@@ -235,9 +290,34 @@ def collect_excludes(project: Path):
 
 # ---------------------------------------------------------------- 压缩与分卷
 
+TOOLS_DIR = Path(__file__).resolve().parent.parent.parent / "tools"
+
+
+def zstd_path():
+    """优先用构建首页仓库自带的静态 zstd（tools/zstd），其次系统 PATH。
+
+    新机器常常没有可用 apt 源，或者系统 zstd 依赖的 glibc 比镜像新，装不上/
+    跑不起来；等到解包那一步才发现缺 zstd，就只能退化成全量编译。静态二进制
+    随 build_xime_home 一起分发，不再依赖目标机器的包管理器。
+    """
+    candidates = [os.environ.get("XIME_ZSTD"), TOOLS_DIR / "zstd", TOOLS_DIR / "zstd.exe"]
+    for candidate in candidates:
+        if not candidate or not Path(candidate).is_file():
+            continue
+        path = Path(candidate)
+        try:
+            # git 克隆可能丢掉执行位（目标机器 core.fileMode=false 时）
+            path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        except OSError:
+            pass
+        return str(path)
+    return shutil.which("zstd")
+
+
 def pick_codec():
-    if shutil.which("zstd"):
-        return "zstd", ["zstd", "-3", "-T0", "-q", "-c"], ["zstd", "-d", "-q", "-c"]
+    zstd = zstd_path()
+    if zstd:
+        return "zstd", [zstd, "-3", "-T0", "-q", "-c"], [zstd, "-d", "-q", "-c"]
     return "gzip", ["gzip", "-1", "-c"], ["gzip", "-d", "-c"]
 
 
@@ -400,7 +480,7 @@ def make_chunk_archive(home: Path, chunk_entries, list_path: Path, out_path: Pat
 
 def chunk_compress_cmd(codec: str):
     if codec == "zstd":
-        return ["zstd", "-3", "-T1", "-q", "-c"]
+        return [zstd_path() or "zstd", "-3", "-T1", "-q", "-c"]
     return ["gzip", "-1", "-c"]
 
 
@@ -513,12 +593,14 @@ def command_push(args):
         )
 
         log("[2/4] 生成缓存清单...")
+        native = native_fingerprint(project)
         manifest = {
             "version": 2,
             "format": "chunked",
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "source_branch": branch,
             "source_commit": commit,
+            "native": native,
             "build_home": str(home),
             "project": project.name,
             "codec": codec,
@@ -529,6 +611,13 @@ def command_push(args):
         }
         manifest_path = work / "payload" / CACHE_DIR / "manifest.json"
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        if native:
+            log(
+                f"      原生输入指纹: {native['digest'][:12]}"
+                f"（{native['git_files']} 个受控原生文件 / {native['pins']} 个固定提交号）"
+            )
+        else:
+            log("      警告: 读不到 git 信息，原生输入指纹缺失；restore 只能按提交号判断复用。")
 
         log(f"[3/4] 提交到 {BRANCH} 分支（fast-forward，不 force push）...")
         seed = work / "repo"
@@ -909,10 +998,14 @@ def command_restore(args):
         log(f"      下载完成 {download_seconds:.1f}s（{total / download_seconds / 1048576:.1f} MB/s）")
 
         codec = manifest.get("codec", "gzip")
-        if codec == "zstd" and not shutil.which("zstd"):
-            log("警告: 缺少 zstd，缓存是 zstd 压缩的，尝试 apt 安装")
+        zstd = zstd_path()
+        if codec == "zstd" and not zstd:
+            log("警告: 仓库 tools/zstd 与系统 PATH 都没有 zstd，尝试 apt 安装")
             run(["apt-get", "install", "-y", "zstd"], check=False)
-        decompress = ["zstd", "-d", "-q", "-c"] if codec == "zstd" else ["gzip", "-d", "-c"]
+            zstd = zstd_path()
+        if codec == "zstd" and not zstd:
+            fail("缺少 zstd，无法解包缓存：把静态 zstd 放到 build_xime_home/tools/zstd 即可")
+        decompress = [zstd, "-d", "-q", "-c"] if codec == "zstd" else ["gzip", "-d", "-c"]
         log(f"[2/3] 解包到 {home} ...")
         unpack_started = time.time()
         if chunks is not None:
@@ -959,18 +1052,36 @@ def command_restore(args):
         cached_commit = manifest.get("source_commit", "")
         head_commit = git_output(["rev-parse", "HEAD"], project)
         commit_match = bool(cached_commit and head_commit and cached_commit == head_commit)
+        # 提交不同不等于原生代码变了：只有 app/src/main/jni（含 librime 等子模块
+        # 指针）、CMake 配置、原生构建参数或脚本里固定拉取的提交号变了，才必须
+        # 重编 .o/.a；否则继续复用缓存里的原生产物。
+        native_match = False
         if cached_commit and head_commit and not commit_match:
-            log(
-                f"      注意: 缓存来自提交 {cached_commit[:12]}，当前 HEAD 为 {head_commit[:12]}，"
-                "源码有差异的任务会重新编译"
+            cached_native = manifest.get("native") or {}
+            current_native = native_fingerprint(project)
+            native_match = bool(
+                cached_native.get("digest")
+                and cached_native.get("digest") == current_native.get("digest")
             )
+            if native_match:
+                log(
+                    f"      提交 {cached_commit[:12]} -> {head_commit[:12]} 未动原生代码"
+                    f"（指纹 {current_native.get('digest', '')[:12]}，"
+                    f"{current_native.get('git_files', 0)} 个受控原生文件），复用原生产物"
+                )
+            else:
+                log(
+                    f"      注意: 缓存来自提交 {cached_commit[:12]}，当前 HEAD 为 {head_commit[:12]}，"
+                    "原生输入指纹不一致，相关任务会重新编译"
+                )
 
         home_match = not old_home or str(home) == old_home
-        # 写恢复标记（1=提交一致且根目录未变，可复用原生产物；否则只复用其他产物）。
+        # 写恢复标记（1=提交一致或原生输入指纹一致，且根目录未变，可复用原生产物；
+        # 否则只复用其他产物）。
         # debug_build_secexp.sh 在 clone 完原生依赖源码后据此把源码 mtime 调旧，
         # 并按 configure_fingerprint.bin 还原配置相关文件 mtime；写失败只影响速度
         try:
-            marker_value = "1" if commit_match and home_match else "0"
+            marker_value = "1" if (commit_match or native_match) and home_match else "0"
             (home / CACHE_MARKER).write_text(marker_value, encoding="utf-8")
         except OSError as exc:
             log(f"      警告: 写入缓存恢复标记失败（不影响构建）: {exc}")
