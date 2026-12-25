@@ -9,6 +9,7 @@
 不联网、不上传任何内容，只读写本机文件系统。
 """
 import json
+import math
 import os
 import shutil
 import threading
@@ -513,6 +514,29 @@ def _long_click_class():
     return cls
 
 
+def _touch_class():
+    cls = _PROXIES.get("touch")
+    if cls is None:
+        from android.view import View
+        from java import dynamic_proxy
+
+        class OnTouchProxy(dynamic_proxy(View.OnTouchListener)):
+            def __init__(self, fn=None):
+                super().__init__()
+                self.fn = fn
+
+            def onTouch(self, view, event):
+                if self.fn is not None:
+                    try:
+                        return bool(self.fn(view, event))
+                    except BaseException as error:
+                        _log("touch", error)
+                return False
+
+        cls = _PROXIES["touch"] = OnTouchProxy
+    return cls
+
+
 def _key_class():
     cls = _PROXIES.get("key")
     if cls is None:
@@ -759,6 +783,18 @@ class _Page:
         self._footer = None
         self._gen = 0
         self._rows = {}
+        self._row_pitch = 1
+        self._box_swallow = False
+        self._box_base = []
+        self._box_raw = {}
+        self._box_row = None
+        self._box_index = 0
+        self._box_lo = None
+        self._box_hi = None
+        self._box_low = None
+        self._box_high = None
+        self._box_scrolling = False
+        self._box_scroll_runnable = _runnable_class()(self._box_scroll_tick)
         self._last_back = 0.0
         self._back_stamp = 0.0
         self._back_dispatcher = None
@@ -863,9 +899,15 @@ class _Page:
         # 文件列表
         self.scroll = ScrollView(context)
         self.scroll.setFillViewport(True)
+        # 行高（含 1px 分隔线）用于把双指事件的纵向像素换算成行号
+        self._row_pitch = max(1, _dp(context, 46) + 1)
+        # 关闭多点事件拆分：让第二根手指的事件仍送到第一根手指所在的行，
+        # 行内 OnTouchListener 才能看到 pointerCount >= 2。
+        self.scroll.setMotionEventSplittingEnabled(False)
         self.list_box = LinearLayout(context)
         self.list_box.setOrientation(LinearLayout.VERTICAL)
         self.list_box.setBackgroundColor(_color(_BAR_BG))
+        self.list_box.setMotionEventSplittingEnabled(False)
         self.scroll.addView(self.list_box, ViewGroup.LayoutParams(match, wrap))
         root.addView(self.scroll, LinearLayout.LayoutParams(match, 0, 1.0))
 
@@ -919,9 +961,10 @@ class _Page:
 
         self.sel_count = self._bar_button("已选 0")
         self.sel_count.setTextColor(_color(_ACCENT))
-        self.select_box.addView(self.sel_count, LinearLayout.LayoutParams(0, match, 1.25))
+        self.select_box.addView(self.sel_count, LinearLayout.LayoutParams(0, match, 1.15))
 
-        for label, handler in (("复制", self.do_copy), ("移动", self.do_move),
+        for label, handler in (("全选", self.select_all), ("反选", self.invert_selection),
+                               ("复制", self.do_copy), ("移动", self.do_move),
                                ("删除", self.do_delete), ("改名", self.do_rename),
                                ("分享", self.do_share), ("取消", self.clear_selection)):
             button = self._bar_button(label)
@@ -1097,8 +1140,9 @@ class _Page:
             self._sync_footer()
             return
         self._remove_footer()
-        for item in items[start:end]:
-            self.list_box.addView(self._row(item), LinearLayout.LayoutParams(self._match, self._wrap))
+        for offset, item in enumerate(items[start:end]):
+            self.list_box.addView(
+                self._row(item, start + offset), LinearLayout.LayoutParams(self._match, self._wrap))
         self._rendered_total = end
         if end < len(items):
             _post(lambda: self._render_chunk(token))
@@ -1164,7 +1208,7 @@ class _Page:
                         _dp(self.context, 12), _dp(self.context, 18))
         return hint
 
-    def _row(self, item):
+    def _row(self, item, index=0):
         from android.graphics import Typeface
         from android.view import Gravity, View, ViewGroup
         from android.widget import LinearLayout, TextView
@@ -1181,6 +1225,8 @@ class _Page:
         row.setBackgroundColor(_color(_SELECT_BG if selected else _BAR_BG))
         row.setOnClickListener(_click_class()(lambda: self._on_item_click(item)))
         row.setOnLongClickListener(_long_click_class()(lambda: self._on_item_long(item)))
+        row.setOnTouchListener(_touch_class()(
+            lambda view, event: self._on_row_touch(view, event, index)))
 
         badge = TextView(context)
         badge.setText(_badge_text(item))
@@ -1223,6 +1269,7 @@ class _Page:
 
         wrapper = LinearLayout(context)
         wrapper.setOrientation(LinearLayout.VERTICAL)
+        wrapper.setMotionEventSplittingEnabled(False)
         wrapper.addView(row, LinearLayout.LayoutParams(match, _dp(context, 46)))
         line = View(context)
         line.setBackgroundColor(_color(_LINE))
@@ -1350,14 +1397,192 @@ class _Page:
             trail.setTextColor(_color(_ACCENT if chosen else _MUTED))
         self._apply_bottom()
 
+    # ---------------- 双指框选（单指仍为滚动 / 点击 / 长按）
+    def _paint_row(self, path):
+        ref = self._rows.get(path)
+        if ref is None:
+            return
+        row, trail, item = ref
+        chosen = path in self.selected
+        row.setBackgroundColor(_color(_SELECT_BG if chosen else _BAR_BG))
+        trail.setText("✓" if chosen else ("›" if item.get("dir") else ""))
+        trail.setTextColor(_color(_ACCENT if chosen else _MUTED))
+
+    def _start_box(self, row, event, index):
+        self._box_swallow = True
+        self._box_raw = {}
+        self._box_row = row
+        self._box_index = index
+        self._box_base = list(self.selected)
+        self._box_lo = None
+        self._box_hi = None
+        self._box_low = None
+        self._box_high = None
+        try:
+            row.setPressed(False)
+            row.cancelLongPress()
+            parent = row.getParent()
+            if parent is not None:
+                parent.requestDisallowInterceptTouchEvent(True)
+        except Exception as error:
+            _log("box select start", error)
+        self._apply_box(row, event, index)
+        self._box_kick_scroll()
+        self.set_status("双指框选：拖动选择多行，拖到边缘自动滚动，松手生效")
+
+    def _on_row_touch(self, row, event, index):
+        """行内触摸：单指一律放行（点击/长按/滚动不变），双指同时触摸改为框选。"""
+        from android.view import MotionEvent
+
+        try:
+            action = int(event.getActionMasked())
+            pointers = int(event.getPointerCount())
+            if action == int(MotionEvent.ACTION_DOWN):
+                self._box_swallow = False
+                self._box_raw = {}
+                if pointers >= 2:
+                    self._start_box(row, event, index)
+                    return True
+                return False
+            if self._box_swallow:
+                if action in (int(MotionEvent.ACTION_MOVE), int(MotionEvent.ACTION_POINTER_UP)):
+                    self._apply_box(row, event, index)
+                    self._box_kick_scroll()
+                if action in (int(MotionEvent.ACTION_UP), int(MotionEvent.ACTION_CANCEL)):
+                    self._box_swallow = False
+                    self._box_raw = {}
+                    self._box_row = None
+                    self._box_base = []
+                    self._box_lo = None
+                    self._box_hi = None
+                    self._apply_bottom()
+                return True
+            if action == int(MotionEvent.ACTION_POINTER_DOWN) and pointers >= 2:
+                self._start_box(row, event, index)
+                return True
+        except BaseException as error:
+            _log("row touch", error)
+        return False
+
+    def _box_top_screen(self):
+        if self._box_row is None:
+            return 0.0
+        try:
+            location = [0, 0]
+            self._box_row.getLocationOnScreen(location)
+            return float(location[1])
+        except Exception:
+            return 0.0
+
+    def _apply_box(self, row, event, index):
+        try:
+            for pointer in range(int(event.getPointerCount())):
+                self._box_raw[int(event.getPointerId(pointer))] = float(event.getRawY(pointer))
+        except Exception as error:
+            _log("box raw", error)
+        self._apply_box_units()
+
+    def _apply_box_units(self):
+        """按手指当前屏幕位置重算框选范围；自动滚动的每一帧也走这里。"""
+        entries = self.entries
+        if not entries or not self._box_raw:
+            return
+        pitch = float(self._row_pitch or 1)
+        top = self._box_top_screen()
+        units = [self._box_index + (raw - top) / pitch for raw in self._box_raw.values()]
+        low = min(units)
+        high = max(units)
+        # 框选范围只扩不缩：两指一起往下拖时不会丢掉已覆盖的行，避免出现「跳格」
+        if self._box_low is None or low < self._box_low:
+            self._box_low = low
+        if self._box_high is None or high > self._box_high:
+            self._box_high = high
+        tail = len(entries) - 1
+        first = max(0, min(tail, int(math.floor(self._box_low))))
+        last = max(0, min(tail, int(math.floor(self._box_high))))
+        chosen = list(self._box_base)
+        for pos in range(first, last + 1):
+            path = entries[pos]["path"]
+            if path not in chosen:
+                chosen.append(path)
+        old_first = first if self._box_lo is None else min(first, self._box_lo)
+        old_last = last if self._box_hi is None else max(last, self._box_hi)
+        self._box_lo = first
+        self._box_hi = last
+        self.selected = chosen
+        for pos in range(max(0, old_first), min(len(entries), old_last + 1)):
+            self._paint_row(entries[pos]["path"])
+        self._apply_bottom()
+
+    def _box_edge_scroll(self):
+        """手指靠近列表上下边缘时返回 (方向, 每帧像素)，否则 (0, 0)。"""
+        if not self._box_raw:
+            return 0, 0
+        try:
+            location = [0, 0]
+            self.scroll.getLocationOnScreen(location)
+            top = float(location[1])
+            bottom = top + float(self.scroll.getHeight())
+        except Exception:
+            return 0, 0
+        band = float(_dp(self.context, 80))
+        step = float(_dp(self.context, 14))
+        if band <= 0 or bottom <= top:
+            return 0, 0
+        lowest = max(self._box_raw.values())
+        highest = min(self._box_raw.values())
+        if lowest > bottom - band:
+            ratio = min(1.0, (lowest - (bottom - band)) / band)
+            return 1, max(2.0, step * ratio)
+        if highest < top + band:
+            ratio = min(1.0, ((top + band) - highest) / band)
+            return -1, max(2.0, step * ratio)
+        return 0, 0
+
+    def _box_kick_scroll(self):
+        if self._box_scrolling:
+            return
+        if not self._box_edge_scroll()[0]:
+            return
+        self._box_scrolling = True
+        self.scroll.postDelayed(self._box_scroll_runnable, 16)
+
+    def _box_scroll_tick(self):
+        self._box_scrolling = False
+        if not self._box_swallow or self._closed:
+            return
+        direction, amount = self._box_edge_scroll()
+        if not direction:
+            return
+        before = int(self.scroll.getScrollY())
+        self.scroll.scrollBy(0, int(direction * amount))
+        if int(self.scroll.getScrollY()) == before:
+            return
+        self._apply_box_units()
+        self._box_scrolling = True
+        self.scroll.postDelayed(self._box_scroll_runnable, 16)
+
     def clear_selection(self):
+        "退出多选：只重绘受影响的行，不重建列表（保持滚动位置）"
+        paths = list(self.selected)
         self.selected = []
-        self._render(keep_scroll=True)
+        for path in paths:
+            self._paint_row(path)
         self._apply_bottom()
 
     def select_all(self):
         self.selected = [item["path"] for item in self.entries]
-        self._render(keep_scroll=True)
+        for item in self.entries:
+            self._paint_row(item["path"])
+        self._apply_bottom()
+
+    def invert_selection(self):
+        "反选：已选的取消，未选的全选上"
+        chosen = set(self.selected)
+        self.selected = [item["path"] for item in self.entries
+                         if item["path"] not in chosen]
+        for item in self.entries:
+            self._paint_row(item["path"])
         self._apply_bottom()
 
     # ---------------- 打开 / 分享
