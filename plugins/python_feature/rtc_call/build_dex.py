@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+from urllib.request import urlopen
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 JAVA_SRC = os.path.join(ROOT, "java")
@@ -30,6 +31,46 @@ TOOLS = os.path.join(ROOT, "rtc_tools")
 DEFAULT_ECJ = os.path.join(TOOLS, "ecj-3.33.0.jar")
 DEFAULT_R8 = os.path.join(TOOLS, "r8-8.7.18.jar")
 DEFAULT_ANDROID_JAR = os.path.join(TOOLS, "android.jar")
+
+# 工具链合计约 48MB，放主分支会把仓库撑大，所以单独放 rtc_tools 分支按需拉取。
+TOOL_REPO = "qgbcs/Xime"
+TOOL_BRANCH = "rtc_tools"
+TOOL_DIR = "plugins/python_feature/rtc_call/rtc_tools"
+TOOL_MIRRORS = (
+    "https://raw.githubusercontent.com/{repo}/{branch}/{path}",
+    "https://ghfast.top/https://raw.githubusercontent.com/{repo}/{branch}/{path}",
+)
+
+
+def ensure_tool(path):
+    """本地缺工具链时自动从 rtc_tools 分支下载（每个文件只需一次）。"""
+    name = os.path.basename(path)
+    if os.path.isfile(path) and os.path.getsize(path) > 1024:
+        return path
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    last = None
+    for tpl in TOOL_MIRRORS:
+        url = tpl.format(repo=TOOL_REPO, branch=TOOL_BRANCH,
+                         path=TOOL_DIR + "/" + name)
+        tmp = path + ".part"
+        try:
+            print("拉取工具链 %s <- %s" % (name, url.split("/")[2]))
+            with urlopen(url, timeout=60) as resp, open(tmp, "wb") as out:
+                shutil.copyfileobj(resp, out)
+            if os.path.getsize(tmp) <= 1024:
+                raise OSError("下载内容过小")
+            os.replace(tmp, path)
+            print("  ok %s (%.1f MB)" % (name, os.path.getsize(path) / 1048576.0))
+            return path
+        except Exception as error:
+            last = error
+            print("  失败：%s" % error)
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    sys.exit("工具链 %s 下载失败（%s），可手动放到 %s" % (name, last, path))
+
 
 
 def run(cmd):
@@ -56,6 +97,12 @@ def main():
     parser.add_argument("--min-api", type=int, default=24)
     parser.add_argument("--out", default=os.path.join(ROOT, "build"))
     args = parser.parse_args()
+
+    # 只对默认路径做自动拉取：显式传参时以调用者的路径为准，缺了就是缺了。
+    for path, default in ((args.ecj, DEFAULT_ECJ), (args.r8, DEFAULT_R8),
+                          (args.android_jar, DEFAULT_ANDROID_JAR)):
+        if path == default and not os.path.isfile(path):
+            ensure_tool(path)
 
     for label, path in (("--ecj", args.ecj), ("--r8", args.r8),
                         ("--android-jar", args.android_jar)):
