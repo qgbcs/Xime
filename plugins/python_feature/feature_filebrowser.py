@@ -17,7 +17,7 @@ import time
 
 _ROOT = "/storage/emulated/0"
 _MAX_RENDER = 300          # 单次最多渲染条目，超出给“加载更多”
-_RENDER_CHUNK = 40         # 每块建行数：单行几十毫秒，分块建避免长时间占住主线程
+_RENDER_CHUNK = 10         # 每块建行数：单行约 10ms JNI，块太大首屏/滚动会卡；分块后首帧就能看到前几行
 _SEARCH_LIMIT = 300        # 搜索结果上限
 _SEARCH_VISIT = 30000      # 搜索最多访问的目录项，避免卡死
 
@@ -111,7 +111,14 @@ def _toast(context, text):
         _log("toast", error)
 
 
+_ROUNDED_CACHE = {}
+
+
 def _rounded(context, fill, radius_dp, stroke=None, stroke_dp=0):
+    key = (fill, radius_dp, stroke, stroke_dp)
+    hit = _ROUNDED_CACHE.get(key)
+    if hit is not None:
+        return hit      # 圆角背景是静态的，同类共享一个 drawable，省掉每行新建的开销
     from android.graphics.drawable import GradientDrawable
     drawable = GradientDrawable()
     drawable.setShape(GradientDrawable.RECTANGLE)
@@ -119,6 +126,8 @@ def _rounded(context, fill, radius_dp, stroke=None, stroke_dp=0):
     drawable.setCornerRadius(float(_dp(context, radius_dp)))
     if stroke is not None and stroke_dp:
         drawable.setStroke(_dp(context, stroke_dp), _color(stroke))
+    if len(_ROUNDED_CACHE) < 64:
+        _ROUNDED_CACHE[key] = drawable
     return drawable
 
 
@@ -217,7 +226,54 @@ def _crumbs(path):
     return crumbs
 
 
-def _scan(path, show_hidden=False):
+_BRIEF_CACHE = {}
+_BRIEF_LIMIT = 2000        # 单个文件夹最多数 2000 个直接子项
+_BRIEF_PATHS = 4096        # 缓存条目上限
+_BRIEF_BATCH = 24          # 每批量提交多少个 meta 文本（减少主线程重排次数）
+
+_VIEW_CACHE = {}           # path -> 已建好的行视图 + 滚动位置；回退时直接复用，不用再建 view
+_VIEW_CACHE_DIRS = 6       # 最多缓存几个目录
+_VIEW_CACHE_ROWS = 1600    # 缓存的总行数上限，超了整体丢弃
+_FIRST_ROWS = 16           # 进目录先建多少行（一屏 15 行 + 1），其余等滚动到接近底部再建
+_GROW_ROWS = 8             # 每次续建多少行
+_GROW_AHEAD = 2400         # 距底部还有多少像素就开始续建（约一屏）
+_GROW_EDGE = 260           # 已经贴到底部时，即使手指还在滑也补一批，否则滚不动
+_GROW_TICK = 80            # 续建轮询间隔（毫秒），避免一次性占满主线程
+
+
+def _dir_brief(path, stamp):
+    """只读一层：返回 (直接子项数, 直接文件大小合计, 是否被截断)。
+
+    不递归；目录 mtime 未变时复用缓存，刷新列表不会重复扫。
+    """
+    hit = _BRIEF_CACHE.get(path)
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    count = 0
+    size = 0
+    more = False
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                if count >= _BRIEF_LIMIT:
+                    more = True
+                    break
+                count += 1
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        size += int(entry.stat(follow_symlinks=False).st_size)
+                except OSError:
+                    pass
+    except OSError:
+        return None
+    brief = (count, size, more)
+    if len(_BRIEF_CACHE) >= _BRIEF_PATHS:
+        _BRIEF_CACHE.clear()
+    _BRIEF_CACHE[path] = (stamp, brief)
+    return brief
+
+
+def _scan(path, show_hidden=False, dir_info=False):
     items = []
     with os.scandir(path) as entries:
         for entry in entries:
@@ -233,9 +289,25 @@ def _scan(path, show_hidden=False):
                 is_dir = False
                 size = 0
                 mtime = 0
-            items.append({"name": name, "path": entry.path, "dir": is_dir,
-                          "size": size, "mtime": mtime})
+            item = {"name": name, "path": entry.path, "dir": is_dir,
+                    "size": size, "mtime": mtime}
+            if is_dir and dir_info:
+                item["brief"] = _dir_brief(entry.path, mtime)
+            items.append(item)
     return items
+
+
+def _same_items(old, new):
+    """判断两次扫描结果是否完全一致：一致就不用重建任何一行。"""
+    if len(old) != len(new):
+        return False
+    for left, right in zip(old, new):
+        if (left.get("path") != right.get("path")
+                or left.get("size") != right.get("size")
+                or left.get("mtime") != right.get("mtime")
+                or bool(left.get("dir")) != bool(right.get("dir"))):
+            return False
+    return True
 
 
 def _sorted(items, key, asc):
@@ -514,6 +586,52 @@ def _long_click_class():
     return cls
 
 
+def _shared_click_class():
+    """整张列表共用一个 OnClickListener：每行新建 proxy 在 Chaquopy 上约 9ms，太贵。"""
+    cls = _PROXIES.get("shared_click")
+    if cls is None:
+        from android.view import View
+        from java import dynamic_proxy
+
+        class OnClickShared(dynamic_proxy(View.OnClickListener)):
+            def __init__(self, fn=None):
+                super().__init__()
+                self.fn = fn
+
+            def onClick(self, view):
+                if self.fn is not None:
+                    try:
+                        self.fn(view)
+                    except BaseException as error:
+                        _log("click", error)
+
+        cls = _PROXIES["shared_click"] = OnClickShared
+    return cls
+
+
+def _shared_long_class():
+    cls = _PROXIES.get("shared_long")
+    if cls is None:
+        from android.view import View
+        from java import dynamic_proxy
+
+        class OnLongShared(dynamic_proxy(View.OnLongClickListener)):
+            def __init__(self, fn=None):
+                super().__init__()
+                self.fn = fn
+
+            def onLongClick(self, view):
+                if self.fn is not None:
+                    try:
+                        return bool(self.fn(view))
+                    except BaseException as error:
+                        _log("long click", error)
+                return False
+
+        cls = _PROXIES["shared_long"] = OnLongShared
+    return cls
+
+
 def _touch_class():
     cls = _PROXIES.get("touch")
     if cls is None:
@@ -783,6 +901,17 @@ class _Page:
         self._footer = None
         self._gen = 0
         self._rows = {}
+        self._metas = {}
+        self._row_index = {}
+        self._listen_click = _shared_click_class()(self._on_shared_click)
+        self._listen_long = _shared_long_class()(self._on_shared_long)
+        self._listen_touch = _touch_class()(self._on_shared_touch)
+        self._grow_runnable = _runnable_class()(self._grow_tick)
+        self._grow_pending = False
+        self._last_grow_scroll = -1
+        self._grow_miss = 0
+        self._scroll_memory = {}
+        self._saved_scroll = 0
         self._row_pitch = 1
         self._box_swallow = False
         self._box_base = []
@@ -999,7 +1128,7 @@ class _Page:
         return button
 
     # ---------------- 导航与加载
-    def navigate(self, path, keep_scroll=False):
+    def navigate(self, path, keep_scroll=None):
         if self._closed:
             return
         path = _norm(path)
@@ -1008,6 +1137,17 @@ class _Page:
         if not os.path.isdir(path):
             self.set_status("目录不存在：%s" % path)
             return
+        # 离开当前目录前记住滚动位置，回来时再恢复（进子目录再退回不会跳回顶部）
+        self._remember_scroll()
+        self._snapshot()
+        cache = _VIEW_CACHE.get(path)
+        if keep_scroll is True:
+            target = self._saved_scroll
+        elif keep_scroll is False:
+            target = 0
+        else:
+            target = self._scroll_memory.get(path, 0)
+        self._saved_scroll = int(target or 0)
         self._gen += 1
         gen = self._gen
         self.path = path
@@ -1016,12 +1156,20 @@ class _Page:
         self.searching = False
         self._last_back = 0.0
         self._hide_search()
-        self._sync_title()
         self._sync_breadcrumb()
         self._apply_bottom()
-        self.loading = True
-        self.entries = []
-        self._render(keep_scroll)
+        if cache is not None:
+            # 命中缓存：先原样贴回上次的行和位置，立刻能看能滚，再后台核对目录内容
+            self._saved_scroll = int(cache.get("scroll") or 0)
+            self._restore_snapshot(cache)
+            if self._saved_scroll:
+                self.scroll.post(_runnable_class()(self._restore_scroll))
+            self._kick_grow()
+        else:
+            self.loading = True
+            self.entries = []
+            self._sync_title()
+            self._render(keep_scroll)
 
         def work():
             try:
@@ -1030,26 +1178,162 @@ class _Page:
             except Exception as exc:
                 items = []
                 error = exc
-            self._apply_load(gen, items, error, keep_scroll)
+            changed = self._apply_load(gen, items, error, keep_scroll, cache, path)
+            if error is None and changed:
+                self._fill_briefs(gen, items)
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _apply_load(self, gen, items, error, keep_scroll):
+    def _apply_load(self, gen, items, error, keep_scroll, cached=None, path=None):
+        """返回 True 表示列表需要重新补 brief（缓存未命中或目录内容有变化）。"""
+        if error is not None:
+            def apply_error():
+                if gen != self._gen or self._closed:
+                    return
+                self.loading = False
+                self.set_status("无法读取目录：%s" % error)
+                self.entries = []
+                self._render(keep_scroll)
+                self._sync_title()
+            _post(apply_error)
+            return False
+
+        if cached is not None and _same_items(cached.get("items") or [], items):
+            # 目录内容没变：保留缓存里的行（含 brief 文本）和滚动位置，一次 view 都不重建
+            return False
+
         def apply():
             if gen != self._gen or self._closed:
                 return
             self.loading = False
-            if error is not None:
-                self.set_status("无法读取目录：%s" % error)
-                self.entries = []
-            else:
-                self.entries = items
+            self.entries = items
             self._render(keep_scroll)
             self._sync_title()
         _post(apply)
+        return True
 
     def reload(self):
         self.navigate(self.path, keep_scroll=True)
+
+    def _remember_scroll(self):
+        try:
+            path = self.path
+            if not path:
+                return
+            if len(self._scroll_memory) >= 256:
+                self._scroll_memory.clear()
+            self._scroll_memory[path] = int(self.scroll.getScrollY())
+        except Exception as error:
+            _log("remember scroll", error)
+
+    def _snapshot(self):
+        """离开目录前把已经建好的行和滚动位置留在内存里，返回时直接复用（不再重建 view）。"""
+        try:
+            path = self.path
+            if not path or self._closed or self.mode != "browse":
+                return
+            if self.loading or not self._render_items or self._rendered_total <= 0:
+                return
+            views = []
+            count = int(self.list_box.getChildCount())
+            for index in range(count):
+                child = self.list_box.getChildAt(index)
+                if child is self._footer:
+                    continue
+                views.append(child)
+            if not views:
+                return
+            total = 0
+            for entry in _VIEW_CACHE.values():
+                total += len(entry.get("views") or ())
+            if total + len(views) > _VIEW_CACHE_ROWS:
+                _VIEW_CACHE.clear()
+            while len(_VIEW_CACHE) >= _VIEW_CACHE_DIRS and path not in _VIEW_CACHE:
+                _VIEW_CACHE.pop(next(iter(_VIEW_CACHE)))
+            _VIEW_CACHE[path] = {
+                "views": views,
+                "items": self.entries,
+                "scroll": int(self.scroll.getScrollY()),
+                "rows": self._rows,
+                "metas": self._metas,
+                "index": self._row_index,
+                "render_items": self._render_items,
+                "rendered": len(views),
+            }
+        except Exception as error:
+            _log("snapshot", error)
+
+    def _restore_snapshot(self, entry):
+        """把缓存的行走复用到列表里：只是 addView 已有 view，毫秒级。"""
+        from android.widget import LinearLayout
+
+        self.list_box.removeAllViews()
+        for view in entry.get("views") or ():
+            self.list_box.addView(view, LinearLayout.LayoutParams(self._match, self._wrap))
+        self.entries = entry.get("items") or []
+        self._rows = entry.get("rows") or {}
+        self._metas = entry.get("metas") or {}
+        # 行索引必须一起恢复：共享监听器靠 view.hashCode() 反查行，漏了就成了「点了没反应」
+        self._row_index = entry.get("index") or {}
+        self._render_items = entry.get("render_items") or []
+        self._rendered_total = int(entry.get("rendered") or 0)
+        self.truncated = max(0, len(self.entries) - len(self._render_items))
+        self.loading = False
+        self._sync_title()
+        self._sync_footer()
+
+    def _restore_scroll(self):
+        """补滚到记忆位置；一旦真的滚到位就清掉目标，避免之后每批建行都把用户拉回去。"""
+        target = self._saved_scroll
+        if not target:
+            return
+        try:
+            self.scroll.scrollTo(0, target)
+            if int(self.scroll.getScrollY()) >= target:
+                self._saved_scroll = 0
+        except Exception:
+            pass
+
+    def _fill_briefs(self, gen, items):
+        """后台逐目录补「第一层项数 / 大小」：首屏建完后再算，算一批提一批。"""
+        time.sleep(0.25)      # 先让首屏行建完，不要跟主线程抢 GIL
+        batch = []
+        for item in items:
+            if gen != self._gen or self._closed:
+                return
+            if not item.get("dir"):
+                continue
+            try:
+                brief = _dir_brief(item["path"], item.get("mtime") or 0)
+            except Exception as error:
+                _log("dir brief", error)
+                brief = None
+            time.sleep(0.001)   # /sdcard 是 FUSE，stat 很贵，算一个让一下
+            if not brief:
+                continue
+            item["brief"] = brief
+            batch.append(item)
+            if len(batch) >= _BRIEF_BATCH:
+                self._post_patch(gen, batch)
+                batch = []
+        if batch:
+            self._post_patch(gen, batch)
+
+    def _post_patch(self, gen, batch):
+        _post(lambda items=batch, g=gen: self._patch_metas(g, items))
+
+    def _patch_metas(self, gen, items):
+        """一次主线程任务里批量改文本：逐个 setText 会每行都请求重排，几十行就把主线程堵住。"""
+        if gen != self._gen or self._closed:
+            return
+        for item in items:
+            meta = self._metas.get(item.get("path"))
+            if meta is None:
+                continue
+            try:
+                meta.setText(self._meta_text(item))
+            except Exception as error:
+                _log("patch meta", error)
 
     def go_back(self):
         self.handle_back()
@@ -1088,6 +1372,8 @@ class _Page:
         match = self._match
         wrap = self._wrap
         self._rows = {}
+        self._metas = {}
+        self._row_index = {}
         self._render_token += 1
         self._rendered_total = 0
         self._render_items = []
@@ -1114,40 +1400,88 @@ class _Page:
 
         self._render_items = self.entries[:_MAX_RENDER]
         self.truncated = max(0, len(self.entries) - len(self._render_items))
-        self._render_chunk(self._render_token)
+        self._render_first()
 
-        if keep_scroll:
-            def restore():
-                try:
-                    self.scroll.scrollTo(0, self._saved_scroll)
-                except Exception:
-                    pass
-            self.scroll.post(_runnable_class()(restore))
-        else:
-            self._saved_scroll = 0
-            self.scroll.post(_runnable_class()(lambda: self.scroll.scrollTo(0, 0)))
-
-    def _render_chunk(self, token):
-        """分块建行：每行几十毫秒的 JNI 开销，一次建 300 行会卡住主线程十几秒。"""
-        if self._closed or token != self._render_token:
-            return
+    def _append_rows(self, start, end):
         from android.widget import LinearLayout
 
         items = self._render_items
+        for offset, item in enumerate(items[start:end]):
+            self.list_box.addView(
+                self._row(item, start + offset), LinearLayout.LayoutParams(self._match, self._wrap))
+
+    def _render_first(self):
+        """先只建一屏的行：一屏 15 行，建满一屏就能看、能滚，其余等滚近底部再续建。"""
+        items = self._render_items
+        end = min(_FIRST_ROWS, len(items))
+        self._remove_footer()
+        self._append_rows(0, end)
+        self._rendered_total = end
+        if self._saved_scroll:
+            self.scroll.post(_runnable_class()(self._restore_scroll))
+        else:
+            self.scroll.post(_runnable_class()(lambda: self.scroll.scrollTo(0, 0)))
+        self._sync_footer()
+        self._kick_grow()
+
+    def _kick_grow(self, delay=None):
+        if self._grow_pending:
+            return
+        self._grow_pending = True
+        try:
+            self.scroll.postDelayed(self._grow_runnable, _GROW_TICK if delay is None else delay)
+        except Exception:
+            self._grow_pending = False
+
+    def _grow_tick(self):
+        """滚动时绝不建行，手指停下才补；已经贴到底部时例外，否则会滚不动。"""
+        self._grow_pending = False
+        if self._closed or self._rendered_total >= len(self._render_items):
+            return
+        try:
+            scroll_y = int(self.scroll.getScrollY())
+            used = scroll_y + int(self.scroll.getHeight())
+            total = int(self.list_box.getHeight())
+        except Exception:
+            return
+        if total <= 0:
+            self._kick_grow()
+            return
+        idle = scroll_y == self._last_grow_scroll
+        self._last_grow_scroll = scroll_y
+        left = total - used
+        before = self._rendered_total
+        did_build = False
+        if left <= _GROW_AHEAD and (idle or left <= _GROW_EDGE):
+            did_build = True
+            self._render_chunk(self._render_token)
+
+        # 建不动就降频重试，绝不彻底停（停了就是用户看到的「卡住」）
+        if did_build:
+            if self._rendered_total <= before:
+                self._grow_miss += 1
+            else:
+                self._grow_miss = 0
+
+        if self._rendered_total < len(self._render_items):
+            self._kick_grow(_GROW_TICK if self._grow_miss < 5 else _GROW_TICK * 8)
+
+    def _render_chunk(self, token):
+        """建下一小批行（滚动触发的懒加载与搜索增量都用它）。"""
+        if self._closed or token != self._render_token:
+            return
+        items = self._render_items
         start = self._rendered_total
-        end = min(start + _RENDER_CHUNK, len(items))
+        end = min(start + _GROW_ROWS, len(items))
         if start >= end:
             self._sync_footer()
             return
         self._remove_footer()
-        for offset, item in enumerate(items[start:end]):
-            self.list_box.addView(
-                self._row(item, start + offset), LinearLayout.LayoutParams(self._match, self._wrap))
+        self._append_rows(start, end)
         self._rendered_total = end
-        if end < len(items):
-            _post(lambda: self._render_chunk(token))
-        else:
-            self._sync_footer()
+        if self._saved_scroll and end < len(items):
+            self._restore_scroll()   # 行还没建够，逐批补滚，避免停在顶部
+        self._sync_footer()
 
     def _remove_footer(self):
         if self._footer is None:
@@ -1223,10 +1557,13 @@ class _Page:
         row.setGravity(Gravity.CENTER_VERTICAL)
         row.setPadding(_dp(context, 12), 0, _dp(context, 8), 0)
         row.setBackgroundColor(_color(_SELECT_BG if selected else _BAR_BG))
-        row.setOnClickListener(_click_class()(lambda: self._on_item_click(item)))
-        row.setOnLongClickListener(_long_click_class()(lambda: self._on_item_long(item)))
-        row.setOnTouchListener(_touch_class()(
-            lambda view, event: self._on_row_touch(view, event, index)))
+        row.setOnClickListener(self._listen_click)
+        row.setOnLongClickListener(self._listen_long)
+        row.setOnTouchListener(self._listen_touch)
+        try:
+            self._row_index[int(row.hashCode())] = (item, index)
+        except Exception as error:
+            _log("row index", error)
 
         badge = TextView(context)
         badge.setText(_badge_text(item))
@@ -1275,12 +1612,18 @@ class _Page:
         line.setBackgroundColor(_color(_LINE))
         wrapper.addView(line, LinearLayout.LayoutParams(match, 1))
         self._rows[item["path"]] = (row, trail, item)
+        self._metas[item["path"]] = meta
         return wrapper
 
     def _meta_text(self, item):
         stamp = _fmt_time(item.get("mtime"))
         if item.get("dir"):
             head = "文件夹"
+            brief = item.get("brief")
+            if brief:
+                count, size, more = brief
+                head = "文件夹 · %s项 · %s" % (
+                    "%d+" % count if more else count, _fmt_size(size))
         else:
             head = _fmt_size(item.get("size"))
         if self.mode == "search":
@@ -1377,6 +1720,29 @@ class _Page:
             self.navigate(item["path"])
         else:
             self.open_file(item["path"])
+
+    def _row_hit(self, view):
+        try:
+            return self._row_index.get(int(view.hashCode()))
+        except Exception:
+            return None
+
+    def _on_shared_click(self, view):
+        hit = self._row_hit(view)
+        if hit is not None:
+            self._on_item_click(hit[0])
+
+    def _on_shared_long(self, view):
+        hit = self._row_hit(view)
+        if hit is None:
+            return False
+        return self._on_item_long(hit[0])
+
+    def _on_shared_touch(self, view, event):
+        hit = self._row_hit(view)
+        if hit is None:
+            return False
+        return self._on_row_touch(view, event, hit[1])
 
     def _on_item_long(self, item):
         self._toggle(item)
@@ -2071,6 +2437,7 @@ class _Page:
 
     def dispose(self):
         self._closed = True
+        _VIEW_CACHE.clear()      # 视图缓存带着旧 Activity 的 context，销毁时必须清掉
         try:
             if self._back_dispatcher is not None and self._back_callback is not None:
                 self._back_dispatcher.unregisterOnBackInvokedCallback(self._back_callback)
@@ -2186,7 +2553,7 @@ def file_list(path=None, show_hidden=False):
     """RPC：列出目录，返回名称/大小/时间。"""
     try:
         target = _norm(path) or _ROOT
-        items = _sorted(_scan(target, bool(show_hidden)), "name", True)
+        items = _sorted(_scan(target, bool(show_hidden), dir_info=True), "name", True)
         return _rpc({"ok": True, "path": target, "count": len(items), "entries": items})
     except Exception as error:
         return _rpc({"ok": False, "error": str(error)})

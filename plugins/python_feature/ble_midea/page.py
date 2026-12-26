@@ -65,6 +65,7 @@ class _Page:
         self._curve_drag_preview = None
         self._curve_drag_offset = (0.0, 0.0)
         self._curve_long_runnable = None
+        self._curve_undo = []
         self._curve_tick_proxy = None
         self._curve_scroll_end_proxy = None
         self._curve_down = (0.0, 0.0)
@@ -954,6 +955,95 @@ class _Page:
             except Exception as error:
                 _log("curve cancel long", error)
 
+    def _curve_push_undo(self, limit=20):
+        """修改曲线前压一份快照：调整/删除/新建都能用“撤销”回退。"""
+        try:
+            snapshot = [[float(item[0]), int(item[1])] for item in (self.curve_segments or [])]
+            name = str(self._curve_current_name or "")
+            stack = self._curve_undo
+            if stack and stack[-1][0] == snapshot and stack[-1][1] == name:
+                return
+            stack.append((snapshot, name))
+            if len(stack) > limit:
+                del stack[:len(stack) - limit]
+        except Exception as error:
+            _log("curve undo push", error)
+
+    def _curve_restore(self, segments, name=""):
+        self.curve_segments = [[float(item[0]), int(item[1])] for item in segments]
+        if name:
+            self._curve_current_name = name
+        self._curve_rebuild_canvas()
+        self._sync_curve_text_from_segments()
+        self._update_curve_status()
+        self._curve_schedule_autosave()
+        self._curve_push_live_update()
+        self._draw_curve()
+
+    def on_curve_undo(self):
+        """撤销上一次调整/删除/新建。"""
+        try:
+            stack = self._curve_undo
+            if not stack:
+                _toast(self.context, "没有可撤销的操作")
+                return
+            segments, name = stack.pop()
+            if not segments:
+                _toast(self.context, "没有可撤销的操作")
+                return
+            self._curve_restore(segments, name)
+            _toast(self.context, "已撤销")
+        except Exception as error:
+            _log("curve undo", error)
+
+    def _curve_show_menu(self, index):
+        """长按曲线点弹菜单：点“删除这一段”才真删，防止误触直接丢段。"""
+        try:
+            from android.app import AlertDialog
+            from java import jarray
+            segments = self.curve_segments
+            if not (0 <= index < len(segments)):
+                return
+            temp, minutes = segments[index]
+            labels = jarray("java.lang.String")(1)
+            labels[0] = "删除这一段"
+
+            def on_item(dialog, which):
+                try:
+                    dialog.dismiss()
+                except Exception:
+                    pass
+                if int(which) == 0:
+                    self._curve_delete_index(index)
+
+            builder = AlertDialog.Builder(self.context)
+            builder.setTitle("第 %d 段：%s · %d 分钟" % (
+                index + 1, _fmt_temp_label(temp), int(minutes)))
+            builder.setItems(labels, _dialog_click_class()(on_item))
+            builder.setNegativeButton("取消", _dialog_click_class()(lambda dialog, which: None))
+            builder.show()
+        except Exception as error:
+            _log("curve menu", error)
+
+    def _curve_delete_index(self, index):
+        if len(self.curve_segments) <= 1:
+            _toast(self.context, "至少保留一段")
+            return
+        if not (0 <= index < len(self.curve_segments)):
+            return
+        self._curve_push_undo()
+        del self.curve_segments[index]
+        self._curve_drag_index = None
+        self._curve_drag_axis = None
+        self._curve_drag_preview = None
+        self._curve_disallow(False)
+        self._curve_rebuild_canvas()
+        self._sync_curve_text_from_segments()
+        self._update_curve_status()
+        self._curve_schedule_autosave()
+        self._curve_push_live_update()
+        self._draw_curve()
+
     def _curve_schedule_long(self, index):
         self._curve_cancel_long()
 
@@ -961,21 +1051,13 @@ class _Page:
             self._curve_long_runnable = None
             if self._closed or self._curve_drag_index != index:
                 return
-            if len(self.curve_segments) <= 1:
-                _toast(self.context, "至少保留一段")
-                return
-            if 0 <= index < len(self.curve_segments):
-                del self.curve_segments[index]
+            # 长按不再直接删除：先弹菜单，点“删除”才真删（避免误触丢一段）
             self._curve_drag_index = None
             self._curve_drag_axis = None
             self._curve_drag_preview = None
             self._curve_disallow(False)
-            self._curve_rebuild_canvas()
-            self._sync_curve_text_from_segments()
-            self._update_curve_status()
-            self._curve_schedule_autosave()
-            self._curve_push_live_update()
             self._draw_curve()
+            self._curve_show_menu(index)
 
         runnable = _runnable_class()(fire)
         self._curve_long_runnable = runnable
@@ -1084,7 +1166,20 @@ class _Page:
         adj_y = y - self._curve_drag_offset[1]
         temp = self._curve_temp_from_y(adj_y, layout)
         prev = sum(float(item[1]) for item in self.curve_segments[:index])
+        span = max(1.0, layout["right"] - layout["left"])
         cum = self._curve_cum_from_x(adj_x, layout)
+        bounds = layout.get("seg_bounds") or []
+        if bounds and adj_x > bounds[-1] + 1.0:
+            # 手指越过已绘制末端（最后一段要能拖到 99 分钟）：按坐标轴线性外推，
+            # 不够长就把坐标轴放大，否则拖动会被当前总时长卡死。
+            axis = max(float(layout["max_x"]), 1.0)
+            cum = (adj_x - layout["left"]) / span * axis
+            need = prev + max(1.0, min(99.0, cum - prev))
+            if need > axis * 0.96:
+                self._curve_drag_axis = int(((need * 1.05) + 9) // 10) * 10
+                layout = self._curve_layout(self._curve_drag_axis)
+                span = max(1.0, layout["right"] - layout["left"])
+                cum = (adj_x - layout["left"]) / span * layout["max_x"]
         max_duration = max(1.0, min(99.0, layout["max_x"] - prev))
         duration = max(1.0, min(max_duration, cum - prev))
         preview = self._curve_drag_preview
@@ -1116,7 +1211,10 @@ class _Page:
         if index is not None and preview is not None and 0 <= index < len(self.curve_segments):
             temp = self._curve_snap_temp(preview[0])
             minutes = max(1, min(99, int(float(preview[1]) + 0.5)))
-            self.curve_segments[index] = [temp, minutes]
+            old = self.curve_segments[index]
+            if int(old[1]) != minutes or abs(float(old[0]) - float(temp)) > 1e-6:
+                self._curve_push_undo()
+                self.curve_segments[index] = [temp, minutes]
         self._curve_drag_index = None
         self._curve_drag_axis = None
         self._curve_drag_preview = None
@@ -1150,6 +1248,8 @@ class _Page:
             if not segments:
                 return
             changed = format_curve_text(self.curve_segments) != format_curve_text(segments)
+            if changed:
+                self._curve_push_undo()
             self.curve_segments = segments
             self._curve_rebuild_canvas()
             if changed:
@@ -1384,6 +1484,7 @@ class _Page:
                     return
                 new_segments = [[float(item[0]), int(item[1])] for item in _DEFAULT_CURVE]
                 new_text = format_curve_text(new_segments)
+                self._curve_push_undo()
                 self.curve_segments = new_segments
                 self._curve_current_name = name
                 self._curve_name_is_default = (name == new_text)
@@ -1603,6 +1704,7 @@ class _Page:
             temp = 26.0
         if abs(temp - CURVE_OFF) < 1e-6 or abs(temp - CURVE_FAN) < 1e-6:
             temp = 26.0
+        self._curve_push_undo()
         self.curve_segments.append([temp, 10])
         self._curve_rebuild_canvas()
         self._sync_curve_text_from_segments()
@@ -1623,6 +1725,7 @@ class _Page:
         if len(self.curve_segments) <= 1:
             _toast(self.context, "至少保留一段")
             return
+        self._curve_push_undo()
         self.curve_segments.pop()
         self._curve_rebuild_canvas()
         self._sync_curve_text_from_segments()
@@ -1978,6 +2081,7 @@ class _Page:
         row.setPadding(_dp(context, 12), 0, _dp(context, 12), 0)
         row.addView(self._button("＋ 加一段", self.on_curve_add, _SOFT, _INK, 12, 34))
         row.addView(self._button("删除末段", self.on_curve_del, _SOFT, _INK, 12, 34))
+        row.addView(self._button("撤销", self.on_curve_undo, _SOFT, _INK, 12, 34))
         curve_card.addView(row)
 
         self.curve_input = EditText(context)
@@ -2239,6 +2343,16 @@ class _Page:
     def on_power(self):
         state = _ENGINE.snapshot()
         target = not bool(state["power"])
+        if not target:
+            # 主动关机：正在跑的曲线必须一起取消，否则下一段又会把空调开回来
+            try:
+                if (_ENGINE.snapshot().get("curve") or {}).get("running"):
+                    _ENGINE.stop_curve("已关机，温度曲线已取消")
+                    self._update_curve_status()
+                    self._draw_curve()
+                    _toast(self.context, "已关机，曲线已取消")
+            except Exception as error:
+                _log("power stop curve", error)
         _ENGINE.request(lambda ac: setattr(ac, "run_status", 1 if target else 0),
                         "开机" if target else "关机")
         self._local("power", target)

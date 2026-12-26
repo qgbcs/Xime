@@ -791,10 +791,45 @@ class Engine:
             return False
         self._save_curve_run()
         self._sync_curve_task(True)
+        self._sync_curve_timing(sum(int(item[1]) for item in cleaned))
         self.note("曲线开始：共 %d 段，%d 分钟" % (
             len(cleaned), sum(int(item[1]) for item in cleaned)))
         self._publish()
         return True
+
+    def _sync_curve_timing(self, minutes):
+        """曲线兼底定时：取消设备端旧定时，再把曲线总长度设成定时关机。
+
+        这样即使手机中途失联，空调也会自己关（不靠 App 活着）。
+        """
+        try:
+            from .ui import _apply_timing  # @pkg
+            minutes = int(minutes or 0)
+            if minutes <= 0:
+                return False
+
+            def mutate(ac):
+                _apply_timing(ac, "off", min(1440, minutes))
+
+            self.request(mutate, "曲线兼底定时 %d 分钟" % minutes)
+            return True
+        except Exception as error:
+            _log("curve timing", error)
+            return False
+
+    def _clear_curve_timing(self):
+        """手动停曲线/关机时撤掉兼底定时，避免过一会儿又自动关机。"""
+        try:
+            from .ui import _apply_timing  # @pkg
+
+            def mutate(ac):
+                _apply_timing(ac, "clear", 0)
+
+            self.request(mutate, "取消定时")
+            return True
+        except Exception as error:
+            _log("curve timing clear", error)
+            return False
 
     def stop_curve(self, message=None):
         """停止当前温度曲线并清理持久化/watchdog；没有曲线在跑时返回 False。"""
@@ -804,6 +839,7 @@ class Engine:
         self._clear_curve_run()
         self._sync_curve_task(False)
         if active:
+            self._clear_curve_timing()
             self.note(message or "温度曲线已停止")
             self._publish()
         return active
@@ -913,6 +949,7 @@ class Engine:
         index = 0
         segments = []
         prev_in_fan = False
+        need_power = True
         saved_mode = MODE_COOL
         with self.lock:
             curve = self.curve
@@ -936,6 +973,10 @@ class Engine:
                 if need_apply:
                     prev_in_fan = bool(curve.get("in_fan"))
                     saved_mode = int(curve.get("mode") or MODE_COOL)
+                    # 只有开头一段和“关机段之后那一段”需要发开机；
+                    # 纯温度/吹风的连续曲线中间不再反复发开机
+                    prev_temp = segments[index - 1][0] if index > 0 else None
+                    need_power = bool(index == 0 or prev_temp == CURVE_OFF)
                     curve["in_fan"] = temp == CURVE_FAN
                     curve["applied_index"] = index
                     curve["applied_temp"] = temp
@@ -952,17 +993,17 @@ class Engine:
             return
 
         def mutate(ac):
+            if prev_in_fan:
+                ac.mode = saved_mode
             if temp == CURVE_FAN:
-                ac.run_status = 1
+                if need_power:
+                    ac.run_status = 1
                 ac.mode = MODE_FAN
             elif temp == CURVE_OFF:
-                if prev_in_fan:
-                    ac.mode = saved_mode
                 ac.run_status = 0
             else:
-                if prev_in_fan:
-                    ac.mode = saved_mode
-                ac.run_status = 1
+                if need_power:
+                    ac.run_status = 1
                 ac.temp_set = float(temp)
                 ac.temp_set2 = float(temp)
 
