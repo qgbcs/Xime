@@ -2468,6 +2468,7 @@ def _ellipsize_end():
 
 def build_view(context):
     """FeedbackActivity.onCreate 主线程调用：只建 View，目录扫描走后台线程。"""
+    _VIEW_CACHE.clear()      # 新 Activity 新 context，旧缓存视图不能复用，顺便防止泄漏
     page = _Page(context)
     _trace("build 1: page ready")
     _ACTIVE.clear()
