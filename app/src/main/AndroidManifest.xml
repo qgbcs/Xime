@@ -102,6 +102,8 @@
     <uses-permission android:name="android.permission.STOP_APP_SWITCHES" />
     <uses-permission android:name="android.permission.UPDATE_DEVICE_STATS" />
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+    <!-- ColorOS：允许拉起无障碍服务开启确认弹窗（prot=normal，声明后安装即授予） -->
+    <uses-permission android:name="com.oplus.permission.REWARD_ACCESSIBILITY_SETTINGS" />
     <uses-permission android:name="android.permission.WRITE_SETTINGS" />
     <uses-permission android:name="android.permission.WRITE_GSERVICES" />
     <uses-permission android:name="android.permission.WRITE_APN_SETTINGS" />

@@ -268,6 +268,40 @@ def show_time_action(application_context, args="{}"):
         return "error: %s: %s" % (type(exc).__name__, exc)
 
 
+ACCESSIBILITY_COMPONENT = (
+    "com.qgb.xime/com.kingzcheung.xime.service.XimeAccessibilityService")
+
+
+def enable_accessibility_action(application_context, args="{}"):
+    """ShortcutActionActivity 动作入口：直接写 Secure 设置开启 xime 无障碍服务。
+
+    需要 WRITE_SECURE_SETTINGS（manifest 已声明，带 development 标志，可 adb pm grant）；
+    未授权时 putString 抛 SecurityException，返回 error 由宿主 Toast 出来。
+    """
+    try:
+        from java import jclass
+        secure = jclass("android.provider.Settings$Secure")
+        resolver = application_context.getContentResolver()
+        comp = ACCESSIBILITY_COMPONENT
+        current = str(secure.getString(resolver, "enabled_accessibility_services") or "")
+        parts = [p for p in current.split(":") if p and p != comp]
+        parts.append(comp)
+        ok_list = bool(secure.putString(
+            resolver, "enabled_accessibility_services", ":".join(parts)))
+        ok_enabled = bool(secure.putString(resolver, "accessibility_enabled", "1"))
+        if not (ok_list and ok_enabled):
+            return "error: putString failed list=%s enabled=%s" % (ok_list, ok_enabled)
+        try:
+            controller = jclass("com.kingzcheung.xime.util.RpcUiController")
+            controller.setState("accessibility.last_enable", time.strftime("%Y-%m-%d %H:%M:%S"))
+        except Exception as error:
+            _log("accessibility_state", error)
+        _toast(application_context, "已开启无障碍服务")
+        return "silent:ok"
+    except BaseException as exc:
+        return "error: %s: %s" % (type(exc).__name__, exc)
+
+
 def _screen_off_worker(appctx, host):
     """后台发一次关屏 HTTP：不等待、不关心成功，只留痕供排查。"""
     try:

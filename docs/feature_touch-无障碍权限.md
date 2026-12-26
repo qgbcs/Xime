@@ -111,6 +111,31 @@ print(app.RpcUiController.startIntent(json.dumps({
 
 设置 → 权限设置 → 特殊权限 → **辅助功能（无障碍）**，状态取自 `XimeAccessibilityService.isConnected()`，点击跳无障碍页（实现见 `ui/settings/PermissionSettingsScreen.kt`）。
 
+### 4.6 直接开启（写 Secure 设置，免 UI）
+
+manifest 已声明 `WRITE_SECURE_SETTINGS`（prot 含 development，`adb shell pm grant com.qgb.xime android.permission.WRITE_SECURE_SETTINGS` 授权一次即可），授权后 RPC 直接写：
+
+```python
+from com.chaquo.python import Python
+from java import jclass
+ctx = Python.getPlatform().getApplication()
+Secure = jclass("android.provider.Settings$Secure")
+cr = ctx.getContentResolver()
+comp = "com.qgb.xime/com.kingzcheung.xime.service.XimeAccessibilityService"
+cur = str(Secure.getString(cr, "enabled_accessibility_services") or "")
+newv = ":".join([p for p in cur.split(":") if p and p != comp] + [comp])
+Secure.putString(cr, "enabled_accessibility_services", newv)
+Secure.putString(cr, "accessibility_enabled", "1")
+```
+
+桌面「开启无障碍」图标走的就是这条：pinned 快捷方式 → `ShortcutActionActivity`（`python_module=feature_shortcut`、`python_func=enable_accessibility_action`）→ `feature_shortcut.enable_accessibility_action()`。
+
+### 4.7 ColorOS 警告弹窗开启（REWARD_ACCESSIBILITY_SETTINGS）
+
+`android.settings.REWARD_ACCESSIBILITY_SETTINGS`（`com.oplus.settings.feature.accessibility.AccessibilityServiceWarningExActivity`）读 extras `packageName` + `serviceName`，弹无障碍能力警告框，点允许直接 `setAccessibilityServiceState` 开启服务；权限 `com.oplus.permission.REWARD_ACCESSIBILITY_SETTINGS` 为 normal，manifest 已声明。
+
+详情页 `android.settings.ACCESSIBILITY_DETAILS_SETTINGS` 需要 `OPEN_ACCESSIBILITY_DETAILS_SETTINGS`（signature|installer），普通应用拿不到，不要走那条。
+
 ## 5. adb 备用方案
 
 有 adb 通道时可直接写 Secure 设置（无需人工点击）：

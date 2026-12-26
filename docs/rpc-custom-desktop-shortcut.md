@@ -79,6 +79,28 @@ client_mqtt.rpc(
 )
 ```
 
+### 开启无障碍图标（一键直接开启）
+
+pinned 快捷方式指向 `ShortcutActionActivity`：`python_module=feature_shortcut`、`python_func=enable_accessibility_action`、`python_args={}`；点一下直接写 Secure 设置开启无障碍服务（需先 `adb shell pm grant com.qgb.xime android.permission.WRITE_SECURE_SETTINGS`，否则会 Toast 权限错误）。
+
+```python
+# 设备端 RPC 代码：钉一个走 ShortcutActionActivity 的 pinned 快捷方式
+from com.chaquo.python import Python
+from java import jclass
+ctx = Python.getPlatform().getApplication()
+intent = jclass("android.content.Intent")(ctx, jclass("com.kingzcheung.xime.ui.shortcut.ShortcutActionActivity"))
+intent.setAction("android.intent.action.VIEW")
+intent.addFlags(0x10000000 | 0x00008000)
+intent.putExtra("python_module", "feature_shortcut")
+intent.putExtra("python_func", "enable_accessibility_action")
+intent.putExtra("python_args", "{}")
+si = (jclass("android.content.pm.ShortcutInfo$Builder")(ctx, "xime_accessibility")
+      .setShortLabel("开启无障碍").setLongLabel("随手输入法 一键开启无障碍")
+      .setIcon(jclass("android.graphics.drawable.Icon").createWithResource(ctx, int(ctx.getApplicationInfo().icon)))
+      .setIntent(intent).build())
+ctx.getSystemService("shortcut").requestPinShortcut(si, None)
+```
+
 ## 通过 HTTP RPC 创建
 
 设备的 `files/rpc.json` 中若 `http_enabled=true`，可以直接走 HTTP，不必经过 MQTT。端口、Basic Auth 以实际配置为准：
