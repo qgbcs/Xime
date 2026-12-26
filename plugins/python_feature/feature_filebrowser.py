@@ -52,6 +52,70 @@ _CLIP_LOCK = threading.RLock()
 _MAIN_HANDLER = [None]
 _DENSITY = {}
 _COLOR_CACHE = {}
+_START_PATH = [0.0, None]   # 桌面图标带来的直达目录：[时间戳, 路径]
+
+
+def _take_start_path():
+    """取一次「桌面图标」带来的直达目录；3 秒内有效，避免之后的普通打开被带偏。"""
+    stamp, path = _START_PATH
+    _START_PATH[0] = 0.0
+    _START_PATH[1] = None
+    if not path or time.time() - stamp > 3.0:
+        return None
+    return path if os.path.isdir(path) else None
+
+
+def _emoji_icon(context, text="📁", size_dp=48):
+    """桌面图标：白底圆角 + 居中 emoji，和输入法菜单里「📁 文件浏览」的图标一致。"""
+    from android.graphics import Bitmap, Canvas, Paint, Typeface
+    from android.graphics.drawable import Icon
+
+    px = _dp(context, size_dp)
+    bitmap = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+    canvas = Canvas(bitmap)
+    paint = Paint()
+    paint.setAntiAlias(True)
+    paint.setARGB(255, 255, 255, 255)   # 不透明白底；用 setARGB 绕开 setColor 的 ColorSpace 校验
+    canvas.drawRoundRect(0.0, 0.0, float(px), float(px), px * 0.22, px * 0.22, paint)
+    paint.setTextSize(px * 0.62)
+    paint.setTextAlign(Paint.Align.CENTER)
+    paint.setTypeface(Typeface.DEFAULT)
+    metrics = paint.getFontMetrics()
+    canvas.drawText(text, px / 2.0, px / 2.0 - (metrics.ascent + metrics.descent) / 2.0, paint)
+    return Icon.createWithBitmap(bitmap)
+
+
+def _pin_shortcut(context, path, label):
+    """给目录创建桌面图标（Android 8+ 的固定快捷方式）。
+
+    图标 Intenter 指向宿主无界面的 ShortcutActionActivity，再由它调回
+    shortcut_open(path=...) 打开本页面，所以不需要改宿主、不新增 Activity。
+    任何失败都只返回文案，绝不抛给主流程。
+    """
+    from android.content import Intent
+    from android.content.pm import ShortcutInfo
+    from com.kingzcheung.xime.ui.shortcut import ShortcutActionActivity
+
+    manager = context.getSystemService("shortcut")
+    if manager is None:
+        return "系统不支持"
+    if not manager.isRequestPinShortcutSupported():
+        return "桌面不支持固定图标"
+
+    intent = Intent(context, ShortcutActionActivity)
+    intent.setAction(Intent.ACTION_VIEW)
+    intent.putExtra("python_module", "feature_filebrowser")
+    intent.putExtra("python_func", "shortcut_open")
+    intent.putExtra("python_args", json.dumps({"path": path, "label": label}, ensure_ascii=False))
+
+    builder = ShortcutInfo.Builder(context, "fb-" + str(abs(hash(path))))
+    builder.setShortLabel(label[:8])
+    builder.setLongLabel(label[:60])
+    builder.setIcon(_emoji_icon(context))
+    builder.setIntent(intent)
+    if manager.requestPinShortcut(builder.build(), None):
+        return "已放桌面：%s" % label
+    return "桌面拒绝创建：%s" % label
 
 
 # ---------------------------------------------------------------- 基础工具
@@ -882,7 +946,8 @@ def _dialog_choice(context, title, options, current, on_pick):
 class _Page:
     def __init__(self, context):
         self.context = context
-        self.path = _ROOT if os.path.isdir(_ROOT) else "/"
+        start = _take_start_path()
+        self.path = start or (_ROOT if os.path.isdir(_ROOT) else "/")
         self.entries = []
         self.selected = []
         self.mode = "browse"
@@ -1077,6 +1142,10 @@ class _Page:
         self.btn_all = self._bar_button("全选")
         self.btn_all.setOnClickListener(_click_class()(self.select_all))
         self.normal_box.addView(self.btn_all, LinearLayout.LayoutParams(0, match, 1.0))
+
+        self.btn_shortcut = self._bar_button("桌面")
+        self.btn_shortcut.setOnClickListener(_click_class()(self.make_shortcut))
+        self.normal_box.addView(self.btn_shortcut, LinearLayout.LayoutParams(0, match, 1.0))
 
         self.btn_refresh = self._bar_button("刷新")
         self.btn_refresh.setOnClickListener(_click_class()(lambda: self.navigate(self.path)))
@@ -2125,6 +2194,20 @@ class _Page:
         _dialog_input(self.context, "新建文件夹",time.strftime('%Y-%m-%d'),
                       lambda name: self._make_dir(name))
 
+    def make_shortcut(self):
+        """把当前目录创建成桌面图标：点图标直接用本页面打开该目录。"""
+        path = self.path
+        if not os.path.isdir(path):
+            self.set_status("当前不是文件夹")
+            return
+        label = os.path.basename(path.rstrip("/")) or path
+        try:
+            result = _pin_shortcut(self.context, path, label)
+        except BaseException as error:
+            _log("pin shortcut", error)
+            result = "失败：%s" % type(error).__name__
+        self.set_status("%s · %s" % (label, result))
+
     def _make_dir(self, name):
         if not name:
             return
@@ -2143,6 +2226,23 @@ class _Page:
             self.set_status("新建失败：%s" % error)
 
     # ---------------- 书签
+    def _pin_bookmark(self, path, name):
+        """书签行右侧 📁：直接把这个目录放到桌面（系统会弹一次「添加至桌面」确认）。"""
+        from android.widget import Toast
+
+        if not path:
+            return
+        label = str(name or "").strip() or os.path.basename(str(path).rstrip("/")) or str(path)
+        try:
+            result = _pin_shortcut(self.context, str(path), label)
+        except BaseException as error:
+            _log("pin bookmark", error)
+            result = "创建失败：%s" % type(error).__name__
+        try:
+            Toast.makeText(self.context, result, Toast.LENGTH_SHORT).show()
+        except Exception:
+            pass
+
     def _add_current_bookmark_click(self):
         self._add_current_bookmark()
         return True
@@ -2205,7 +2305,13 @@ class _Page:
             add.setTextSize(13)
             add.setTextColor(_color(_ACCENT))
             add.setPadding(_dp(context, 22), _dp(context, 10), _dp(context, 22), _dp(context, 10))
-            add.setOnClickListener(_click_class()(lambda: (close(), self._add_current_bookmark())))
+            def add_current():
+                # 收藏完立刻重开面板：列表当场多出一条，而不是整个对话框消失
+                close()
+                self._add_current_bookmark()
+                self.bookmarks_dialog()
+
+            add.setOnClickListener(_click_class()(add_current))
             box.addView(add, LinearLayout.LayoutParams(match, wrap))
 
         if not bookmarks:
@@ -2241,6 +2347,14 @@ class _Page:
 
             target = item.get("path")
             label = item.get("name")
+            pin = TextView(context)
+            pin.setText("📁")
+            pin.setTextSize(18)
+            pin.setGravity(Gravity.CENTER)
+            pin.setPadding(_dp(context, 12), _dp(context, 6), _dp(context, 4), _dp(context, 6))
+            pin.setOnClickListener(_click_class()(
+                lambda path=target, name=label: self._pin_bookmark(path, name)))
+            row.addView(pin, LinearLayout.LayoutParams(wrap, wrap))
             row.setOnClickListener(_click_class()(lambda path=target: (close(), self.navigate(path))))
             row.setOnLongClickListener(_long_click_class()(
                 lambda path=target, name=label: (close(), self._confirm_remove_bookmark(path, name))))
@@ -2501,12 +2615,25 @@ def shortcut_open(application_context, args="{}"):
     """ShortcutActionActivity 动作入口：打开 FeedbackActivity 的文件浏览页面。"""
     try:
         label = "文件浏览"
+        target = None
         try:
             payload = json.loads(args) if isinstance(args, str) else (args or {})
-            if isinstance(payload, dict) and str(payload.get("label") or "").strip():
-                label = str(payload.get("label")).strip()
+            if isinstance(payload, dict):
+                if str(payload.get("label") or "").strip():
+                    label = str(payload.get("label")).strip()
+                raw = str(payload.get("path") or "").strip()
+                if raw and os.path.isdir(raw):
+                    target = raw
         except Exception:
             pass
+        if target:
+            # 已存在活跃页面时 Activity 会被复用（不重建、不消费 _START_PATH），
+            # 所以两条路都铺：既记给新页面，也直接让老页面跳过去。
+            _START_PATH[0] = time.time()
+            _START_PATH[1] = target
+            page = _ACTIVE.get("page")
+            if page is not None and not getattr(page, "_closed", False):
+                _post(lambda: page.navigate(target, False))
         from android.content import Intent
         from android.net import Uri
         from com.kingzcheung.xime.ui.feedback import FeedbackActivity
