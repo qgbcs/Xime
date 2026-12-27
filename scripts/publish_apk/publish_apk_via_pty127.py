@@ -12,7 +12,8 @@
   2) 轮询远端日志，等 git 通道推送成功并打印 ghfast 加速链接（通常最快，约几秒）；
   3) 拿到链接立刻在本地下载 APK，按远端 sha256/size 校验（此时远端其它渠道继续跑）；
   4) 本地通过 Gitee API 上传发行版附件（避开美国远端到 Gitee 的慢链路）；
-  5) 等远端 publish_all 全部结束 rc=0，再执行 check_apk_all.py 校验两个包的 6 条渠道。
+  5) 等远端 publish_all 全部结束；Gitee 传完就并行起远端 check，check 自己按
+     --check-wait-sha-timeout 等（主要是 npm 生效）各渠道收敛，最后只汇总一次结果。
 
 自动接手（本地窗口关掉也不丢任务）：
   - 每次运行先扫远端 /tmp/apk_publish_flow/publish_all_ime64_*、
@@ -60,6 +61,8 @@
 
 常用开关：
     --check-only          只复用/执行远端 check，不发布、不下载、不上传 Gitee
+    --npm-extra-remote PATH  远端服务器上的附带文件（走 npm 通道，可重复）随 64 位 ime.apk
+                          一起进 npm 包；APK+附带文件合计超 100MiB 直接报错停止
     --dry-run             只预检，不执行任何写操作
     --skip-publish-all    跳过第 1 步（需同时给 --apk-url / --apk-url-32）
     --apk-url URL         64 位 ime.apk 的远端已发布下载链接（配合 --skip-publish-all）
@@ -417,6 +420,28 @@ def remote_file_size(b: Bridge, path: str) -> int:
         return 0
 
 
+def remote_extra_info(b: Bridge, path: str) -> dict:
+    """校验 --npm-extra-remote 指向的远端附带文件：必须存在、非空、大小与 sha256 可读。"""
+    quoted = shlex.quote(path)
+    r = b.run("stat -c %%s %s 2>/dev/null && sha256sum %s | cut -d' ' -f1"
+              % (quoted, quoted), timeout=120)
+    text = (r.get("out") or "")
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if r.get("rc") != 0 or len(lines) < 2:
+        raise FlowError("远端附带文件不可读（%s）：%s" % (path, text[:300]))
+    try:
+        size = int(lines[0])
+    except ValueError:
+        raise FlowError("远端附带文件大小不是整数（%s）：%r" % (path, lines[0]))
+    sha = lines[1].lower()
+    if size <= 0:
+        raise FlowError("远端附带文件为空：%s" % path)
+    if not re.fullmatch(r"[0-9a-f]{64}", sha):
+        raise FlowError("远端附带文件 sha256 格式不对（%s）：%r" % (path, sha))
+    log("附带文件：%s  %s  sha256=%s" % (path, human_size(size), sha))
+    return {"path": path, "name": Path(path).name, "size": size, "sha256": sha}
+
+
 def remote_process_alive(b: Bridge, pattern: str) -> bool:
     """pgrep -f 判断远端任务是否还在跑。
 
@@ -771,7 +796,9 @@ def resume_or_start_publish(b: Bridge, apk_info: dict, args, work_token: str,
       job!=None, outcome="started"  新启动。
     """
     expect_base = ("[all] rpc: " + cfg["rpc_base"]) if cfg.get("rpc_base") else ""
-    for j in list_recent_jobs(b, job_name, 5):
+    # 带 --npm-extra-remote 时一律新起任务：旧任务的 npm 包不含附带文件，复用会漏发。
+    recent = [] if getattr(args, "npm_extra_remote", None) else list_recent_jobs(b, job_name, 5)
+    for j in recent:
         if j["age"] > 86400:
             continue
         log_path = j["dir"] + "/run.log"
@@ -869,6 +896,31 @@ def resume_or_run_check(b: Bridge, apk_info: dict, args, work_token: str,
     else:
         log("警告：读取远端 check JSON 失败（%s）" % remote_json)
     return info
+
+
+def start_check_job(b: Bridge, apk_info: dict, args, work_token: str, cfg: dict,
+                    name: str, job_name: str) -> "tuple[RemoteJob, str]":
+    """不等 publish_all 结束就先起远端 check，让它与发布尾段（npm 生效）并行。
+
+    远端 check 收到 --wait-sha-timeout，先跑完已就绪的渠道，没收敛到基准
+    （主要是 npm 新版本还没生效）的渠道每 20s 重试，最后只汇总一次结果。
+    返回 (job, 远端 JSON 路径)。
+    """
+    check_dir = "%s/%s_%s" % (REMOTE_WORK, job_name, work_token)
+    remote_json = check_dir + "/check.json"
+    inner = (
+        "mkdir -p %s && cd %s && %s check_apk_all.py --ref-sha %s --ref-size %d "
+        "--timeout %.0f --wait-sha-timeout %.0f --json %s%s"
+        % (check_dir, REMOTE_SCRIPTS, args.remote_python, apk_info["sha256"],
+           apk_info["size"], args.check_channel_timeout,
+           args.check_wait_sha_timeout, remote_json, check_flags(cfg, name))
+    )
+    job = RemoteJob(b, job_name, inner, timeout=args.timeout_check,
+                    token=work_token, poll=5.0)
+    job.start()
+    log("%s 远端 check 已并行启动（渠道未收敛每 20s 重试，最多等 %.0fs）：%s"
+        % (name, args.check_wait_sha_timeout, job.log_path))
+    return job, remote_json
 
 
 # =============================== 本地下载 ===============================
@@ -1126,6 +1178,10 @@ def publish_all_flags(cfg: dict, args, name: str, apk_path: str) -> str:
     flags += ["--npm-name", shlex.quote(name),
               "--rpc-name", shlex.quote(name),
               "--git-name", shlex.quote(name)]
+    # 附带文件只跟 64 位 ime.apk 的 npm 包走（UCE.exe 是 Windows x64 工具）。
+    if name == "ime.apk":
+        for extra in getattr(args, "npm_extra_remote", []) or []:
+            flags += ["--npm-extra", shlex.quote(extra)]
     if getattr(args, "force_publish", False):
         flags.append("--force")
     return (" " + " ".join(flags)) if flags else ""
@@ -1544,6 +1600,17 @@ def publish_one(bridge, apk_info: dict, args, work_token: str, cfg: dict,
     steps["gitee"] = gitee_info
     save()
 
+    # 3.5) 并行启动远端 check：GitHub/rpc 渠道在远端跑、Gitee 刚传完，剩下最慢的是
+    #      npm 过安全扫描生效；让 check 先跑这些渠道，没收敛的渠道由远端自己重试。
+    check_job, check_remote_json = None, ""
+    if (job is not None and not args.skip_check and args.check_wait_sha_timeout > 0
+            and not args.skip_publish_all and cfg["npm"].get("package")):
+        check_job, check_remote_json = start_check_job(
+            bridge, apk_info, args, work_token, cfg, name, "check_" + suffix)
+        steps["check"] = {"log": check_job.log_path, "parallel": True,
+                          "wait_sha_timeout": args.check_wait_sha_timeout}
+        save()
+
     # 4) 等远端 publish_all 全部渠道结束
     if job is not None:
         seconds_before_final_wait = time.monotonic() - t0
@@ -1564,8 +1631,9 @@ def publish_one(bridge, apk_info: dict, args, work_token: str, cfg: dict,
                             % (name, apk_info["sha256"][:12],
                                apk_info_after["sha256"][:12]))
 
-    # 4.5) 等 npm 新版本过安全扫描生效，否则 check 的 npm 渠道读到的是旧版本
-    if (not args.skip_publish_all and not args.skip_check
+    # 4.5) 没有并行 check 时，才需要单独等 npm 新版本过安全扫描生效
+    #      （并行 check 里 npm 渠道会自己重试到生效）。
+    if (check_job is None and not args.skip_publish_all and not args.skip_check
             and cfg["npm"].get("package")):
         steps["npm_wait"] = wait_npm_ready(cfg, name, apk_info["sha256"])
         save()
@@ -1578,9 +1646,20 @@ def publish_one(bridge, apk_info: dict, args, work_token: str, cfg: dict,
         check_json_local = out_dir / (
             "check_apk_all_result.json" if name == "ime.apk"
             else "check_apk_all_result_%s.json" % suffix)
-        check_info = resume_or_run_check(
-            bridge, apk_info, args, work_token, check_json_local, cfg,
-            name, "check_" + suffix)
+        if check_job is not None:
+            # 并行 check：这里只等它结束并汇总（各渠道已在远端各自收敛/重试）。
+            check_rc = check_job.wait()
+            check_info = {"rc": check_rc, "log": check_job.log_path,
+                          "json": check_remote_json, "parallel": True}
+            obj = read_remote_json(bridge, check_remote_json)
+            if obj:
+                save_check_json(check_json_local, obj, check_info)
+            else:
+                log("警告：读取远端 check JSON 失败（%s）" % check_remote_json)
+        else:
+            check_info = resume_or_run_check(
+                bridge, apk_info, args, work_token, check_json_local, cfg,
+                name, "check_" + suffix)
         if check_info.get("rc") != 0:
             bad = [c["key"] for c in check_info.get("channels", [])
                    if c.get("verdict") != "一致"]
@@ -1643,6 +1722,19 @@ def run(args) -> int:
                 log("警告：%s 远端 APK 读取失败：%s" % (name, exc))
         report["remote_apk"] = apk_infos[targets[0][0]]
         report["remote_apks"] = apk_infos
+
+        # 附带文件（只进 64 位 ime.apk 的 npm 包）：先确认远端存在，再卡 100MiB 总量。
+        extras = []
+        apk64 = apk_infos.get("ime.apk")
+        if args.npm_extra_remote and apk64:
+            extras = [remote_extra_info(bridge, p) for p in args.npm_extra_remote]
+            total = apk64["size"] + sum(e["size"] for e in extras)
+            report["npm_extras"] = extras
+            if total > 100 * 1024 * 1024:
+                raise FlowError(
+                    "APK + 附带文件合计 %s，超过 100MiB 上限，已停止：%s"
+                    % (human_size(total), ", ".join(e["name"] for e in extras)))
+            log("APK+附带文件合计：%s（上限 100MiB）" % human_size(total))
         pub_cfg = read_publish_apk_config(Path(args.rpc_config))
         if not pub_cfg["rpc_base"]:
             log("警告：publish_apk.rpc_base 未配置，本次跳过 pythonanywhere RPC 渠道")
@@ -1743,6 +1835,11 @@ def build_args(argv=None):
                     help="32 位 ime32.apk 的远端已发布下载链接（仅 --skip-publish-all 时需要）")
     ap.add_argument("--with-32", action="store_true",
                     help="同时发布 32 位 ime32.apk（默认只发 64 位 ime.apk）")
+    ap.add_argument("--npm-extra-remote", action="append", default=[],
+                    metavar="REMOTE_PATH",
+                    help="远端服务器上的附带文件（走 npm 通道，可重复），随 64 位 ime.apk "
+                         "一起进 npm 包；本地文件需先上传到远端。"
+                         "APK+附带文件合计超过 100MiB 直接报错停止")
     ap.add_argument("--timeout-publish", type=float, default=1800.0,
                     help="远端发布最长等待秒数（默认 1800）")
     ap.add_argument("--timeout-git", type=float, default=600.0,
@@ -1751,6 +1848,9 @@ def build_args(argv=None):
                     help="远端校验最长等待秒数（默认 1200）")
     ap.add_argument("--check-channel-timeout", type=float, default=300.0,
                     help="check_apk_all.py 单渠道读超时（默认 300）")
+    ap.add_argument("--check-wait-sha-timeout", type=float, default=600.0,
+                    help="并行 check 里等渠道收敛到基准的最长秒数（默认 600，"
+                         "期间没收敛的渠道每 20s 重试；0=不等，退回串行等待）")
     ap.add_argument("--download-timeout", type=float, default=180.0,
                     help="单次下载读超时秒数（默认 180）")
     ap.add_argument("--gitee-timeout", type=float, default=1800.0,

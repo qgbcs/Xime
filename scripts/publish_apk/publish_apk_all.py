@@ -394,6 +394,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--npm-registry", default=None, help="npm registry（默认 registry.npmjs.org）")
     ap.add_argument("--npm-tag", default=None, help="npm dist-tag（默认 latest）")
     ap.add_argument("--npm-name", default=None, help="包内 APK 文件名（默认 ime.apk）")
+    ap.add_argument("--npm-extra", action="append", default=[], metavar="FILE",
+                    help="附带文件，随 APK 一起进 npm 包（可重复；仅 npm 渠道）。"
+                         "APK+附带文件合计超过 100MiB 会报错停止")
     ap.add_argument("--repo", default=None, help="Git 仓库（默认 git@ssh.github.com:QGB/suishou）")
     ap.add_argument("--branch", default=None, help="Git 分支（默认 main）")
     ap.add_argument("--dir", default=None, help="Git 本地工作副本")
@@ -435,6 +438,10 @@ def main(argv: "list[str] | None" = None) -> int:
                         ("--name", args.npm_name)):
         if value:
             npm_cmd += [flag, value]
+    # 附带文件只进 npm 包（git/rpc/gitee 通道仍只发 APK）；
+    # 远端脚本会再校验 APK+附带文件合计不超过 100MiB。
+    for extra in args.npm_extra or []:
+        npm_cmd += ["--extra", extra]
     git_cmd = [sys.executable, str(SCRIPTS / "publish_apk_git.py")]
     for cmd in (npm_cmd, git_cmd):
         if args.apk:

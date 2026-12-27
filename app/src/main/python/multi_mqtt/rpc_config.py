@@ -52,7 +52,29 @@ from multi_mqtt import (
 # 告警沿用 "Server" 通道：重构前后日志归属不变
 logger = logging.getLogger("Server")
 
-DEFAULT_RPC_CONFIG_PATH = Path(__file__).with_name("rpc.json")
+
+def _default_config_path(module_file=None):
+    """默认 rpc.json 路径：优先模块同目录，其次向上查找部署布局的配置。
+
+    部署布局（uce_launcher）把代码放在 site-packages/_src/multi_mqtt/，
+    配置放在 site-packages/rpc.json。不经过 launcher 的独立子进程（如
+    ``!python -c ...``）里 Path(__file__).with_name("rpc.json") 指向不存在的
+    _src/.../rpc.json，会导致 rpc.json 整体静默失效（broker_list_add 里的
+    局域网 broker/凭据、request_topic_map 等全部丢失）。同级不存在时向上
+    最多 3 层查找；仍找不到则返回原同级路径，保持旧行为。
+    """
+    source = Path(module_file) if module_file is not None else Path(__file__)
+    adjacent = source.with_name("rpc.json")
+    if adjacent.exists():
+        return adjacent
+    for parent in list(source.parents)[1:4]:
+        candidate = parent / "rpc.json"
+        if candidate.exists():
+            return candidate
+    return adjacent
+
+
+DEFAULT_RPC_CONFIG_PATH = _default_config_path()
 
 
 # ---------------------------------------------------------------------------

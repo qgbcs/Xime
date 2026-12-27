@@ -437,6 +437,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ref-apk", default=None, help="基准 APK 文件（默认 out/ 下最新）")
     ap.add_argument("--ref-sha", default=None, help="基准 sha256（优先于本地文件）")
     ap.add_argument("--ref-size", type=int, default=0, help="配合 --ref-sha 的基准字节数")
+    ap.add_argument("--wait-sha-timeout", type=float, default=0.0,
+                    help="给了 --ref-sha 时，未收敛到基准的渠道最多再等这么多秒（每 20s 重试）；"
+                         "0=不重试。用于让 check 与发布尾段（npm 生效）并行跑")
     ap.add_argument("--no-local-ref", action="store_true",
                     help="不用本地 APK 当基准，改按成功渠道的多数共识比对")
     ap.add_argument("--keep", action="store_true", help="保留下载文件（默认边下边算完即弃）")
@@ -492,21 +495,48 @@ def main(argv: "list[str] | None" = None) -> int:
     print("[check] 渠道: %s" % ", ".join(c[0] for c in picked), flush=True)
     print("[check] 并行下载（每 3s 打点，停滞会打 ⏳ 而不是干等）…", flush=True)
     started = time.monotonic()
+    results_by_key: "dict[str, dict]" = {}
 
-    results: "list[dict]" = []
-    threads = []
-    for key, label, url in picked:
-        if key == "pa":
-            target = lambda k=key, lb=label, u=url: results.append(
-                fetch_pa_rpc(k, lb, u, PA_BASE, args.timeout))
-        else:
-            target = lambda k=key, lb=label, u=url: results.append(
-                fetch_channel(k, lb, u, args.timeout, save_dir))
-        t = threading.Thread(target=target, daemon=True)
-        t.start()
-        threads.append(t)
-    for t in threads:
-        t.join()
+    def run_round(subset) -> None:
+        threads = []
+        for key, label, url in subset:
+            if key == "pa":
+                target = lambda k=key, lb=label, u=url: results_by_key.__setitem__(
+                    k, fetch_pa_rpc(k, lb, u, PA_BASE, args.timeout))
+            else:
+                target = lambda k=key, lb=label, u=url: results_by_key.__setitem__(
+                    k, fetch_channel(k, lb, u, args.timeout, save_dir))
+            t = threading.Thread(target=target, daemon=True)
+            t.start()
+            threads.append(t)
+        for t in threads:
+            t.join()
+
+    run_round(picked)
+
+    # --wait-sha-timeout>0：已给的 --ref-sha 为基准，先到的渠道先完成，还没收敛的渠道
+    # 按 20s 间隔重试。这样 check 可以在发布尾段（npm 过安全扫描生效）就并行跑起来，
+    # 不必等 publish_all 全部结束才开始。
+    def _matches(row, sha: str, size: int) -> bool:
+        return bool(row and row.get("ok") and row.get("sha256") == sha
+                    and (not size or row.get("size") == size))
+
+    wait_sha = float(args.wait_sha_timeout or 0.0)
+    if args.ref_sha and wait_sha > 0:
+        sha = args.ref_sha.strip().lower()
+        size = int(args.ref_size or 0)
+        deadline = time.monotonic() + wait_sha
+        while True:
+            pending = [c for c in picked
+                       if not _matches(results_by_key.get(c[0]), sha, size)]
+            left = deadline - time.monotonic()
+            if not pending or left <= 1.0:
+                break
+            print("[check] 等待渠道收敛：%s 还没到基准，%.0fs 后重试（剩余 %.0fs）…"
+                  % (",".join(c[0] for c in pending), min(20.0, left), left), flush=True)
+            time.sleep(min(20.0, left))
+            run_round(pending)
+    results: "list[dict]" = list(results_by_key.values())
     elapsed = time.monotonic() - started
 
     ref_sha, ref_size, ref_src = decide_ref(args, results)

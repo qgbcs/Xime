@@ -19,6 +19,10 @@
     python3 publish_apk_npm.py --apk out/com.qgb.xime-20260920-arm64-v8a.apk \
         --name ime.apk --version 0.0.7 --tag latest
 
+    # 3.1) 同时发布附带文件（如 UCE.exe）：--extra 可重复，包内名取文件名；
+    #      APK 与所有附带文件合计超过 100MiB 会直接报错停下，不上传
+    python3 publish_apk_npm.py --extra out/UCE.exe --extra out/其它.zip
+
     # 4) 把 token 写进 ~/.npmrc（chmod 600），之后不带 token 也能发布
     python3 publish_apk_npm.py --save-token npm_xxxxxxxx
 
@@ -64,6 +68,10 @@ DEFAULT_OUT_DIR = Path("/root/build_xime_home/xime/out")
 APK_PATTERN = "com.qgb.xime-*-arm64-v8a.apk"
 # registry 对单个 tgz 的常见上限是 100MiB；超过先拦一下，确认后可用 --allow-large 放行
 MAX_TARBALL_MIB = 100.0
+# APK + --extra 附带文件的原始体积合计硬上限：超过直接报错停下（不带绕过开关）
+MAX_TOTAL_MIB = 100.0
+# 包内保留文件名：附带文件不能与它们重名
+RESERVED_NAMES = ("SHA256SUMS.txt", "README.md", "package.json")
 
 _PRINT_LOCK = threading.Lock()
 
@@ -309,9 +317,33 @@ def find_latest_apk(out_dir: Path) -> "Path | None":
     return max(cands, key=lambda p: (p.stat().st_mtime, p.name))
 
 
+def resolve_extras(paths, pub_name: str) -> "list[dict]":
+    """把 --extra 的路径解析成 [{path,name,size,sha256}]；非法/重名直接报错停下。"""
+    extras, seen = [], {pub_name, *RESERVED_NAMES}
+    for raw in paths or []:
+        path = Path(str(raw)).expanduser()
+        if not path.is_file():
+            die("附带文件不存在：%s" % path)
+        size = path.stat().st_size
+        if size <= 0:
+            die("附带文件为空：%s" % path)
+        name = path.name
+        if name in seen:
+            die("附带文件包内名冲突：%s（与 APK 名/保留文件/其它附带文件重名）" % name)
+        seen.add(name)
+        extras.append({"path": path, "name": name, "size": size,
+                       "sha256": sha256_file(path)})
+    return extras
+
+
 def build_stage(apk: Path, pkg: str, version: str, tag: str,
-                pub_name: str = DEFAULT_PUBLISH_NAME) -> "tuple[Path, str]":
-    """在临时目录组装 npm 包；包内文件名固定为 pub_name（默认 ime.apk）。"""
+                pub_name: str = DEFAULT_PUBLISH_NAME,
+                extras: "list[dict] | None" = None) -> "tuple[Path, str]":
+    """在临时目录组装 npm 包；包内文件名固定为 pub_name（默认 ime.apk）。
+
+    extras 里每个附带文件按原文件名一起进包（已由 resolve_extras 校验重名/空文件）。
+    """
+    extras = list(extras or [])
     # 放在 APK 同目录（同一文件系统）-> 硬链接，零拷贝；不支持时退回复制
     stage = Path(tempfile.mkdtemp(prefix=".npm-publish-", dir=str(apk.parent)))
     target = stage / pub_name
@@ -322,7 +354,22 @@ def build_stage(apk: Path, pkg: str, version: str, tag: str,
 
     digest = sha256_file(apk)
     size = apk.stat().st_size
-    (stage / "SHA256SUMS.txt").write_text("%s  %s\n" % (digest, pub_name), encoding="utf-8")
+    sums = ["%s  %s" % (digest, pub_name)]
+    extra_meta = []
+    for item in extras:
+        dest = stage / item["name"]
+        try:
+            os.link(item["path"], dest)
+        except OSError:
+            shutil.copy2(item["path"], dest)
+        sums.append("%s  %s" % (item["sha256"], item["name"]))
+        extra_meta.append({"name": item["name"], "sha256": item["sha256"],
+                           "size": item["size"]})
+    (stage / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
+
+    # README 主表里的附带文件行（每个附带文件一行，大小与 APK 一起列在表内）
+    extra_rows = "".join("| 附带文件 | `%s`（%s） |\n" % (item["name"], human_size(item["size"]))
+                         for item in extras)
 
     readme = """# {pkg} - xime APK 分发
 
@@ -335,7 +382,7 @@ def build_stage(apk: Path, pkg: str, version: str, tag: str,
 | 文件 | `{name}`（{size}） |
 | 原始构建产物 | `{src}` |
 | SHA256 | `{sha}` |
-| 生成时间 | {when} |
+{extra_rows}| 生成时间 | {when} |
 
 ## 获取
 
@@ -364,7 +411,7 @@ adb install -r {name}
 
 `npm pack` 得到的 tgz 解包后，同样可用包内 `SHA256SUMS.txt` 校验。
 """.format(pkg=pkg, version=version, tag=tag, name=pub_name, src=apk.name,
-           size=human_size(size), sha=digest,
+           size=human_size(size), sha=digest, extra_rows=extra_rows,
            when=time.strftime("%Y-%m-%d %H:%M:%S"),
            reg_tarball="https://registry.npmjs.org/%s/-/%s-%s.tgz" % (pkg, pkg, version))
     (stage / "README.md").write_text(readme, encoding="utf-8")
@@ -374,9 +421,10 @@ adb install -r {name}
         "version": version,
         "description": "qgb xime APK distribution (arm64-v8a, file %s)" % pub_name,
         "keywords": ["qgb", "xime", "apk", "android", "distribution"],
-        "files": [pub_name, "SHA256SUMS.txt", "README.md"],
-        # 写进包元数据，下次发布前可直接比对 APK 是否变化（避免重复发版）
-        "xime": {"apkSha256": digest, "apkName": pub_name, "apkSize": size},
+        "files": [pub_name, "SHA256SUMS.txt", "README.md"] + [e["name"] for e in extra_meta],
+        # 写进包元数据，下次发布前可直接比对 APK/附带文件是否变化（避免重复发版）
+        "xime": {"apkSha256": digest, "apkName": pub_name, "apkSize": size,
+                 "extras": extra_meta},
     }
     if pkg.startswith("@"):
         manifest["publishConfig"] = {"access": "public"}
@@ -581,6 +629,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="要发布的文件（默认 out/ 下最新的 %s）" % APK_PATTERN)
     ap.add_argument("--name", default=DEFAULT_PUBLISH_NAME,
                     help="npm 包内的文件名（默认 %s，不带版本号）" % DEFAULT_PUBLISH_NAME)
+    ap.add_argument("--extra", action="append", default=[], metavar="FILE",
+                    help="附带文件，随 APK 一起打进 npm 包（可重复；包内名取文件名）。"
+                         "APK+附带文件合计超过 %.0fMiB 直接报错停下" % MAX_TOTAL_MIB)
     ap.add_argument("--package", default=DEFAULT_PACKAGE, help="npm 包名（默认 %s）" % DEFAULT_PACKAGE)
     ap.add_argument("--registry", default=DEFAULT_REGISTRY, help="registry（默认 %s）" % DEFAULT_REGISTRY)
     ap.add_argument("--version", default=None,
@@ -629,6 +680,18 @@ def main(argv: "list[str] | None" = None) -> int:
     digest = sha256_file(apk)
     log("SHA256   : %s" % digest)
 
+    # 1.5) 附带文件：解析 + 体积硬上限。APK 与所有附带文件合计超过
+    #      MAX_TOTAL_MIB（100MiB）就直接报错停下，不做任何打包/上传。
+    extras = resolve_extras(args.extra, args.name)
+    total_size = apk.stat().st_size + sum(item["size"] for item in extras)
+    if extras:
+        log("附带文件 : %s（APK+附带合计 %s）"
+            % (", ".join("%s(%s)" % (e["name"], human_size(e["size"])) for e in extras),
+               human_size(total_size)))
+    if total_size > MAX_TOTAL_MIB * 1024 * 1024:
+        die("APK + 附带文件合计 %s，超过 %.0fMiB 上限，已停止（去掉或拆分 --extra）"
+            % (human_size(total_size), MAX_TOTAL_MIB))
+
     # 2) 查已有版本
     pkgdoc = fetch_packument(args.registry, args.package)
     existing = sorted((pkgdoc.get("versions") or {}).keys(),
@@ -665,25 +728,34 @@ def main(argv: "list[str] | None" = None) -> int:
                 prev_name = v
                 break
         prev_sha = None
+        prev_meta = versions.get(prev_name) or {}
         state = read_state()
         if state.get("package") == args.package and state.get("version") == prev_name:
             prev_sha = str(state.get("sha256") or "").strip().lower() or None
         if not prev_sha:
-            prev_meta = versions.get(prev_name) or {}
             prev_sha = published_apk_sha(prev_name, prev_meta, args.name)
             if prev_sha:
                 write_state(prev_name, prev_sha, args.package)
-        if prev_sha and prev_sha == digest:
-            log("APK 与 %s@%s 完全一致，跳过发布（要重发加 --force）"
+        # 附带文件也要一起比对：APK 没变但附带文件变了必须照常发新版本。
+        prev_extras = sorted(
+            (str(x.get("name") or ""), str(x.get("sha256") or "").strip().lower())
+            for x in ((prev_meta.get("xime") or {}).get("extras") or [])
+            if isinstance(x, dict))
+        cur_extras = sorted((e["name"], e["sha256"]) for e in extras)
+        if cur_extras != prev_extras:
+            log("附带文件有变化（%s → %s），继续发布"
+                % ([n for n, _ in prev_extras] or "无", [n for n, _ in cur_extras] or "无"))
+        elif prev_sha and prev_sha == digest:
+            log("APK 与附带文件都和 %s@%s 完全一致，跳过发布（要重发加 --force）"
                 % (args.package, prev_name))
             return 0
-        if prev_sha:
+        elif prev_sha:
             log("APK 有变化（%s → %s），继续发布" % (prev_sha[:12], digest[:12]))
         else:
             log("无法判断 APK 是否变化（旧版本未记录 sha256），照常发布")
 
     # 4) 打包
-    stage, digest = build_stage(apk, args.package, version, args.tag, args.name)
+    stage, digest = build_stage(apk, args.package, version, args.tag, args.name, extras)
     try:
         meta = npm_pack(stage, timeout=args.timeout)
         tgz_path = stage / meta.get("filename", "%s-%s.tgz" % (args.package, version))
