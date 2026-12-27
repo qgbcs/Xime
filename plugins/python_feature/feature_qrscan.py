@@ -1803,9 +1803,58 @@ def release_page(context=None):
     return "released"
 
 
+def _live_activity():
+    """找本模块当前活着的 FeedbackActivity（用于历史遗留死页面自愈）。"""
+    from java import jclass
+    thread = jclass("android.app.ActivityThread").currentActivityThread()
+    field = thread.getClass().getDeclaredField("mActivities")
+    field.setAccessible(True)
+    records = field.get(thread).values().toArray()
+    for record in records:
+        af = record.getClass().getDeclaredField("activity")
+        af.setAccessible(True)
+        activity = af.get(record)
+        if activity is None or activity.isFinishing() or activity.isDestroyed():
+            continue
+        try:
+            if str(activity.getIntent().getStringExtra("python_module")) != "feature_qrscan":
+                continue
+            if activity.getClass().getName().split(".")[-1] != "FeedbackActivity":
+                continue
+        except Exception:
+            continue
+        return activity
+    return None
+
+
+def _heal_page():
+    """活动还在、页面已释放时就地重建本页。
+
+    宿主 FeedbackActivity.onCreate 的“同模块只保留一个页面”逻辑会把新实例
+    finish 掉、只前置旧的 task；如果旧活动里的页面已经释放（历史版本被误释放，
+    或热更新后旧页被收走），用户就永远只能看到那张定格的黑屏。这里在打开前
+    把旧活动里的页面重建出来，不依赖宿主重新 build_view。
+    """
+    if _STATE.get("page") is not None:
+        return False
+    activity = _live_activity()
+    if activity is None:
+        return False
+    try:
+        root = build_view(activity)
+        activity.setContentView(root)
+        _log_event("活动仍存活但页面已释放，就地重建")
+        return True
+    except Exception as error:
+        _log("heal_page", error)
+        return False
+
+
 def open_page(label="二维码扫描"):
     """打开页面（后台线程安全）：走宿主 Companion.start，和行为一致。"""
     def start():
+        if _heal_page():
+            return
         try:
             from android.app import ActivityThread
             application = ActivityThread.currentApplication()
