@@ -1781,10 +1781,23 @@ def build_view(context):
         return view
 
 
-def release_page(context):
+def release_page(context=None):
+    """FeedbackActivity.onDestroy 回调：只释放自己那个页面。
+
+    重复打开/热更新后旧 Activity 的 onDestroy 会晚于新页面的 build_view 到达，
+    无条件释放会把正在显示的那张页面一起停掉：引擎 stop、轮询线程退出、
+    SurfaceView 没有生产者，画面就定格成全黑，而 Activity 还活着并持有焦点。
+    所以先比对 context，不是自己的页面一律不动（与 ble_midea.api 同一条约定）。
+    """
     page = _STATE.get("page")
     if page is None:
         return "no_page"
+    if context is not None:
+        try:
+            if page.context is not context and not bool(context.equals(page.context)):
+                return "not_mine"
+        except Exception:
+            return "not_mine"
     _STATE["page"] = None
     page.release()
     return "released"
