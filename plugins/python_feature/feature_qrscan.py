@@ -423,24 +423,40 @@ def _seal(path):
     return path
 
 
-def _bridge_class(force=False):
-    """按 dex digest 缓存 Class；dex 变了就换一个新 ClassLoader 重新加载。
+def _dex_stamp(module):
+    """dex 模块文件的指纹（mtime+size）：热更新覆盖同名文件也能立刻发现。
 
-    digest 只在 qrscan_dex 模块对象变化时才算一次（base64 解码 + md5 不便宜，
-    30Hz 轮询不能每次都做）；热更新推送后重载模块即触发重新加载。
+    不能用模块对象 identity：importlib.reload 复用的是同一个 module 对象，
+    重载后 identity 不变，旧 Class 会一直被缓存下去（推了新 dex 却还在跑旧代码）。
+    """
+    path = getattr(module, "__file__", None)
+    if not path:
+        return None
+    try:
+        info = os.stat(path)
+        return (info.st_mtime_ns, info.st_size)
+    except Exception:
+        return None
+
+
+def _bridge_class(force=False):
+    """按 dex 文件指纹缓存 Class；dex 变了就换一个新 ClassLoader 重新加载。
+
+    digest 只在指纹变化时才算一次（base64 解码 + md5 不便宜，30Hz 轮询不能每次做）；
+    热更新推送后重载 qrscan_dex 模块即触发重新加载。
     """
     import hashlib
 
     cache = _cache()
     module = sys.modules.get("qrscan_dex")
+    stamp = _dex_stamp(module)
     if (not force and getattr(cache, "cls", None) is not None
-            and getattr(cache, "dex_module", None) is module
-            and module is not None):
+            and (stamp is None or getattr(cache, "dex_stamp", None) == stamp)):
         return cache.cls
     digest = hashlib.md5(_dex_bytes()).hexdigest()
     cls = getattr(cache, "cls", None)
     if cls is not None and getattr(cache, "digest", "") == digest and not force:
-        cache.dex_module = module
+        cache.dex_stamp = stamp
         return cls
     path = _dex_path()
     from java import jclass
@@ -453,7 +469,7 @@ def _bridge_class(force=False):
     cache.loader = loader
     cache.methods = {}
     cache.digest = digest
-    cache.dex_module = module
+    cache.dex_stamp = stamp
     return cls
 
 
@@ -514,7 +530,7 @@ def status():
                           ensure_ascii=False)
 
 
-def start_scan(width=1280, height=720, preview=None):
+def start_scan(width=1920, height=1080, preview=None):
     """无界面开扫；preview 传 Surface 时同时出预览。"""
     try:
         return str(_call("start", _app(), preview,
@@ -698,8 +714,11 @@ class _Page(object):
         self.result_shown = False
         self.last_stats = {}
         self.frames_seen = 0
-        self.born = time.time()          # 本页创建时间：等预览面只认它，不认全局帧数
+        self.born = time.time()          # 本页创建时间
+        self.wait_since = self.born      # 本轮的预览面等待起点（重开一局就重置）
+        self.lost_since = None           # 预览面消失起点（超时就停引擎）
         self.preview_mounted = False     # 引擎是不是真的挂上了预览面
+        self.preview_surface = None      # 已经挂给引擎的那个 Surface（变了要重挂）
         self.fps_ts = 0.0
         self.fps = 0.0
         self.lines = []
@@ -747,8 +766,8 @@ class _Page(object):
         self.back_dispatcher = None
         self.back_callback = None
         _cache().page = self
-        self.req_w = 1280
-        self.req_h = 720
+        self.req_w = 1920
+        self.req_h = 1080
         self._build()
         self._keep_screen_on()
         self.thread = threading.Thread(target=self._tick, name="qrscan-ui")
@@ -1521,23 +1540,55 @@ class _Page(object):
                     # 计数，上一场会话的帧数会让新页面在第一拍就误判成“早就就绪”，
                     # 于是拿着还不合法的 Surface 去 start，引擎这次会话就没有预览
                     # 目标，画面永远是黑的（帧还在跑，只是不进 SurfaceView）。
-                    if ready or (time.time() - self.born) > 2.5:
+                    if ready or (time.time() - self.wait_since) > 2.5:
                         self.started = True
                         self.preview_mounted = ready
+                        self.preview_surface = surface if ready else None
+                        self.lost_since = None
                         _log_event("界面就绪，启动引擎" if ready
                                    else "预览面未就绪，先无预览启动")
                         start_scan(self.req_w, self.req_h,
                                    surface if ready else None)
-                elif not self.preview_mounted:
-                    # 晚到的预览面：补挂一次，引擎会带预览重建会话
+                if self.started:
+                    # 预览面可能晚到、也可能被 setFixedSize / 切后台重建：
+                    # 每拍比对 holder 里当前的 Surface，一变就重挂（引擎重建会话）。
+                    # 不盯这里的话：start 时拿到的是一个马上被销毁的 Surface，
+                    # 帧还在 ImageReader 里跑、日志一直刷，预览区却永远是黑的。
                     try:
-                        late = self.surface.getHolder().getSurface()
-                        if late is not None and late.isValid():
-                            _call("attachPreview", late)
+                        current = self.surface.getHolder().getSurface()
+                        current_ok = bool(current is not None and current.isValid())
+                    except Exception:
+                        current = None
+                        current_ok = False
+                    if current_ok and (self.preview_surface is None
+                                       or str(current) != str(self.preview_surface)):
+                        try:
+                            _call("attachPreview", current)
+                            self.preview_surface = current
                             self.preview_mounted = True
-                            _log_event("预览面晚到，已补挂")
-                    except Exception as error:
-                        _log("attach_preview", error)
+                            _log_event("预览面就绪，已挂载")
+                        except Exception as error:
+                            _log("attach_preview", error)
+                    if current_ok:
+                        self.lost_since = None
+                    else:
+                        # 页面已经不在屏幕上（退后台/Activity 正在退出）：
+                        # Surface 没了还继续跑相机，预览就是一个洞（透出桌面/黑屏），
+                        # 后台也白白抽电，还可能收 onDeviceError。超时就先停引擎，
+                        # 等 Surface 回来再用新面重启（带预览）。
+                        if self.lost_since is None:
+                            self.lost_since = time.time()
+                        elif time.time() - self.lost_since > 1.5:
+                            try:
+                                _call("stop")
+                            except Exception as error:
+                                _log("stop_on_lost", error)
+                            self.started = False
+                            self.preview_mounted = False
+                            self.preview_surface = None
+                            self.lost_since = None
+                            self.wait_since = time.time()
+                            _log_event("预览面消失，已停引擎")
                 stats = _loads(_call("stats"))
                 events = _loads(_call("poll", _jint(self.seq)))
                 self.seq = int(events.get("seq") or self.seq)
@@ -1606,6 +1657,10 @@ class _Page(object):
                 stats.get("strategy") or "-",
                 "开" if stats.get("torch") else "关",
                 self.saved_count, self.saved_dir or save_dir()),
+            "流 %s(期望 %s) 每帧 %sB 全帧 %sB · 拷贝 %sMB %sMB/s · 内存 %s/%sMB" % (
+                stats.get("size"), stats.get("req_size"), stats.get("frame_bytes"),
+                stats.get("stream_bytes"), stats.get("copy_mb"), stats.get("copy_mb_s"),
+                stats.get("mem_used_mb"), stats.get("mem_max_mb")),
         ]
         if stats.get("error"):
             lines.append("错误: %s" % stats.get("error"))
@@ -1693,14 +1748,25 @@ class _Page(object):
     # ---------------------------------------------------------------- 释放
 
     def release(self):
+        """释放页面。
+
+        相机必须在后台线程关：这个方法通常是 Activity.onDestroy 在主线程
+        调进来的，同步 close 相机会把主线程卡住，退出动画永远走不完，
+        窗口就以 EXITING + 预览透出桌面 的僵尸状态赖在屏幕上（现场就是这样）。
+        """
         self.stopping = True
         if getattr(_cache(), "page", None) is self:
             _cache().page = None
+        self.root = None
+        threading.Thread(target=self._stop_async, name="qrscan-stop",
+                         daemon=True).start()
+
+    @staticmethod
+    def _stop_async():
         try:
             stop()
         except Exception as error:
             _log("release.stop", error)
-        self.root = None
 
 
 def _log_event(text):

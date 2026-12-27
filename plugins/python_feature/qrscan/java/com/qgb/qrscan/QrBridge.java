@@ -115,6 +115,23 @@ public final class QrBridge {
     private static String resultRoi = "";
     private static int resultCount = 0;
     private static int roiPercent = 75;
+    /** ROI 裁剪 + 放大档位 {百分比, 放大倍数}：小码单像素信息不足时按帧轮换试。 */
+    private static final int[][] ROI_UPSCALE = {{50, 2}, {35, 3}, {25, 4}};
+    private static int lastUpscaleFactor = 0;
+    /** 本次会话期望/实际分析尺寸（reqW/reqH 为 0 时用默认 1920x1080）。 */
+    private static int reqWUsed = 0;
+    private static int reqHUsed = 0;
+    // 吞吐与内存埋点（分辨率变化时用来看代价）
+    private static long copyBytesTotal = 0;
+    private static long spanFirstMs = 0;
+    private static int spanFrames = 0;
+    private static double engineFps = 0;
+    // 微距：机型没有 MACRO 档时退化为固定近距焦距（屈光度最大 = 最近对焦点）
+    private static boolean macroSupported = false;
+    private static boolean macroFallback = false;
+    private static double minFocusDistance = 0;
+    /** 1080p 会话配不上就降级回 720p 一次，不把扫码卡死在 error。 */
+    private static boolean sizeDegraded = false;
 
     private static byte[] lum = new byte[0];
     private static int lastRowStride = 0;
@@ -290,7 +307,7 @@ public final class QrBridge {
     }
 
     /**
-     * 启动扫描。surface 可为 null（无预览），reqW/reqH 是期望的分析尺寸（0 表示默认 1280x720）。
+     * 启动扫描。surface 可为 null（无预览），reqW/reqH 是期望的分析尺寸（0 表示默认 1920x1080）。
      */
     public static String start(Object context, Object surface, int reqW, int reqH) {
         JSONObject out = new JSONObject();
@@ -306,6 +323,12 @@ public final class QrBridge {
                 frames = 0;
                 decodedFrames = 0;
                 failStreak = 0;
+                copyBytesTotal = 0;
+                spanFirstMs = 0;
+                spanFrames = 0;
+                engineFps = 0;
+                lastUpscaleFactor = 0;
+                macroFallback = false;
                 nDecode = 0;
                 sumDecodeUs = 0;
                 minDecodeUs = 0;
@@ -348,6 +371,22 @@ public final class QrBridge {
                 Boolean flash = cc.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
                 torchSupported = flash != null && flash.booleanValue();
                 StreamConfigurationMap map = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                Float minFocus = cc.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+                minFocusDistance = minFocus == null ? 0 : minFocus.doubleValue();
+                macroSupported = false;
+                int[] afAvail = cc.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
+                if (afAvail != null) {
+                    for (int i = 0; i < afAvail.length; i++) {
+                        if (afAvail[i] == CaptureRequest.CONTROL_AF_MODE_MACRO) {
+                            macroSupported = true;
+                        }
+                    }
+                }
+                reqWUsed = reqW > 0 ? reqW : 1920;
+                reqHUsed = reqH > 0 ? reqH : 1080;
+                if (reqW >= 1920) {
+                    sizeDegraded = false;
+                }
                 Size target = pickYuvSize(map, reqW, reqH);
                 if (target == null) {
                     throw new IllegalStateException("相机不支持 YUV_420_888 输出");
@@ -366,11 +405,12 @@ public final class QrBridge {
                 afModeName = "连续";
                 afRegionsSet = null;
                 strategyName = "";
-                log("相机 " + picked + " 尺寸 " + imgW + "x" + imgH + " 方向 " + sensorOrientation
-                        + " 预览=" + (previewSurface != null));
+                log("相机 " + picked + " 尺寸 " + imgW + "x" + imgH + "（期望 " + reqWUsed + "x" + reqHUsed
+                        + "）方向 " + sensorOrientation + " 预览=" + (previewSurface != null));
                 log("能力 变焦=" + String.format("%.1f", maxZoomRatio) + "x 曝光="
                         + (evRange == null ? "?" : evRange.toString()) + " 阵列="
-                        + (activeArray == null ? "?" : activeArray.width() + "x" + activeArray.height()));
+                        + (activeArray == null ? "?" : activeArray.width() + "x" + activeArray.height())
+                        + " 微距=" + (macroSupported ? "原生" : (minFocusDistance > 0 ? "近距固定" : "不支持")));
 
                 reader = ImageReader.newInstance(imgW, imgH, ImageFormat.YUV_420_888, 2);
                 reader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
@@ -486,8 +526,19 @@ public final class QrBridge {
             @Override
             public void onConfigureFailed(CameraCaptureSession value) {
                 lastError = "configure_failed";
+                log("会话配置失败（尺寸 " + imgW + "x" + imgH + " 可能不被支持）");
+                if (!sizeDegraded && imgW * imgH > 1280 * 720) {
+                    sizeDegraded = true;
+                    log("会话配置降级重试 1280x720");
+                    setState("degrading");
+                    try {
+                        start(app, previewSurface, 1280, 720);
+                    } catch (Throwable error) {
+                        fail("降级重试", error);
+                    }
+                    return;
+                }
                 setState("error");
-                log("会话配置失败（预览面尺寸可能不被支持）");
             }
         }, handler);
     }
@@ -503,6 +554,13 @@ public final class QrBridge {
         requestBuilder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
         requestBuilder.set(CaptureRequest.CONTROL_AF_MODE, afMode);
         requestBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
+        if (macroFallback) {
+            // AF 关掉后必须自己给焦距，否则镜头停在无限远，20cm 的码永远是糊的
+            try {
+                requestBuilder.set(CaptureRequest.LENS_FOCUS_DISTANCE, (float) minFocusDistance);
+            } catch (Throwable ignored) {
+            }
+        }
         requestBuilder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
         if (evRange != null) {
             int value = Math.max(evRange.getLower(), Math.min(evRange.getUpper(), evComp));
@@ -608,14 +666,26 @@ public final class QrBridge {
         return out.toString();
     }
 
-    /** 对焦模式：0 连续、1 微距、2 锁定。 */
+    /** 对焦模式：0 连续、1 微距、2 锁定。没有 MACRO 档的机型用固定近距焦距代替。 */
     public static String setFocusMode(int mode) {
         JSONObject out = new JSONObject();
         try {
             synchronized (LOCK) {
+                macroFallback = false;
                 if (mode == 1) {
-                    afMode = CaptureRequest.CONTROL_AF_MODE_MACRO;
-                    afModeName = "微距";
+                    if (macroSupported) {
+                        afMode = CaptureRequest.CONTROL_AF_MODE_MACRO;
+                        afModeName = "微距";
+                    } else if (minFocusDistance > 0) {
+                        // MACRO 档不存在：关掉自动对焦，把镜头手动推到最近对焦点
+                        // （LENS_FOCUS_DISTANCE 单位是屈光度，最小值 0=无限远，最大值=最近）
+                        afMode = CaptureRequest.CONTROL_AF_MODE_OFF;
+                        afModeName = "微距/近距";
+                        macroFallback = true;
+                    } else {
+                        afMode = CaptureRequest.CONTROL_AF_MODE_MACRO;
+                        afModeName = "微距";
+                    }
                 } else if (mode == 2) {
                     afMode = CaptureRequest.CONTROL_AF_MODE_OFF;
                     afModeName = "锁定";
@@ -627,7 +697,10 @@ public final class QrBridge {
                 out.put("ok", true);
                 out.put("mode", mode);
                 out.put("name", afModeName);
-                log("对焦 " + afModeName + " 生效 " + us2ms(lastApplyMs) + " ms");
+                out.put("macro_supported", macroSupported);
+                out.put("focus_distance", macroFallback ? minFocusDistance : 0);
+                log("对焦 " + afModeName + " 生效 " + us2ms(lastApplyMs) + " ms"
+                        + (macroFallback ? "（近距固定焦距 " + minFocusDistance + " D）" : ""));
             }
         } catch (Throwable error) {
             mainFail(out, error);
@@ -826,7 +899,7 @@ public final class QrBridge {
                 int px = (int) Math.round(activeArray.left + sx * activeArray.width());
                 int py = (int) Math.round(activeArray.top + sy * activeArray.height());
                 afRegionsSet = new int[]{px, py};
-                if (afMode == CaptureRequest.CONTROL_AF_MODE_OFF) {
+                if (afMode == CaptureRequest.CONTROL_AF_MODE_OFF && !macroFallback) {
                     afMode = CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE;
                     afModeName = "连续";
                 }
@@ -1195,7 +1268,7 @@ public final class QrBridge {
                 used = "full/global";
             }
             if (found == null) {
-                found = decodeUpscaled(0, 0, w, h);
+                found = decodeUpscaled(0, 0, w, h, 2);
                 used = "full/x2";
             }
             long t2 = nowUs();
@@ -1244,8 +1317,8 @@ public final class QrBridge {
         if (sizes == null || sizes.length == 0) {
             return null;
         }
-        int wantW = reqW > 0 ? reqW : 1280;
-        int wantH = reqH > 0 ? reqH : 720;
+        int wantW = reqW > 0 ? reqW : 1920;
+        int wantH = reqH > 0 ? reqH : 1080;
         Size best = null;
         double bestScore = Double.MAX_VALUE;
         for (Size s : sizes) {
@@ -1281,6 +1354,17 @@ public final class QrBridge {
         long beginUs = nowUs();
         try {
             frames++;
+            long frameAtMs = nowMs();
+            if (spanFirstMs == 0) {
+                spanFirstMs = frameAtMs;
+                spanFrames = 0;
+            }
+            spanFrames++;
+            if (frameAtMs - spanFirstMs >= 1000) {
+                engineFps = spanFrames * 1000.0 / (frameAtMs - spanFirstMs);
+                spanFirstMs = frameAtMs;
+                spanFrames = 0;
+            }
             if (tFirstFrame == 0) {
                 tFirstFrame = nowMs();
                 log("首帧到达 +" + (tFirstFrame - tStart) + " ms");
@@ -1322,6 +1406,7 @@ public final class QrBridge {
             long c1 = nowUs();
             lastCopyUs = c1 - c0;
             lastPixelStride = pixelStride;
+            copyBytesTotal += (long) lastRowStride * height;
 
             // 正在捏合/拖动：这一帧不解码，把相机线程让给下一帧的请求（手感优先）
             if (nowMs() - lastZoomAt < 300) {
@@ -1333,6 +1418,7 @@ public final class QrBridge {
             int side = Math.min(width, height) * roiPercent / 100;
             int left = (width - side) / 2;
             int top = (height - side) / 2;
+            lastUpscaleFactor = 0;
             lastSharpness = sharpnessOf(lum, rowStride, left, top, side, side);
             long d0 = nowUs();
             long deadline = d0 + 90000L; // 单帧解码预算 90ms，超了就不再试后续策略
@@ -1368,9 +1454,20 @@ public final class QrBridge {
                         lastRoiPixels = (long) width * height;
                     }
                     if (found == null && (frames % 4) == 0 && nowUs() < deadline) {
+                        // ROI 裁剪 + 2/3/4 倍放大：码在画面里只有几十像素时，原像素不够ZXing
+                        // 定标。中心裁 50%/35%/25% 再放 2/3/4 倍，每档解出的像素量都压在
+                        // 1.1M~1.3M（与源分辨率无关），按帧轮换，单帧最多只多花一次。
+                        int tier = (frames / 4) % ROI_UPSCALE.length;
+                        int percent = ROI_UPSCALE[tier][0];
+                        int factor = ROI_UPSCALE[tier][1];
+                        int us = Math.max(64, Math.min(width, height) * percent / 100);
+                        int ul = (width - us) / 2;
+                        int ut = (height - us) / 2;
                         s0 = nowUs();
-                        found = decodeUpscaled(left, top, side, side);
-                        used = "roi/x2";
+                        found = decodeUpscaled(ul, ut, us, us, factor);
+                        used = "roi/" + percent + "%x" + factor;
+                        lastUpscaleFactor = factor;
+                        lastRoiPixels = (long) us * us * factor * factor;
                         trace.append(traceItem(used, nowUs() - s0, found != null));
                     }
                 }
@@ -1496,26 +1593,40 @@ public final class QrBridge {
         }
     }
 
-    /** ROI 放大 2 倍再解码（对付模块只有 1~3px 的小码 / 远距离）。 */
-    private static Result decodeUpscaled(int left, int top, int width, int height) {
+    private static byte[] upsampleBuf = new byte[0];
+    private static final Object UPSAMPLE_LOCK = new Object();
+
+    /** ROI 最近邻放大 factor 倍再解码（factor 2~4，对付模块只有 1~3px 的小码/远距离）。 */
+    private static Result decodeUpscaled(int left, int top, int width, int height, int factor) {
         try {
-            int dw = width * 2;
-            int dh = height * 2;
-            byte[] big = new byte[dw * dh];
-            for (int y = 0; y < height; y++) {
-                int src = (top + y) * lastRowStride + left;
-                int row0 = (y * 2) * dw;
-                int row1 = row0 + dw;
-                for (int x = 0; x < width; x++) {
-                    byte value = lum[src + x];
-                    big[row0 + x * 2] = value;
-                    big[row0 + x * 2 + 1] = value;
+            int f = Math.max(2, Math.min(4, factor));
+            int dw = width * f;
+            int dh = height * f;
+            synchronized (UPSAMPLE_LOCK) {
+                int need = dw * dh;
+                if (upsampleBuf.length < need) {
+                    // 复用放大缓冲区：每帧新建 1MB 会把 GC 带起来（调用频率已限为每 4 帧一次）
+                    upsampleBuf = new byte[need];
                 }
-                System.arraycopy(big, row0, big, row1, dw);
+                byte[] big = upsampleBuf;
+                for (int y = 0; y < height; y++) {
+                    int src = (top + y) * lastRowStride + left;
+                    int row0 = (y * f) * dw;
+                    for (int x = 0; x < width; x++) {
+                        byte value = lum[src + x];
+                        int dst = row0 + x * f;
+                        for (int k = 0; k < f; k++) {
+                            big[dst + k] = value;
+                        }
+                    }
+                    for (int r = 1; r < f; r++) {
+                        System.arraycopy(big, row0, big, row0 + r * dw, dw);
+                    }
+                }
+                PlanarYUVLuminanceSource source =
+                        new PlanarYUVLuminanceSource(big, dw, dh, 0, 0, dw, dh, false);
+                return READER.decode(new BinaryBitmap(new HybridBinarizer(source)), HINTS_HARD);
             }
-            PlanarYUVLuminanceSource source =
-                    new PlanarYUVLuminanceSource(big, dw, dh, 0, 0, dw, dh, false);
-            return READER.decode(new BinaryBitmap(new HybridBinarizer(source)), HINTS_HARD);
         } catch (Throwable ignored) {
             return null;
         }
@@ -1531,7 +1642,7 @@ public final class QrBridge {
             r = decodeEx(dataWidth, dataHeight, left, top, width, height, false, true, true);
         }
         if (r == null) {
-            r = decodeUpscaled(left, top, width, height);
+            r = decodeUpscaled(left, top, width, height, 2);
         }
         return r;
     }
@@ -1598,6 +1709,7 @@ public final class QrBridge {
                 out.put("version", VERSION);
                 out.put("camera", cameraIdStr);
                 out.put("size", imgW + "x" + imgH);
+                out.put("req_size", reqWUsed + "x" + reqHUsed);
                 out.put("sensor_orientation", sensorOrientation);
                 out.put("torch", torchOn);
                 out.put("torch_supported", torchSupported);
@@ -1627,6 +1739,21 @@ public final class QrBridge {
                 out.put("row_stride", lastRowStride);
                 out.put("pixel_stride", lastPixelStride);
                 out.put("lum_bytes", lum.length);
+                // 分辨率代价埋点：每帧 Y 字节、流字节、累计拷贝、引擎侧 fps、进程内存
+                long uptimeMs = tStart == 0 ? 0 : nowMs() - tStart;
+                out.put("frame_bytes", (long) lastRowStride * imgH);
+                out.put("stream_bytes", (long) imgW * imgH * 3 / 2);
+                out.put("copy_mb", Math.round(copyBytesTotal / 1048576.0 * 10) / 10.0);
+                out.put("copy_mb_s", uptimeMs <= 0 ? 0
+                        : Math.round(copyBytesTotal / 1048576.0 * 1000.0 / uptimeMs * 10) / 10.0);
+                out.put("fps", Math.round(engineFps * 10) / 10.0);
+                out.put("upscale", lastUpscaleFactor);
+                Runtime rt = Runtime.getRuntime();
+                out.put("mem_used_mb", Math.round((rt.totalMemory() - rt.freeMemory()) / 1048576.0 * 10) / 10.0);
+                out.put("mem_max_mb", Math.round(rt.maxMemory() / 1048576.0 * 10) / 10.0);
+                out.put("macro_supported", macroSupported);
+                out.put("macro_fallback", macroFallback);
+                out.put("focus_distance", macroFallback ? minFocusDistance : 0);
                 JSONObject last = new JSONObject();
                 last.put("copy_ms", us2ms(lastCopyUs));
                 last.put("decode_ms", us2ms(lastDecodeUs));
