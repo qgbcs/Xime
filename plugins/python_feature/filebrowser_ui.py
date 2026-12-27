@@ -510,6 +510,10 @@ def _install_back_handler(context, page):
         search_edit = getattr(page, "search_edit", None)
         if search_edit is not None:
             search_edit.setOnKeyListener(listener)
+        # 路径编辑框同样会抢焦点：长按/点空白进入编辑态后，返回键必须落到这里逐级收敛
+        path_edit = getattr(page, "path_edit", None)
+        if path_edit is not None:
+            path_edit.setOnKeyListener(listener)
     except Exception as error:
         _log("install back handler", error)
 
@@ -573,12 +577,19 @@ def _apply_fullscreen(context):
                  | int(View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN)
                  | int(View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION)
                  | int(View.SYSTEM_UI_FLAG_HIDE_NAVIGATION)
-                 | int(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY))
+                 | int(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY)
+                 | int(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR))  # 白底顶栏 → 深色状态栏图标
         decor.setSystemUiVisibility(flags)
         try:
             window.clearFlags(0x00000400)  # 去掉 FLAG_FULLSCREEN，别把状态栏一起藏了
-            window.addFlags(0x04000000)    # FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS
+            # 0x04000000 是 FLAG_TRANSLUCENT_STATUS：系统会在状态栏后面糊一层灰蒙层，
+            # 看着就是"没顶住全屏"。真正要的是 0x80000000 FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS。
+            window.clearFlags(0x04000000)
+            window.addFlags(0x80000000)
             window.setStatusBarColor(0x00000000)
+            # 关掉系统给状态栏加的黑色对比度蒙层，否则顶部一条灰带，看着像没顶住全屏
+            window.setStatusBarContrastEnforced(False)
+            window.setNavigationBarContrastEnforced(False)
         except Exception as error:
             _log("status bar color", error)
     except Exception as error:
@@ -607,11 +618,11 @@ def _install_fullscreen(page, context):
                 root.getLocationOnScreen(location)
                 if int(location[1]) <= 0:
                     _apply_fullscreen(context)
-                    # 内容画到状态栏后面了，顶栏整体下移一个状态栏高度
+                    # 内容顶到 y=0（顶住全屏）；顶栏自己让出状态栏，按钮随之下移但仍紧凑
                     try:
-                        root.setPadding(0, _status_bar(context), 0, 0)
+                        page.apply_status_inset()
                     except Exception as error:
-                        _log("status padding", error)
+                        _log("status inset", error)
             except Exception as error:
                 _log("fullscreen layout", error)
 
@@ -666,6 +677,51 @@ def _long_click_class():
                 return False
 
         cls = _PROXIES["long_click"] = OnLongClickProxy
+    return cls
+
+
+def _editor_class():
+    cls = _PROXIES.get("editor")
+    if cls is None:
+        from android.widget import TextView
+        from java import dynamic_proxy
+
+        class OnEditorProxy(dynamic_proxy(TextView.OnEditorActionListener)):
+            def __init__(self, fn=None):
+                super().__init__()
+                self.fn = fn
+
+            def onEditorAction(self, view, action_id, event):
+                if self.fn is not None:
+                    try:
+                        return bool(self.fn(view, action_id, event))
+                    except BaseException as error:
+                        _log("editor action", error)
+                return False
+
+        cls = _PROXIES["editor"] = OnEditorProxy
+    return cls
+
+
+def _focus_class():
+    cls = _PROXIES.get("focus")
+    if cls is None:
+        from android.view import View
+        from java import dynamic_proxy
+
+        class OnFocusProxy(dynamic_proxy(View.OnFocusChangeListener)):
+            def __init__(self, fn=None):
+                super().__init__()
+                self.fn = fn
+
+            def onFocusChange(self, view, has_focus):
+                if self.fn is not None:
+                    try:
+                        self.fn(view, bool(has_focus))
+                    except BaseException as error:
+                        _log("focus change", error)
+
+        cls = _PROXIES["focus"] = OnFocusProxy
     return cls
 
 
@@ -1042,6 +1098,7 @@ class _Page:
         bar.setBackgroundColor(_color(_BAR_BG))
         bar.setPadding(_dp(context, 8), 0, _dp(context, 6), 0)
         root.addView(bar, LinearLayout.LayoutParams(match, _dp(context, 48)))
+        self.bar = bar
 
         self.back = self._icon_button("←", 20)
         self.back.setOnClickListener(_click_class()(self.go_back))
@@ -1054,6 +1111,20 @@ class _Page:
         self.title.setEllipsize(_ellipsize_middle())
         self.title.setPadding(_dp(context, 10), 0, 0, 0)
         bar.addView(self.title, LinearLayout.LayoutParams(0, wrap, 1.0))
+
+        # 长按底部状态栏：标题位置换成可编辑的完整路径（可复制、可粘贴、回车跳转）
+        self.path_edit = EditText(context)
+        self.path_edit.setTextSize(13)
+        self.path_edit.setTextColor(_color(_INK))
+        self.path_edit.setSingleLine(True)
+        self.path_edit.setVisibility(View.GONE)
+        self.path_edit.setImeOptions(6)  # IME_ACTION_DONE
+        self.path_edit.setOnEditorActionListener(_editor_class()(self._commit_path_edit))
+        self.path_edit.setOnFocusChangeListener(_focus_class()(self._on_path_edit_focus))
+        # 多选态下路径框只是展示，用户明确点它才进入编辑（弹键盘）
+        self.path_edit.setOnClickListener(_click_class()(self._focus_path_edit))
+        bar.addView(self.path_edit, LinearLayout.LayoutParams(0, wrap, 1.0))
+        self._path_editing = False
 
         self.bookmark_btn = self._icon_button("★", 17)
         self.bookmark_btn.setOnClickListener(_click_class()(self.bookmarks_dialog))
@@ -1081,8 +1152,19 @@ class _Page:
         self.crumbs.setOrientation(LinearLayout.HORIZONTAL)
         self.crumbs.setGravity(Gravity.CENTER_VERTICAL)
         self.crumbs.setPadding(_dp(context, 12), 0, _dp(context, 12), 0)
+        # 显式白底：crumbs 可点击后不会沿用主题按压高亮，退出编辑时不留灰条
+        self.crumbs.setBackgroundColor(_color(_BAR_BG))
         self.crumb_scroll.addView(self.crumbs, ViewGroup.LayoutParams(wrap, match))
         root.addView(self.crumb_scroll, LinearLayout.LayoutParams(match, _dp(context, 28)))
+        # 像 Windows 资源管理器：点蓝色分段跳转，点这一行空白处变成可编辑路径框。
+        # 面包屑容器最小宽度撑满屏宽，空白处才落在可点击的 crumbs 上（ScrollView 自己不吃 click）。
+        try:
+            self.crumbs.setMinimumWidth(int(context.getResources().getDisplayMetrics().widthPixels))
+        except Exception as error:
+            _log("crumbs min width", error)
+        blank_click = _click_class()(self._edit_path)
+        self.crumb_scroll.setOnClickListener(blank_click)
+        self.crumbs.setOnClickListener(blank_click)
 
         # 搜索栏
         self.search_bar = LinearLayout(context)
@@ -1162,10 +1244,6 @@ class _Page:
         self.btn_all.setOnClickListener(_click_class()(self.select_all))
         self.normal_box.addView(self.btn_all, LinearLayout.LayoutParams(0, match, 1.0))
 
-        self.btn_shortcut = self._bar_button("桌面")
-        self.btn_shortcut.setOnClickListener(_click_class()(self.make_shortcut))
-        self.normal_box.addView(self.btn_shortcut, LinearLayout.LayoutParams(0, match, 1.0))
-
         self.btn_refresh = self._bar_button("刷新")
         self.btn_refresh.setOnClickListener(_click_class()(lambda: self.navigate(self.path)))
         self.normal_box.addView(self.btn_refresh, LinearLayout.LayoutParams(0, match, 1.0))
@@ -1187,6 +1265,183 @@ class _Page:
             button = self._bar_button(label)
             button.setOnClickListener(_click_class()(handler))
             self.select_box.addView(button, LinearLayout.LayoutParams(0, match, 1.0))
+
+        # 长按底部（含各按钮）→ 顶部换成可编辑的完整路径；点面包屑空白处同样是编辑（见上）
+        for holder in (self.status, self.crumb_scroll, bottom, self.normal_box, self.select_box):
+            holder.setOnLongClickListener(_long_click_class()(self._edit_path))
+        for box in (self.normal_box, self.select_box):
+            for index in range(box.getChildCount()):
+                box.getChildAt(index).setOnLongClickListener(_long_click_class()(self._edit_path))
+
+    # ---------------- 顶栏让位 / 路径编辑
+
+    def apply_status_inset(self):
+        """顶住全屏后，顶栏背景铺到最上沿，内容（按钮）下移一个状态栏高度 + 一点余量。"""
+        try:
+            context = self.context
+            inset = _status_bar(context)
+            gap = _dp(context, 6)  # 按钮再往下一点，但整栏仍旧紧凑
+            self.bar.setPadding(_dp(context, 8), inset + gap, _dp(context, 6), 0)
+            params = self.bar.getLayoutParams()
+            params.height = _dp(context, 48) + inset + gap
+            self.bar.setLayoutParams(params)
+        except Exception as error:
+            _log("apply status inset", error)
+
+    def _show_ime(self, view):
+        try:
+            from android.view.inputmethod import InputMethodManager
+            from java import jclass
+            manager = view.getContext().getSystemService(
+                jclass("android.content.Context").INPUT_METHOD_SERVICE)
+            if manager is not None:
+                manager.showSoftInput(view, 0)
+        except Exception as error:
+            _log("show ime", error)
+
+    def _hide_ime(self, view):
+        try:
+            from android.view.inputmethod import InputMethodManager
+            from java import jclass
+            manager = view.getContext().getSystemService(
+                jclass("android.content.Context").INPUT_METHOD_SERVICE)
+            if manager is not None:
+                manager.hideSoftInputFromWindow(view.getWindowToken(), 0)
+        except Exception as error:
+            _log("hide ime", error)
+
+    def _edit_path(self, target=None, show_ime=True):
+        """把顶部标题位换成完整路径输入框（可复制、可编辑、回车跳转）。
+
+        target 为空时用当前目录；长按某个文件时传入该文件全路径，输入框里带文件名。
+        show_ime=False 用于多选态：只显示路径，不抢焦点、不弹软键盘，用户点它才编辑。
+        """
+        from android.view import View
+
+        try:
+            path = target or self.path
+            self._path_editing = True
+            self._path_edit_touched = False
+            self.title.setVisibility(View.GONE)
+            self.path_edit.setText(path)
+            self.path_edit.setVisibility(View.VISIBLE)
+            if show_ime:
+                self.path_edit.setSelection(len(path))
+                self.path_edit.requestFocus()
+                self._show_ime(self.path_edit)
+            else:
+                # 不抢焦点，也不留光标/选择手柄，避免看着像正在输入
+                self.path_edit.clearFocus()
+            self._push_edit_back()
+        except Exception as error:
+            _log("edit path", error)
+        return True
+
+    def _focus_path_edit(self):
+        """用户明确点击路径框：进入编辑并弹软键盘。"""
+        try:
+            self._path_edit_touched = True
+            self.path_edit.requestFocus()
+            self.path_edit.setSelection(self.path_edit.getText().length())
+            self._show_ime(self.path_edit)
+        except Exception as error:
+            _log("focus path edit", error)
+        return True
+
+    def _sync_edit_path(self, path):
+        """多选态：路径框跟着最后一次点选的行走（不抢焦点、不动键盘）。"""
+        if not getattr(self, "_path_editing", False):
+            return
+        try:
+            self.path_edit.setText(path or self.path)
+            if self.path_edit.hasFocus():
+                self.path_edit.setSelection(self.path_edit.getText().length())
+        except Exception as error:
+            _log("sync edit path", error)
+
+    def _push_edit_back(self):
+        """编辑路径期间接管返回键：先收起编辑框，不退出页面。"""
+        self._pop_edit_back()
+        try:
+            from android.os import Build
+            if int(Build.VERSION.SDK_INT) < 33:
+                return
+            from java import dynamic_proxy, jclass
+            callback_cls = jclass("android.window.OnBackInvokedCallback")
+            dispatcher_cls = jclass("android.window.OnBackInvokedDispatcher")
+            page = self
+
+            class EditBackProxy(dynamic_proxy(callback_cls)):
+                def onBackInvoked(self):
+                    try:
+                        page._end_path_edit(commit=False)
+                    except BaseException as error:
+                        _log("edit back", error)
+
+            proxy = EditBackProxy()
+            dispatcher = self.context.getOnBackInvokedDispatcher()
+            dispatcher.registerOnBackInvokedCallback(
+                int(dispatcher_cls.PRIORITY_OVERLAY), proxy)
+            self._edit_dispatcher = dispatcher
+            self._edit_callback = proxy
+        except Exception as error:
+            _log("push edit back", error)
+
+    def _pop_edit_back(self):
+        try:
+            dispatcher = getattr(self, "_edit_dispatcher", None)
+            proxy = getattr(self, "_edit_callback", None)
+            self._edit_dispatcher = None
+            self._edit_callback = None
+            if dispatcher is not None and proxy is not None:
+                dispatcher.unregisterOnBackInvokedCallback(proxy)
+        except Exception as error:
+            _log("pop edit back", error)
+
+    def _on_path_edit_focus(self, _view, has_focus):
+        if has_focus:
+            # 用户明确点了路径框，之后失焦才算"确认"
+            self._path_edit_touched = True
+            return
+        if self._path_editing:
+            self._end_path_edit(commit=bool(getattr(self, "_path_edit_touched", False)))
+
+    def _commit_path_edit(self, _view=None, _action_id=None, _event=None):
+        self._end_path_edit(commit=True)
+        return True
+
+    def _end_path_edit(self, commit=True):
+        """收起路径输入框：提交时按输入内容跳转，否则只还原标题。"""
+        from android.view import View
+
+        if not self._path_editing:
+            return
+        self._path_editing = False
+        self._pop_edit_back()
+        target = ""
+        try:
+            target = _norm(str(self.path_edit.getText().toString()))
+        except Exception as error:
+            _log("read path edit", error)
+        try:
+            self._hide_ime(self.path_edit)
+            self.path_edit.clearFocus()
+            self.path_edit.setVisibility(View.GONE)
+            self.title.setVisibility(View.VISIBLE)
+            # 焦点还给根视图，后续返回键仍由页面的 handle_back 逐级处理
+            self.root.requestFocus()
+        except Exception as error:
+            _log("end path edit", error)
+        if not commit or not target:
+            self._sync_title()
+            return
+        if os.path.isdir(target):
+            self.navigate(target)
+        elif os.path.exists(target):
+            self.open_file(target)
+        else:
+            self.set_status("路径不存在：%s" % target)
+            self._sync_title()
 
     def _icon_button(self, text, size):
         from android.view import Gravity
@@ -1432,6 +1687,9 @@ class _Page:
         if now - self._back_stamp < 0.15:  # 按键回调和系统回调可能同时到达，去重
             return True
         self._back_stamp = now
+        if getattr(self, "_path_editing", False):
+            self._end_path_edit(commit=False)
+            return True
         if self.selected:
             self.clear_selection()
             return True
@@ -1721,6 +1979,8 @@ class _Page:
 
     # ---------------- 标题 / 面包屑 / 底栏
     def _sync_title(self):
+        if getattr(self, "_path_editing", False):
+            return  # 正在编辑完整路径，标题先别覆盖输入框
         try:
             if self.mode == "search":
                 suffix = " · 搜索中…" if self.searching else ""
@@ -1834,6 +2094,8 @@ class _Page:
 
     def _on_item_long(self, item):
         self._toggle(item)
+        # 长按只进多选：顶部显示该文件全路径，但不弹软键盘（点路径框才编辑）
+        self._edit_path(item.get("path"), show_ime=False)
         return True
 
     def _toggle(self, item):
@@ -1849,6 +2111,8 @@ class _Page:
             row.setBackgroundColor(_color(_SELECT_BG if chosen else _BAR_BG))
             trail.setText("✓" if chosen else ("›" if item.get("dir") else ""))
             trail.setTextColor(_color(_ACCENT if chosen else _MUTED))
+        # 多选态：顶部路径框始终显示最后一次点选的完整路径
+        self._sync_edit_path(path)
         self._apply_bottom()
 
     # ---------------- 双指框选（单指仍为滚动 / 点击 / 长按）
@@ -2018,6 +2282,8 @@ class _Page:
 
     def clear_selection(self):
         "退出多选：只重绘受影响的行，不重建列表（保持滚动位置）"
+        if getattr(self, "_path_editing", False):
+            self._end_path_edit(commit=False)
         paths = list(self.selected)
         self.selected = []
         for path in paths:

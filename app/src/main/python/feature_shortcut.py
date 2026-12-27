@@ -132,6 +132,17 @@ def set_topic(appctx, topic):
 
 
 def _toast(appctx, text):
+    """Toast 优先走 Kotlin 的 ToastQueue：系统对后台 Toast 有限流，队列里单实例串行显示。
+
+    队列不可用（旧 APK）时才回退到 Handler + dynamic_proxy 的老路。
+    """
+    body = str(text)
+    try:
+        from java import jclass
+        jclass("com.kingzcheung.xime.util.ToastQueue").show(appctx, body)
+        return
+    except Exception as error:
+        _log("toast queue", error)
     try:
         from android.os import Handler, Looper
         from android.widget import Toast
@@ -147,7 +158,7 @@ def _toast(appctx, text):
             def run(self):
                 Toast.makeText(self.ctx, self.message, Toast.LENGTH_SHORT).show()
 
-        Handler(Looper.getMainLooper()).post(_ToastRunnable(appctx, text))
+        Handler(Looper.getMainLooper()).post(_ToastRunnable(appctx, body))
     except Exception as error:
         _log("_toast", error)
 

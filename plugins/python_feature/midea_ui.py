@@ -131,13 +131,25 @@ def _post(fn):
 
 
 def _toast(context, text):
-    """Toast 一律投递到主线程：后台上来的调用（如桌面动作图标）没有 Looper，
-    直接 makeText 会抛 RuntimeException；代理类复用交给 _post 处理。
+    """Toast 统一进 Kotlin 侧的 ToastQueue。
+
+    系统对单应用 Toast 有限流（一秒内超过几条直接丢弃），多条还会被 SystemUI 串行排队，
+    越排越晚；队列里只用一个 Toast 实例串行复用，既不丢也不会延后。
+    旧 APK 没有 ToastQueue 时退回原来的 makeText + 主线程投递（后台直接 makeText 会抛
+    RuntimeException，所以仍交给 _post）。
     """
+    body = str(text)
+    try:
+        from java import jclass
+        jclass("com.kingzcheung.xime.util.ToastQueue").show(context, body)
+        return
+    except Exception as error:
+        _log("toast queue", error)
+
     def show():
         try:
             from android.widget import Toast
-            Toast.makeText(context, str(text), Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, body, Toast.LENGTH_SHORT).show()
         except Exception as error:
             _log("toast", error)
 

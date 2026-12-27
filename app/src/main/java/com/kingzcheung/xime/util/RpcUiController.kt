@@ -1135,6 +1135,8 @@ object RpcUiController {
             putExtra(com.kingzcheung.xime.ui.shortcut.ShortcutActionActivity.EXTRA_MODULE, moduleName)
             putExtra(com.kingzcheung.xime.ui.shortcut.ShortcutActionActivity.EXTRA_FUNC, funcName)
             putExtra(com.kingzcheung.xime.ui.shortcut.ShortcutActionActivity.EXTRA_ARGS, args)
+            // 图标标签也带进 Intent：点击后 300ms 内目标的提示还没来，就先弹“<label> 已点击”
+            putExtra(com.kingzcheung.xime.ui.shortcut.ShortcutActionActivity.EXTRA_LABEL, name)
         }
         val customBitmap = iconPath?.takeIf { it.isNotBlank() }
             ?.let { path -> runCatching { BitmapFactory.decodeFile(path) }.getOrNull() }

@@ -256,8 +256,14 @@ def _apply_fullscreen(context):
         try:
             # 状态栏透明，内容可以透到状态栏下面，但不清除图标
             window.clearFlags(0x00000400)  # 去掉 FLAG_FULLSCREEN
-            window.addFlags(0x04000000)    # FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS
+            # 0x04000000 是 FLAG_TRANSLUCENT_STATUS：系统会在状态栏后面糊一层灰蒙层。
+            # 真正要的是 0x80000000 FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS。
+            window.clearFlags(0x04000000)
+            window.addFlags(0x80000000)
             window.setStatusBarColor(0x00000000)
+            # 关掉系统给状态栏加的对比度蒙层，状态栏区域才真的是页面自己的背景
+            window.setStatusBarContrastEnforced(False)
+            window.setNavigationBarContrastEnforced(False)
         except Exception as error:
             _log("status bar color", error)
     except Exception as error:
@@ -779,11 +785,18 @@ class _Page(object):
         self.back_stamp = 0.0
         self.back_dispatcher = None
         self.back_callback = None
+        self.paused = False               # 页面是否已退到后台（onPause 回调置位）
+        self.torch_want = bool(_STATE.get("torch_on"))  # 手电意愿：跨前后台/热更新保持
+        self.releasing = False            # 暂停释放进行中，防重入
+        self.life_proxy = None            # Activity 生命周期回调代理（注销用）
+        self.life_app = None              # 注册回调的 Application
         _cache().page = self
         self.req_w = 1920
         self.req_h = 1080
         self._build()
         self._keep_screen_on()
+        self._paint_torch()
+        self._install_life()
         self.thread = threading.Thread(target=self._tick, name="qrscan-ui")
         self.thread.setDaemon(True)
         self.thread.start()
@@ -804,11 +817,11 @@ class _Page(object):
         root.addView(surface, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        # 顶部：逐帧 ms + 日志，贴屏幕最上沿（全屏后第一行就在通知栏位置）
+        # 顶部：逐帧 ms + 日志，贴屏幕最上沿（第一行和状态栏同一行，与任务管理界面一致）
         panel = LinearLayout(context)
         panel.setOrientation(LinearLayout.VERTICAL)
         panel.setBackground(_round(context, _PANEL_BG, 0, None, 0))
-        panel.setPadding(_dp(context, 12), _status_bar(context) + _dp(context, 4),
+        panel.setPadding(_dp(context, 12), _dp(context, 2),
                          _dp(context, 12), _dp(context, 8))
         self.log_panel = panel
         panel_params = FrameLayout.LayoutParams(
@@ -1048,15 +1061,40 @@ class _Page(object):
             from android.view import WindowManager
             window = self.context.getWindow()
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            window.setStatusBarColor(_color("#CC000000"))
+            # 别再把状态栏染成半透明黑：那样状态栏区域就不是页面内容，看着像没顶住全屏
+            window.setStatusBarColor(0x00000000)
         except Exception as error:
             _log("keep_screen_on", error)
 
     # ---------------------------------------------------------------- 交互
 
     def _on_torch(self):
-        data = _loads(torch(1 if not self.last_stats.get("torch") else 0))
-        _toast("手电筒 %s" % ("开" if data.get("torch") else "关"))
+        """手电开关：意愿状态记在模块级 _STATE，退后台/回前台都按它恢复。"""
+        self.torch_want = not self.torch_want
+        _STATE["torch_on"] = self.torch_want
+        data = _loads(torch(1 if self.torch_want else 0))
+        if data.get("ok"):
+            _toast("手电筒 %s" % ("开" if self.torch_want else "关"))
+        else:
+            self.torch_want = bool(data.get("torch"))
+            _STATE["torch_on"] = self.torch_want
+            _toast("手电失败 %s" % data.get("error", ""))
+        self._paint_torch()
+
+    def _paint_torch(self):
+        """手电按钮高亮：开启时琥珀色字 + 淡色圆角底，关闭时恢复白字透明底。"""
+        button = getattr(self, "torch_button", None)
+        if button is None:
+            return
+        try:
+            if self.torch_want:
+                button.setTextColor(_color(_WARN))
+                button.setBackground(_round(self.context, "#33FFB454", 10))
+            else:
+                button.setTextColor(_color(_INK))
+                button.setBackground(_round(self.context, "#00000000", 10))
+        except Exception as error:
+            _log("paint_torch", error)
 
     # ---------------------------------------------------------------- 相机参数
 
@@ -1555,6 +1593,10 @@ class _Page(object):
                 # 热更新/新页面接管后，旧页面的轮询线程自己退出，避免抢事件
                 return
             try:
+                if self.paused:
+                    # 退到后台：相机已经在 on_pause 里让出去了，这里只低频空转等回前台
+                    time.sleep(0.2)
+                    continue
                 if not self.started:
                     try:
                         surface = self.surface.getHolder().getSurface()
@@ -1575,6 +1617,13 @@ class _Page(object):
                                    else "预览面未就绪，先无预览启动")
                         start_scan(self.req_w, self.req_h,
                                    surface if ready else None)
+                        if self.torch_want:
+                            # 退后台时物理关灯（把相机让给系统手电），回前台启动后接着亮
+                            try:
+                                torch(1)
+                                _log_event("按上次状态重新打开手电")
+                            except Exception as error:
+                                _log("torch.restore", error)
                 if self.started:
                     # 预览面可能晚到、也可能被 setFixedSize / 切后台重建：
                     # 每拍比对 holder 里当前的 Surface，一变就重挂（引擎重建会话）。
@@ -1771,6 +1820,86 @@ class _Page(object):
         _log_event("命中存档 %s %sB 写盘 %sms" % (jpg, data.get("bytes"), data.get("write_ms")))
         return "\n已存 %s" % jpg
 
+    # ---------------------------------------------------------------- 生命周期
+
+    def _install_life(self):
+        """注册 Activity 生命周期回调：退到后台就关手电、把相机还给系统。
+
+        FeedbackActivity 只把 onDestroy 转给 python（release_page），
+        onPause/onResume 没有桥接。相机占着 CameraDevice 时系统手电开关会被独占
+        （用户在后台点手电根本没反应），所以这里自己挂 Application 级回调，
+        纯 Python 实现，不改 Activity、不重编 APK。
+        """
+        try:
+            app = self.context.getApplicationContext()
+            proxy = _life_class()(self)
+            app.registerActivityLifecycleCallbacks(proxy)
+            self.life_app = app
+            self.life_proxy = proxy
+        except Exception as error:
+            _log("install life", error)
+
+    def _uninstall_life(self):
+        if self.life_proxy is None:
+            return
+        try:
+            self.life_app.unregisterActivityLifecycleCallbacks(self.life_proxy)
+        except Exception as error:
+            _log("uninstall life", error)
+        self.life_proxy = None
+        self.life_app = None
+
+    def _is_me(self, activity):
+        try:
+            return activity is self.context or bool(activity.equals(self.context))
+        except Exception:
+            return False
+
+    def on_pause(self):
+        """退到后台：异步关手电并停引擎，释放 CameraDevice 让系统手电可用。
+
+        onPause 跑在主线程，关相机不能同步做（会把退出动画/切换动画卡死），
+        所以只置位并丢给后台线程，_tick 看到 paused 就空转。
+        """
+        self.paused = True
+        if self.releasing:
+            return
+        self.releasing = True
+        threading.Thread(target=self._pause_async, name="qrscan-pause",
+                         daemon=True).start()
+
+    def _pause_async(self):
+        try:
+            try:
+                if _loads(_call("stats")).get("torch"):
+                    torch(0)      # 先灭灯再放相机，避免释放后手电还亮着
+                    _log_event("退到后台，已关手电")
+            except Exception as error:
+                _log("pause.torch", error)
+            try:
+                stop()            # close CameraDevice：系统手电开关才能重新抢到闪光灯
+            except Exception as error:
+                _log("pause.stop", error)
+            self.started = False
+            self.preview_mounted = False
+            self.preview_surface = None
+            self.lost_since = None
+            self.last_stats["torch"] = False   # 物理已灭，但 torch_want 保留：回前台继续亮
+            _log_event("退到后台，已释放相机")
+        finally:
+            self.releasing = False
+            self.wait_since = time.time()
+
+    def on_resume(self):
+        """回到前台：重开一局，等 Surface 就绪后带预览重启引擎。"""
+        self.paused = False
+        self.started = False
+        self.preview_mounted = False
+        self.preview_surface = None
+        self.lost_since = None
+        self.wait_since = time.time()
+        _log_event("回到前台，重新启动相机")
+
     # ---------------------------------------------------------------- 释放
 
     def release(self):
@@ -1781,6 +1910,7 @@ class _Page(object):
         窗口就以 EXITING + 预览透出桌面 的僵尸状态赖在屏幕上（现场就是这样）。
         """
         self.stopping = True
+        self._uninstall_life()
         if getattr(_cache(), "page", None) is self:
             _cache().page = None
         self.root = None
@@ -1802,6 +1932,57 @@ def _log_event(text):
 
 
 # ============================================================ 页面入口
+
+
+def _life_class():
+    """Activity 生命周期回调代理：只关心本页自己的 Activity 的 pause/resume。
+
+    用 Chaquopy 的 dynamic_proxy 实现 Java 接口 ActivityLifecycleCallbacks，
+    类对象缓存起来，热更新重载时也只需重新注册一次。
+    """
+    from java import dynamic_proxy, jclass
+
+    cache = _cache()
+    cls = getattr(cache, "life_cls", None)
+    if cls is None:
+        class _Life(dynamic_proxy(
+                jclass("android.app.Application$ActivityLifecycleCallbacks"))):
+            def __init__(self, page):
+                super().__init__()
+                self.page = page
+
+            def onActivityCreated(self, activity, bundle):
+                pass
+
+            def onActivityStarted(self, activity):
+                pass
+
+            def onActivityResumed(self, activity):
+                try:
+                    if self.page._is_me(activity):
+                        self.page.on_resume()
+                except BaseException as error:
+                    _log("life.resume", error)
+
+            def onActivityPaused(self, activity):
+                try:
+                    if self.page._is_me(activity):
+                        self.page.on_pause()
+                except BaseException as error:
+                    _log("life.pause", error)
+
+            def onActivityStopped(self, activity):
+                pass
+
+            def onActivitySaveInstanceState(self, activity, bundle):
+                pass
+
+            def onActivityDestroyed(self, activity):
+                pass
+
+        cls = cache.life_cls = _Life
+    return cls
+
 
 def _key_class():
     from android.view import View
