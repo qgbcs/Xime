@@ -1,6 +1,6 @@
 """局域网实时音视频通话（纯 Python 壳 + 同目录 Java 实时引擎 dex）。
 
-设计边界（沿用 feature_ble.py / feature_midea.py 的约束）：
+设计边界（沿用 ble_ui.py / midea_ui.py 的约束）：
 - **所有实时链路都在 Java 线程里跑**（AudioRecord / AudioTrack / UDP / 编解码），
   Python 只做信令、状态机、界面，不参与每帧数据，不接 Java -> Python 回调；
 - Java 侧只暴露 String / int / Object 参数和 JSON 字符串返回值，Python 轮询
@@ -134,7 +134,7 @@ def _sdk_int():
         return int(Build.VERSION.SDK_INT)
     except Exception:
         return 0
-# 单文件组装时本模块按顺序写入，保证 feature_rtc.py 自带可执行引擎。
+# 单文件组装时本模块按顺序写入，保证 rtc_ui.py 自带可执行引擎。
 
 # DEX_B64_BEGIN
 _DEX_B64 = (
@@ -2314,7 +2314,7 @@ def _connect_by_topic(topic, media="video", cam=0, dual=False):
             return {"ok": False, "error": "当前正在通话"}
     _clear_steps()
     _step("开始连接", True, topic)
-    result = shared_rpc(topic, "import feature_rtc as m\nprint(m.host_info())", timeout=10.0)
+    result = shared_rpc(topic, "import rtc_ui as m\nprint(m.host_info())", timeout=10.0)
     info, error = _endpoint_of(result)
     if info is None:
         _step("查询对端端点", False, error)
@@ -4460,10 +4460,10 @@ def _cold_start_open():
             intent = activity.getIntent()
             if intent is None:
                 continue
-            if str(intent.getStringExtra("python_module") or "") != "feature_rtc":
+            if str(intent.getStringExtra("python_module") or "") != "rtc_ui":
                 continue
             intent.removeExtra("python_module")
-            _launch_host("feature_rtc", front=True)
+            _launch_host("rtc_ui", front=True)
         except Exception as error:
             misses += 1
             _log("cold start", error)
@@ -4517,7 +4517,7 @@ def _ensure_page():
         return False
     _LAUNCH["at"] = now
     had = _ACTIVE.get("page") is not None
-    return _launch_host("feature_rtc", front=had)
+    return _launch_host("rtc_ui", front=had)
 
 
 _HOST_CLS = "com.kingzcheung.xime.ui.feedback.FeedbackActivity"
@@ -4561,7 +4561,7 @@ def _prune_host_live(app_cls):
         _log("launch host", error)
 
 
-def _launch_host(module="feature_rtc", front=False):
+def _launch_host(module="rtc_ui", front=False):
     try:
         from android.app import ActivityThread
 
@@ -4642,7 +4642,7 @@ def open_rtc(wait=8.0):
     if _page_visible():
         return _rpc({"ok": True, "launched": False})
     had = _ACTIVE.get("page") is not None
-    if not _launch_host("feature_rtc", front=had):
+    if not _launch_host("rtc_ui", front=had):
         return _rpc({"ok": False, "error": "launch_failed"})
     return _rpc({"ok": True, "launched": True})
 
@@ -4723,7 +4723,7 @@ def shortcut_open(application_context=None, args="{}"):
     ShortcutActionActivity 的回调签名是 (applicationContext, argsJson)，
     没有 Activity，所以统一交给 _launch_host 拼 Intent（extra 一个都不能少）。
     """
-    return "opened" if _launch_host("feature_rtc", front=True) else "failed"
+    return "opened" if _launch_host("rtc_ui", front=True) else "failed"
 
 
 def make_icon(label="RTC 通话"):

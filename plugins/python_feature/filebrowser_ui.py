@@ -104,7 +104,7 @@ def _pin_shortcut(context, path, label):
 
     intent = Intent(context, ShortcutActionActivity)
     intent.setAction(Intent.ACTION_VIEW)
-    intent.putExtra("python_module", "feature_filebrowser")
+    intent.putExtra("python_module", "filebrowser_ui")
     intent.putExtra("python_func", "shortcut_open")
     intent.putExtra("python_args", json.dumps({"path": path, "label": label}, ensure_ascii=False))
 
@@ -2658,10 +2658,10 @@ def shortcut_open(application_context, args="{}"):
         from com.kingzcheung.xime.ui.feedback import FeedbackActivity
 
         intent = Intent(application_context, FeedbackActivity)
-        intent.setData(Uri.parse("xime://feature/feature_filebrowser"))
+        intent.setData(Uri.parse("xime://feature/filebrowser_ui"))
         intent.addFlags(int(Intent.FLAG_ACTIVITY_NEW_TASK)
                         | int(Intent.FLAG_ACTIVITY_MULTIPLE_TASK))
-        intent.putExtra("python_module", "feature_filebrowser")
+        intent.putExtra("python_module", "filebrowser_ui")
         intent.putExtra("python_module_label", label)
         application_context.startActivity(intent)
         return "opened"
@@ -2726,7 +2726,7 @@ def navigate(path):
     return _rpc({"ok": True, "path": _norm(path)})
 
 
-def _launch_host(module="feature_filebrowser"):
+def _launch_host(module="filebrowser_ui"):
     """用 Application context 启动 Python 页面宿主，优先走宿主 Companion.start（和扫码页一致）。"""
     try:
         from android.app import ActivityThread
@@ -2769,7 +2769,7 @@ def open_path(path=None, wait=8.0):
     if page is not None:
         _post(lambda: page.navigate(target))
         return _rpc({"ok": True, "path": target, "launched": False})
-    if not _launch_host("feature_filebrowser"):
+    if not _launch_host("filebrowser_ui"):
         return _rpc({"ok": False, "error": "launch_failed"})
 
     def waiter():

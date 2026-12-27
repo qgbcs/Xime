@@ -43,14 +43,14 @@
 
 ```
 ble/
-├── feature_ble.py                     # Python 侧 API + 内嵌 base64 dex
+├── ble_ui.py                     # Python 侧 API + 内嵌 base64 dex
 ├── build_dex.py                       # ecj 编译 + d8 打包 + 回写 base64
 ├── rpc_demo.py                        # 通过 MQTT RPC 部署/操作（设备信息只走参数）
 ├── README.md                          # 本文档
 └── java/com/qgb/ble/BlePeerBridge.java  # Java BLE 桥
 ```
 
-`feature_ble.py` 不依赖 APK 内的 Kotlin 代码，只要手机上的 Python 进程能
+`ble_ui.py` 不依赖 APK 内的 Kotlin 代码，只要手机上的 Python 进程能
 `import` 它，就能加载 dex 并工作。
 
 ---
@@ -128,7 +128,7 @@ Python 侧通过 `poll()` 取事件，不再需要 JVM → Python 回调：
 ## 4. Python API
 
 ```python
-import feature_ble as b
+import ble_ui as b
 
 b.version()                    # "ble-peer/3 chunk=244 pace=5"
 b.caps()                       # SDK/适配器/权限探测，不改状态
@@ -157,7 +157,7 @@ b.stop()                       # 停广播/断开/清队列
 
 ## 5. 构建 dex
 
-`feature_ble.py` 里内嵌了 `ble_peer.dex` 的 base64。修改 Java 后必须重新生成：
+`ble_ui.py` 里内嵌了 `ble_peer.dex` 的 base64。修改 Java 后必须重新生成：
 
 ```bash
 python build_dex.py \
@@ -178,7 +178,7 @@ python build_dex.py \
 
 1. `ecj -source 1.8 -target 1.8 -bootclasspath android.jar` 编译 Java
 2. `d8 --min-api 24 --lib android.jar` 生成 `classes.dex`
-3. base64 后写回 `feature_ble.py` 的 `DEX_B64_BEGIN/END` 标记之间
+3. base64 后写回 `ble_ui.py` 的 `DEX_B64_BEGIN/END` 标记之间
 
 只改 Python 逻辑时不需要重新构建 dex。
 
@@ -189,14 +189,14 @@ python build_dex.py \
 目标路径（以 `com.qgb.xime` 为例）：
 
 ```
-/data/user/0/com.qgb.xime/files/site-packages/feature_ble.py
+/data/user/0/com.qgb.xime/files/site-packages/ble_ui.py
 ```
 
 部署顺序：
 
-1. `import feature_ble as old; old.stop()` 停掉旧实例
-2. 覆盖写入新的 `feature_ble.py`
-3. `sys.modules.pop("feature_ble")`
+1. `import ble_ui as old; old.stop()` 停掉旧实例
+2. 覆盖写入新的 `ble_ui.py`
+3. `sys.modules.pop("ble_ui")`
 4. `importlib.invalidate_caches()` 后重新 `import`
 
 原因：
@@ -301,7 +301,7 @@ BLE 适合消息和小命令，不适合 pty/终端大流量。实测约 2.6KB/s
 
 - 本目录不包含任何真实 MQTT topic、私钥、broker 凭据
 - 部署与测试脚本通过命令行参数接收设备信息
-- 不要把手机上的 `feature_ble.py` 或包含 topic 的日志提交到仓库
+- 不要把手机上的 `ble_ui.py` 或包含 topic 的日志提交到仓库
 
 ---
 
@@ -317,33 +317,33 @@ Body: 文件原始字节
 服务端会把 `r=...` 当成 Python 代码执行，`q.rfile.read()` 是请求体。
 同目录/子目录需要先通过 shell 创建；返回值是写入字节数。
 
-本次交付即通过该方式把 `feature_ble.py`（约 42KB）、Java 源码和本文档
+本次交付即通过该方式把 `ble_ui.py`（约 42KB）、Java 源码和本文档
 写入远端 `plugins/python_feature/ble/`。
 
 ---
 
 ## 12. 纯 Python 收发测试界面（手机端 UI）
 
-`feature_ble.py` 内实现 `build_view(context)`，只用 Chaquopy 的原生 View
+`ble_ui.py` 内实现 `build_view(context)`，只用 Chaquopy 的原生 View
 （LinearLayout / TextView / EditText / ScrollView），不依赖 APK 内的 Kotlin
 布局，也不需要改 APK。界面标识 `UI_TAG = "ble-ui/1"`。
 
 ### 12.1 打开方式
 
 菜单栏动态项（`ime.menu.items`，由 `RpcUiController.uiSet` 下发）里
-`module` 指向 Python 模块名。蓝牙页要写 **feature_ble**，不要写
-feature_filebrowser（那是文件浏览器）：
+`module` 指向 Python 模块名。蓝牙页要写 **ble_ui**，不要写
+filebrowser_ui（那是文件浏览器）：
 
 ```python
 print("MENU", jclass("com.kingzcheung.xime.util.RpcUiController").uiSet(
     "ime.menu.items", "json",
     json.dumps([{"label": "蓝牙收发", "icon": "",
-                 "module": "feature_ble", "order": -1}],
+                 "module": "ble_ui", "order": -1}],
                ensure_ascii=False)))
 ```
 
 `order = -1` 排在剪贴板（0）之前，即菜单第一项。`FeedbackActivity` 会
-`getModule("feature_ble").callAttr("build_view", this)`。
+`getModule("ble_ui").callAttr("build_view", this)`。
 
 ### 12.2 页面内容
 
@@ -385,14 +385,14 @@ python rpc_demo.py server --topic <手机A-topic> --key <key>
 python rpc_demo.py client --topic <手机B-topic> --key <key> --scan-ms 15000
 ```
 
-部署只覆盖 `feature_ble.py`，dex 未变化时不会重复落盘（MD5 相同直接复用），
+部署只覆盖 `ble_ui.py`，dex 未变化时不会重复落盘（MD5 相同直接复用），
 所以不需要重新构建 dex。
 
 ### 12.5 界面功能的 RPC 等价入口
 
 页面上每个按钮都有同名 RPC，返回 JSON 字符串；页面没打开时也能启停与发送，
 只是统计/日志只体现在返回值里（页面打开时会同步累加）。实现见
-`feature_ble.py` 末尾「RPC 入口」段。
+`ble_ui.py` 末尾「RPC 入口」段。
 
 | RPC | 等价界面操作 | 说明 |
 | --- | --- | --- |
@@ -431,7 +431,7 @@ python rpc_demo.py ui-send  --topic <topic> --key <key> --text "RPC-测试"
 
 ## 13. BLE RPC 服务端（`ble_rpc.py`）
 
-复用 `feature_ble` 的 GATT Server / 4 字节大端分帧，在手机侧执行 ESP32-C3 发来的
+复用 `ble_ui` 的 GATT Server / 4 字节大端分帧，在手机侧执行 ESP32-C3 发来的
 Python RPC 请求。模块名与 ESP32 侧一致为 `ble_rpc.py`，默认使用 unified 协议，
 双方共用 128-bit UUID `6d713a20-...` / `6d713a21-...` / `6d713a22-...`、
 4 字节大端分帧和 UTF-8 JSON envelope。默认使用独立 `PythonExecutor`（不阻塞

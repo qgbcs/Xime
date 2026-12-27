@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""feature_ble —— 两台 Android 手机之间的 BLE 消息链路（热加载 dex 版）。
+"""ble_ui —— 两台 Android 手机之间的 BLE 消息链路（热加载 dex 版）。
 
 链路角色二选一：
     A: start_server()     广播 + GATT Server（建议放在没有 BLE 连接的手机上）
@@ -8,7 +8,7 @@
 Client 只新增一条 BluetoothGatt 连接，不广播、不碰适配器开关和进程里已有的
 GATT 实例，因此原空调链路不受影响。
 
-    import feature_ble as b
+    import ble_ui as b
     b.start_server()                 # 手机 A
     b.start_client()                 # 手机 B，默认扫描 10 秒
     b.send(b"hello")                 # 双向
@@ -16,7 +16,7 @@ GATT 实例，因此原空调链路不受影响。
     b.status(); b.stop()
 
 build_view(context) 是纯 Python（Chaquopy View）收发测试界面，菜单动态项
-module=feature_ble 即可打开；页面会逐条显示状态、对端、MTU、订阅、队列、
+module=ble_ui 即可打开；页面会逐条显示状态、对端、MTU、订阅、队列、
 收发统计与事件日志。页面关闭后链路继续运行，点“停止 / 复位”才结束。
 
 协议：自定义 Service + RX(write) / TX(notify)，4 字节大端长度前缀分帧；
@@ -677,7 +677,7 @@ def stop():
 
 # ============================================================ 纯 Python 测试界面
 #
-# 菜单动态项 module=feature_ble 打开本页（FeedbackActivity 调 build_view）。
+# 菜单动态项 module=ble_ui 打开本页（FeedbackActivity 调 build_view）。
 # 约束：build_view 在主线程只建 View；BLE 启停、事件轮询全在后台线程，刷新经
 # Handler 回主线程；任何异常只写日志，绝不打断收发主流程。
 
@@ -1705,10 +1705,10 @@ def shortcut_open(application_context, args="{}"):
         from com.kingzcheung.xime.ui.feedback import FeedbackActivity
 
         intent = Intent(application_context, FeedbackActivity)
-        intent.setData(Uri.parse("xime://feature/feature_ble"))
+        intent.setData(Uri.parse("xime://feature/ble_ui"))
         intent.addFlags(int(Intent.FLAG_ACTIVITY_NEW_TASK)
                         | int(Intent.FLAG_ACTIVITY_MULTIPLE_TASK))
-        intent.putExtra("python_module", "feature_ble")
+        intent.putExtra("python_module", "ble_ui")
         intent.putExtra("python_module_label", label)
         application_context.startActivity(intent)
         return "opened"
@@ -1772,8 +1772,8 @@ def ui_open():
     try:
         from java import jclass
         starter = jclass("com.kingzcheung.xime.ui.feedback.FeedbackActivity").Companion.start
-        _ui_post(lambda: starter(_app(), "feature_ble", "蓝牙收发"))
-        return _rpc({"ok": True, "module": "feature_ble", "async": True})
+        _ui_post(lambda: starter(_app(), "ble_ui", "蓝牙收发"))
+        return _rpc({"ok": True, "module": "ble_ui", "async": True})
     except Exception as error:
         return _rpc({"ok": False, "error": str(error)})
 

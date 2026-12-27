@@ -1,9 +1,14 @@
 package com.kingzcheung.xime.ui.shortcut
 
 import android.app.Activity
+import android.content.Context
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.widget.Toast
 import com.chaquo.python.Python
 import com.kingzcheung.xime.util.RpcUiController
@@ -13,7 +18,7 @@ import org.json.JSONObject
  * 桌面“动作”快捷方式宿主：无界面、不驻留。
  *
  * extras 约定：
- * - python_module：Python 模块名，如 feature_midea；
+ * - python_module：Python 模块名，如 midea_ui；
  * - python_func：模块函数名，签名 func(applicationContext, argsJson) -> str；
  * - python_args：JSON 字符串，原样交给 Python。
  *
@@ -41,10 +46,35 @@ class ShortcutActionActivity : Activity() {
                 "TimeToastAlias" -> "feature_shortcut" to "show_time_action"
                 else -> null
             }
+
+        /**
+         * 点击瞬间的触觉反馈。
+         *
+         * 首次点击要冷加载 Python 模块（有时还要扫蓝牙连空调），几秒内界面上什么都不发生，
+         * 用户会以为没点中而反复点击；所以先震一下。取不到震动器、没有 VIBRATE 权限
+         * 或机型不支持都只跳过，绝不影响动作本身的执行。
+         */
+        fun vibrateFeedback(context: Context) {
+            try {
+                val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)
+                        ?.defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                } ?: return
+                if (!vibrator.hasVibrator()) return
+                vibrator.vibrate(
+                    VibrationEffect.createOneShot(40, VibrationEffect.DEFAULT_AMPLITUDE)
+                )
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        vibrateFeedback(this)   // 先给触觉反馈，再做后面的慢活
         var module = intent?.getStringExtra(EXTRA_MODULE).orEmpty()
         var func = intent?.getStringExtra(EXTRA_FUNC).orEmpty()
         val args = intent?.getStringExtra(EXTRA_ARGS).orEmpty().ifBlank { "{}" }

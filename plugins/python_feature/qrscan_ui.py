@@ -8,14 +8,14 @@
 由 qrscan/build_dex.py 编译成 qrscan_dex.py 里的 base64 dex。
 
 RPC 入口：
-    import feature_qrscan as q
+    import qrscan_ui as q
     q.open_page()                  # 打开页面（也可 pin_shortcut 建桌面图标）
     q.start_scan()                 # 无界面直接开扫（home 验证用）
     q.status()                     # 状态 + 计时 + 结果
     q.torch(1) / q.reset() / q.stop()
     q.pin_shortcut("二维码扫描")    # 桌面固定图标
 
-约束（沿用 feature_rtc / feature_ble）：
+约束（沿用 rtc_ui / ble_ui）：
 - build_view 只在主线程建 View，耗时操作都在后台线程；
 - 所有 JVM -> Python 回调都包 try/except，异常只写日志，绝不穿透杀进程；
 - dynamic_proxy 类全进程只建一次并缓存；
@@ -208,8 +208,22 @@ def _status_bar(context):
     return _dp(context, 24)
 
 
+def _apply_orientation(context):
+    """把扫码页锁定为竖屏：系统开了自动旋转也不跟着转。
+
+    扫码取景框、底部按钮行都是按竖屏摆的，一旦横屏整个按钮区会被取景框压住；
+    纯 Python 侧调 Activity.setRequestedOrientation，不用改 Manifest、不重编 APK，
+    只作用于本模块自己的 FeedbackActivity 实例，失败只记日志。
+    """
+    try:
+        from android.content.pm import ActivityInfo
+        context.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT)
+    except Exception as error:
+        _log("orientation", error)
+
+
 def _apply_fullscreen(context):
-    """沉浸式全屏：隐藏状态栏/导航栏，内容从屏幕最上沿开始（和 feature_task_ui 一致）。"""
+    """沉浸式全屏：隐藏状态栏/导航栏，内容从屏幕最上沿开始（和 task_ui 一致）。"""
     try:
         from android.os import Build
         from android.view import View
@@ -860,10 +874,17 @@ class _Page(object):
         pad.setOrientation(LinearLayout.VERTICAL)
         bottom.addView(pad, self._lp_row())
 
+        # 手电筒最高频：单独一行放大居中放着，拇指盲按不会摸错（原来挤在 6 个胶囊里的第一个）
+        torch_row = LinearLayout(context)
+        torch_row.setOrientation(LinearLayout.HORIZONTAL)
+        torch_row.setGravity(Gravity.CENTER_HORIZONTAL)
+        pad.addView(torch_row, self._lp_row(bottom=6))
+        self.torch_button = self._chip("手电", self._on_torch, size=14.0, width=140, height=58)
+        torch_row.addView(self.torch_button, self._lp())
+
         row1 = LinearLayout(context)
         row1.setOrientation(LinearLayout.HORIZONTAL)
         pad.addView(row1, self._lp_row())
-        row1.addView(self._chip("手电", self._on_torch), self._lp(weight=1.0, right=5))
         row1.addView(self._chip("变焦−", lambda: self._on_zoom(-25)), self._lp(weight=1.0, right=5))
         row1.addView(self._chip("变焦+", lambda: self._on_zoom(25)), self._lp(weight=1.0, right=5))
         row1.addView(self._chip("EV−", lambda: self._on_ev(-5)), self._lp(weight=1.0, right=5))
@@ -992,11 +1013,15 @@ class _Page(object):
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         return button
 
-    def _chip(self, label, fn):
-        """悬浮按钮：完全透明底 + 白字带描边阴影（像原生相机那种悬浮文字）。"""
+    def _chip(self, label, fn, size=10.5, width=0, height=0):
+        """悬浮按钮：完全透明底 + 白字带描边阴影（像原生相机那种悬浮文字）。
+
+        width/height 传 dp 时固定成该尺寸（手电这类高频按钮放大成方块，方便盲按），
+        留 0 就是按文字自适应宽度。
+        """
         from android.view import ViewGroup
         from android.widget import LinearLayout
-        button = _tv(self.context, label, 10.5, _INK, bold=True)
+        button = _tv(self.context, label, size, _INK, bold=True)
         button.setGravity(17)
         button.setSingleLine(True)
         button.setPadding(_dp(self.context, 4), _dp(self.context, 8),
@@ -1005,7 +1030,8 @@ class _Page(object):
         button.setBackgroundColor(_color("#00000000"))
         button.setOnClickListener(_click(lambda view: fn()))
         button.setLayoutParams(LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            _dp(self.context, width) if width else ViewGroup.LayoutParams.WRAP_CONTENT,
+            _dp(self.context, height) if height else ViewGroup.LayoutParams.WRAP_CONTENT))
         return button
 
     def _lp_row(self, top=0, bottom=0):
@@ -1854,6 +1880,7 @@ def build_view(context):
         page = _Page(context)
         _STATE["page"] = page
         _install_back(page, context)
+        _apply_orientation(context)   # 扫码页只支持竖屏，不跟随系统自动旋转
         _toast("对准二维码，面板会打印每帧耗时")
         return page.root
     except Exception as error:
@@ -1902,7 +1929,7 @@ def _live_activity():
         if activity is None or activity.isFinishing() or activity.isDestroyed():
             continue
         try:
-            if str(activity.getIntent().getStringExtra("python_module")) != "feature_qrscan":
+            if str(activity.getIntent().getStringExtra("python_module")) != "qrscan_ui":
                 continue
             if activity.getClass().getName().split(".")[-1] != "FeedbackActivity":
                 continue
@@ -1950,7 +1977,7 @@ def open_page(label="二维码扫描"):
                 "com.kingzcheung.xime.ui.feedback.FeedbackActivity")
             companion = app_cls.getDeclaredField("Companion")
             companion.setAccessible(True)
-            companion.get(None).start(application, "feature_qrscan", str(label))
+            companion.get(None).start(application, "qrscan_ui", str(label))
             _log_event("已调用宿主 Companion.start")
             return
         except Exception as error:
@@ -1959,9 +1986,9 @@ def open_page(label="二维码扫描"):
             from android.content import Intent
             from android.net import Uri
             intent = Intent(_app(), _jclass_feedback())
-            intent.setData(Uri.parse("xime://feature/feature_qrscan"))
+            intent.setData(Uri.parse("xime://feature/qrscan_ui"))
             intent.addFlags(0x10000000 | 0x8000000)
-            intent.putExtra("python_module", "feature_qrscan")
+            intent.putExtra("python_module", "qrscan_ui")
             intent.putExtra("python_module_label", str(label))
             _app().startActivity(intent)
         except Exception as error:
@@ -2003,9 +2030,9 @@ def pin_shortcut(label="二维码扫描"):
         context = _ACTIVITY[0] or _app()
         intent = Intent(context, _jclass_feedback())
         intent.setAction("android.intent.action.VIEW")
-        intent.setData(Uri.parse("xime://feature/feature_qrscan"))
+        intent.setData(Uri.parse("xime://feature/qrscan_ui"))
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
-        intent.putExtra("python_module", "feature_qrscan")
+        intent.putExtra("python_module", "qrscan_ui")
         intent.putExtra("python_module_label", str(label))
         icon = Icon.createWithBitmap(_qr_icon_bitmap(192))
         builder = jclass("android.content.pm.ShortcutInfo$Builder")(context, "xime_qrscan")

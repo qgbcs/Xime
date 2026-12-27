@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""把 ble_midea/ 包的各个模块按序拼回单文件 feature_midea.py。
+"""把 ble_midea/ 包的各个模块按序拼回单文件 midea_ui.py。
 
 ble_midea/ 是**唯一编辑入口**：包里的源码就是线上单文件的原文，模块内部所有
 为「包导入」而加的行（模块头注释、跨模块 import、函数内延迟 import）都带
 ``@pkg`` 标记；组装时把这些行剔除，剩下的就是与拆分前逐字节相同的单文件。
 
-因此默认输出即正式单文件 ``plugins/python_feature/feature_midea.py``；目标是
+因此默认输出即正式单文件 ``plugins/python_feature/midea_ui.py``；目标是
 它时必须加 ``--force`` 确认。
 
 用法
 ====
-    python3 ble_midea/generate_single_file.py --check    # 只比对：与 ../feature_midea.py
-    python3 ble_midea/generate_single_file.py -f         # 生成：覆盖 ../feature_midea.py
+    python3 ble_midea/generate_single_file.py --check    # 只比对：与 ../midea_ui.py
+    python3 ble_midea/generate_single_file.py -f         # 生成：覆盖 ../midea_ui.py
     python3 ble_midea/generate_single_file.py -o 路径 -f # 生成：写到指定文件
     python3 ble_midea/generate_single_file.py --stdout   # 拼接到标准输出
 """
@@ -25,7 +25,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ORIG = HERE.parent / "feature_midea.py"
+ORIG = HERE.parent / "midea_ui.py"
 DEFAULT_OUTPUT = ORIG
 MARKER = "@pkg"
 
@@ -90,7 +90,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-f", "--force", action="store_true",
                         help="允许覆盖已存在的输出文件")
     parser.add_argument("--check", action="store_true",
-                        help="不写文件：只与磁盘上的 feature_midea.py 比对（字节 + AST）")
+                        help="不写文件：只与磁盘上的 midea_ui.py 比对（字节 + AST）")
     parser.add_argument("--stdout", action="store_true",
                         help="拼接到标准输出（不比对、不写文件）")
     args = parser.parse_args(argv)

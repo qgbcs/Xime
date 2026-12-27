@@ -16,7 +16,7 @@ import java.lang.ref.WeakReference
 /**
  * 独立页面宿主：界面全部由 Python 模块用原生 View 搭建。
  * 默认加载 feature_feedback；菜单动态项可通过 EXTRA_MODULE 指定任意 Python 模块
- * （如 feature_filebrowser），实现 RPC 下发的新入口。
+ * （如 filebrowser_ui），实现 RPC 下发的新入口。
  * windowSoftInputMode=adjustResize 保证键盘弹出时聊天区收缩、输入栏不被遮挡。
  */
 class FeedbackActivity : Activity() {
@@ -56,7 +56,7 @@ class FeedbackActivity : Activity() {
 
     /** 抽屉 activity-alias 不能携带 extra：按别名组件名映射到目标 Python 模块。 */
     private fun aliasModule(): String? = when (intent?.component?.className?.substringAfterLast('.') ?: "") {
-        "MideaAlias" -> "feature_midea"
+        "MideaAlias" -> "midea_ui"
         else -> null
     }
 
@@ -91,12 +91,12 @@ class FeedbackActivity : Activity() {
 
     /** 没有任何标签信息时的模块默认标题。 */
     private fun fallbackLabel(module: String): String = when (module) {
-        "feature_midea" -> "空调"
-        "feature_filebrowser" -> "文件"
-        "feature_ble" -> "蓝牙收发"
+        "midea_ui" -> "空调"
+        "filebrowser_ui" -> "文件"
+        "ble_ui" -> "蓝牙收发"
         "feature_feedback" -> "问题反馈"
-        "feature_task_ui" -> "任务"
-        "feature_dpm" -> "DPM"
+        "task_ui" -> "任务"
+        "dpm_ui" -> "DPM"
         "shortcut_ui" -> "图标管理"
         "ui_6pw_HONOR_137" -> "安全键盘"
         else -> DEFAULT_LABEL

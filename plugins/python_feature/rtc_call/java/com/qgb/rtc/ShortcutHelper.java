@@ -22,7 +22,7 @@ import java.util.Collections;
  * 图标不依赖 apk 里的图片资源：直接用 Canvas 画一个蓝青渐变底 + 白色摄像机
  * + 音波弧，一眼能看出是“实时音视频”，也不用重编 apk。
  * 点击后的目标走 ShortcutActionActivity（exported），它读 python_module /
- * python_func 调 Python：feature_rtc.shortcut_open(context, args)。
+ * python_func 调 Python：rtc_ui.shortcut_open(context, args)。
  *
  * 边缘功能：全部异常只降级成 JSON 错误，不影响主流程。
  */
@@ -121,7 +121,7 @@ public final class ShortcutHelper {
             } else {
                 target = new Intent(Intent.ACTION_VIEW);
                 target.setClassName(ctx.getPackageName(), host);
-                target.putExtra("python_module", "feature_rtc");
+                target.putExtra("python_module", "rtc_ui");
                 target.putExtra("python_func", "shortcut_open");
                 target.putExtra("python_args", "{}");
                 target.putExtra("python_module_label", name);

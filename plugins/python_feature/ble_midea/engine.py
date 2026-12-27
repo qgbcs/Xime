@@ -748,7 +748,7 @@ class Engine:
                     task_manager.add_task(
                         tid,
                         interval=600,
-                        code="import feature_midea\nprint(feature_midea.curve_watchdog())",
+                        code="import midea_ui\nprint(midea_ui.curve_watchdog())",
                         group="midea",
                         timeout=90,
                         retry=1,

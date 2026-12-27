@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """美的空调 BLE 直连（开发用包结构）。
 
-线上部署的仍是单文件 ``plugins/python_feature/feature_midea.py``：
+线上部署的仍是单文件 ``plugins/python_feature/midea_ui.py``：
 本包是**唯一编辑入口**，改完执行 ``generate_single_file.py --check`` 校验、
 ``-f`` 拼回单文件。
 

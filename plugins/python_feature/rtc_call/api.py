@@ -173,10 +173,10 @@ def _cold_start_open():
             intent = activity.getIntent()
             if intent is None:
                 continue
-            if str(intent.getStringExtra("python_module") or "") != "feature_rtc":
+            if str(intent.getStringExtra("python_module") or "") != "rtc_ui":
                 continue
             intent.removeExtra("python_module")
-            _launch_host("feature_rtc", front=True)
+            _launch_host("rtc_ui", front=True)
         except Exception as error:
             misses += 1
             _log("cold start", error)
@@ -230,7 +230,7 @@ def _ensure_page():
         return False
     _LAUNCH["at"] = now
     had = _ACTIVE.get("page") is not None
-    return _launch_host("feature_rtc", front=had)
+    return _launch_host("rtc_ui", front=had)
 
 
 _HOST_CLS = "com.kingzcheung.xime.ui.feedback.FeedbackActivity"
@@ -274,7 +274,7 @@ def _prune_host_live(app_cls):
         _log("launch host", error)
 
 
-def _launch_host(module="feature_rtc", front=False):
+def _launch_host(module="rtc_ui", front=False):
     try:
         from android.app import ActivityThread
 
@@ -356,7 +356,7 @@ def open_rtc(wait=8.0):
     if _page_visible():
         return _rpc({"ok": True, "launched": False})
     had = _ACTIVE.get("page") is not None
-    if not _launch_host("feature_rtc", front=had):
+    if not _launch_host("rtc_ui", front=had):
         return _rpc({"ok": False, "error": "launch_failed"})
     return _rpc({"ok": True, "launched": True})
 
@@ -437,7 +437,7 @@ def shortcut_open(application_context=None, args="{}"):
     ShortcutActionActivity 的回调签名是 (applicationContext, argsJson)，
     没有 Activity，所以统一交给 _launch_host 拼 Intent（extra 一个都不能少）。
     """
-    return "opened" if _launch_host("feature_rtc", front=True) else "failed"
+    return "opened" if _launch_host("rtc_ui", front=True) else "failed"
 
 
 def make_icon(label="RTC 通话"):

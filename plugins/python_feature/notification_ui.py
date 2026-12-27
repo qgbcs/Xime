@@ -2,7 +2,7 @@
 
 调用方式（RPC 的 code 里）：
 
-    import feature_notification as fn
+    import notification_ui as fn
     print(fn.notify(
         "测试标题",
         "测试内容",
@@ -18,7 +18,7 @@
 
 说明：
 - 按钮通过现有的 ShortcutActionActivity 执行 Python 函数 func(applicationContext, argsJson)，
-  默认模块/函数为 feature_notification.on_button，会弹 Toast、记录 last_action，并按 dismiss 取消通知。
+  默认模块/函数为 notification_ui.on_button，会弹 Toast、记录 last_action，并按 dismiss 取消通知。
 - 按钮也支持传入 module/func/args，直接触发任意已部署的 Python 动作函数（与桌面动作图标一致）。
 - 所有公开函数默认返回 JSON 字符串；传 return_json=False / json=False / j=False 返回 dict。
 - 权限不足/通道异常等只返回错误 JSON，不抛异常影响主流程。
@@ -31,7 +31,7 @@ _JCLASS_CACHE = {}
 _LAST_ACTION = {}
 _TOAST_DURATION_MS = None
 _DEFAULT_CHANNEL_PREFIX = "xime_custom_"
-_ACTION_MODULE = "feature_notification"
+_ACTION_MODULE = "notification_ui"
 _ACTION_FUNC = "on_button"
 _IMPORTANCE_FALLBACK = {"MIN": 1, "LOW": 2, "DEFAULT": 3, "HIGH": 4, "MAX": 5}
 _PRIORITY_FALLBACK = {"MIN": -2, "LOW": -1, "DEFAULT": 0, "HIGH": 1, "MAX": 2}
@@ -263,7 +263,7 @@ def notify(
     - buttons：按钮列表，元素可为字符串或 dict：
       {"label": "按钮A", "data": "可选数据", "toast": "可选文案", "dismiss": true}
       或 {"label": "运行", "module": "模块名", "func": "函数名", "args": {...}}
-      默认由 feature_notification.on_button 处理：弹 Toast、记录 last_action、取消通知；
+      默认由 notification_ui.on_button 处理：弹 Toast、记录 last_action、取消通知；
     - channel_id/channel_name：通知通道；默认按 importance 自动建通道；
     - importance：min/low/default/high/max；
     - ongoing/auto_cancel/silent/only_alert_once/big_text/sub_text/tap/timeout_ms/color；

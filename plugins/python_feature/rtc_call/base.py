@@ -2,7 +2,7 @@
 # @pkg 分隔线（组装时整行剔除）
 """局域网实时音视频通话（纯 Python 壳 + 同目录 Java 实时引擎 dex）。
 
-设计边界（沿用 feature_ble.py / feature_midea.py 的约束）：
+设计边界（沿用 ble_ui.py / midea_ui.py 的约束）：
 - **所有实时链路都在 Java 线程里跑**（AudioRecord / AudioTrack / UDP / 编解码），
   Python 只做信令、状态机、界面，不参与每帧数据，不接 Java -> Python 回调；
 - Java 侧只暴露 String / int / Object 参数和 JSON 字符串返回值，Python 轮询

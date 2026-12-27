@@ -1,6 +1,6 @@
 """任务管理：纯 Python 原生页面，展示并操作 task_manager 里的全部任务。
 
-参照 feature_dpm.py / feature_filebrowser.py / feature_midea.py 的约定：
+参照 dpm_ui.py / filebrowser_ui.py / midea_ui.py 的约定：
 - build_view 在 FeedbackActivity.onCreate 的主线程执行，只建 View；
 - task_manager 的查询、运行、暂停、删除全部丢后台线程，结果用 _post 回主线程；
 - 所有 JVM->Python 回调都包 try/except，异常只记日志，绝不穿透杀进程；
@@ -1448,7 +1448,7 @@ def release_page(context=None):
 
 
 def shortcut_open(application_context, args="{}"):
-    """桌面图标目标：后台线程拉起 FeedbackActivity 的 feature_task_ui 页面。
+    """桌面图标目标：后台线程拉起 FeedbackActivity 的 task_ui 页面。
 
     ShortcutActionActivity 调用签名是 func(applicationContext, argsJson)，没有 Activity，
     所以必须自己拼 Intent 并加 FLAG_ACTIVITY_NEW_TASK。
@@ -1466,10 +1466,10 @@ def shortcut_open(application_context, args="{}"):
         from com.kingzcheung.xime.ui.feedback import FeedbackActivity
 
         intent = Intent(application_context, FeedbackActivity)
-        intent.setData(Uri.parse("xime://feature/feature_task_ui"))
+        intent.setData(Uri.parse("xime://feature/task_ui"))
         intent.addFlags(int(Intent.FLAG_ACTIVITY_NEW_TASK)
                         | int(Intent.FLAG_ACTIVITY_MULTIPLE_TASK))
-        intent.putExtra("python_module", "feature_task_ui")
+        intent.putExtra("python_module", "task_ui")
         intent.putExtra("python_module_label", label)
         application_context.startActivity(intent)
         return "opened"

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""把 rtc_call/ 的各模块按序拼回单文件 feature_rtc.py。
+"""把 rtc_call/ 的各模块按序拼回单文件 rtc_ui.py。
 
 rtc_call/ 是**唯一编辑入口**：模块里为「包导入」新增的行都带 ``@pkg`` 标记，
 组装时整行剔除，剩下的就是单文件原文。
@@ -11,7 +11,7 @@ dex.py 由 build_dex.py 生成（内含 Java 引擎的 base64 dex），也参与
 用法
 ====
     python3 rtc_call/generate_single_file.py --check    # 只比对
-    python3 rtc_call/generate_single_file.py -f         # 生成到 ../feature_rtc.py
+    python3 rtc_call/generate_single_file.py -f         # 生成到 ../rtc_ui.py
     python3 rtc_call/generate_single_file.py --stdout   # 拼接到标准输出
 """
 from __future__ import annotations
@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ORIG = HERE.parent / "feature_rtc.py"
+ORIG = HERE.parent / "rtc_ui.py"
 DEFAULT_OUTPUT = ORIG
 MARKER = "@pkg"
 

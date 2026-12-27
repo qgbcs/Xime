@@ -190,7 +190,7 @@ val requested = appContext.getSystemService(ShortcutManager::class.java)
   - `screen_off_manual_ip` → 手动输入 IP
 
 `MideaAlias` 直接指向 `FeedbackActivity`，`FeedbackActivity` 按别名组件名映射到
-`feature_midea`；`TimeToastAlias` 指向 `ShortcutActionActivity`，映射到
+`midea_ui`；`TimeToastAlias` 指向 `ShortcutActionActivity`，映射到
 `feature_shortcut.show_time_action`。
 
 实机验证：

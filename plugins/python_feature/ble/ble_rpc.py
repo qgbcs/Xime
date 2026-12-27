@@ -3,7 +3,7 @@
 
 与 ESP32 侧 ble_rpc.py 共用同一套 unified 底层约定：
 - 128-bit Service/RX/TX UUID（6d713a20-... / 6d713a21-... / 6d713a22-...）
-- 4 字节大端长度分帧（复用 feature_ble）
+- 4 字节大端长度分帧（复用 ble_ui）
 - UTF-8 JSON envelope：
     request  = {"id": 1, "code": "...", "timeout": 8}
     response = {"id": 1, "ok": true, "r": "...", "stdout": "...",
@@ -23,7 +23,7 @@ import threading
 import time
 import traceback
 
-import feature_ble as ble
+import ble_ui as ble
 import rpc_executor
 
 SERVICE_UUID = "6d713a20-2b7e-4f1a-9f0d-6c1f2a3b4c5d"
@@ -76,7 +76,7 @@ class BleRpcServer:
         self.executor = self._pick_executor(executor_mode)
         self._stop.clear()
         if not ble.start_server(SERVICE_UUID, RX_UUID, TX_UUID):
-            raise RuntimeError("feature_ble.start_server failed: %r" % (ble.status(),))
+            raise RuntimeError("ble_ui.start_server failed: %r" % (ble.status(),))
         self.running = True
         self.started_at = time.time()
         self._thread = threading.Thread(target=self._loop, name="ble-rpc-server", daemon=True)

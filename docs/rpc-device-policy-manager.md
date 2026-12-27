@@ -1,8 +1,8 @@
-# RPC：DeviceAdmin / DeviceOwner 设备管理（feature_admin）
+# RPC：DeviceAdmin / DeviceOwner 设备管理（feature_dpm）
 
 本文是 xime 内置 DPM（`android.app.admin.DevicePolicyManager`）能力的完整说明与 **可复制的 RPC 调用代码**。
 
-- Python 模块：`app/src/main/python/feature_admin.py`
+- Python 模块：`plugins/python_feature/feature_dpm.py`
 - Kotlin 桥：`app/src/main/java/com/kingzcheung/xime/util/AdminBridge.kt`
 - 管理组件：`app/src/main/java/com/kingzcheung/xime/admin/XimeAdminReceiver.kt`
 - 策略声明：`app/src/main/res/xml/device_admin.xml`（`<uses-policies>` 故意留空）
@@ -142,8 +142,8 @@ adb shell dpm list-owners
 ### 3.4 逃生口（唯一可靠方式）
 
 ```python
-import feature_admin
-print(feature_admin.clear_owner())   # dpm.clearDeviceOwnerApp(包名)
+import feature_dpm
+print(feature_dpm.clear_owner())   # dpm.clearDeviceOwnerApp(包名)
 ```
 
 **DO 状态下两条铁律：**
@@ -166,7 +166,7 @@ DEVICE_KEY = "<密钥>"
 def run(code):
     return client_mqtt.rpc(code, t=DEVICE_TOPIC, o=3, k=DEVICE_KEY, mb=6)
 
-print(run("import feature_admin; r = feature_admin.status()"))
+print(run("import feature_dpm; r = feature_dpm.status()"))
 ```
 
 ### 4.2 返回约定
@@ -192,14 +192,14 @@ print(run("import feature_admin; r = feature_admin.status()"))
 ## 5. 状态与鉴权
 
 ```python
-import json, feature_admin
+import json, feature_dpm
 
-r = feature_admin.status(j=False)
+r = feature_dpm.status(j=False)
 # {"ok":true,"package":"com.qgb.xime","sdk":27,
 #  "admin_component":"com.qgb.xime/com.kingzcheung.xime.admin.XimeAdminReceiver",
 #  "is_admin":true,"is_device_owner":true,"is_profile_owner":false,"can_manage":true}
 
-r = feature_admin.is_authorized(j=False)
+r = feature_dpm.is_authorized(j=False)
 # {"ok":true,"op":"is_authorized","owner":true,"admin":true}
 ```
 
@@ -211,13 +211,13 @@ r = feature_admin.is_authorized(j=False)
 与 `pm disable-user`（shell/root 专属）不是一回事。
 
 ```python
-import feature_admin
+import feature_dpm
 
-feature_admin.hide("com.tencent.mm")      # setApplicationHidden(true)
-feature_admin.unhide("com.tencent.mm")    # setApplicationHidden(false)
-feature_admin.disable("com.tencent.mm")   # 别名，= hide
-feature_admin.enable("com.tencent.mm")    # 别名，= unhide
-feature_admin.is_hidden("com.tencent.mm") # -> hidden: true/false
+feature_dpm.hide("com.tencent.mm")      # setApplicationHidden(true)
+feature_dpm.unhide("com.tencent.mm")    # setApplicationHidden(false)
+feature_dpm.disable("com.tencent.mm")   # 别名，= hide
+feature_dpm.enable("com.tencent.mm")    # 别名，= unhide
+feature_dpm.is_hidden("com.tencent.mm") # -> hidden: true/false
 ```
 
 返回样例（实测）：
@@ -232,9 +232,9 @@ feature_admin.is_hidden("com.tencent.mm") # -> hidden: true/false
 ### 6.1 挂起（setPackagesSuspended）
 
 ```python
-feature_admin.suspend("com.tencent.mm")     # 挂起：图标变灰，无法启动
-feature_admin.unsuspend("com.tencent.mm")
-feature_admin.is_suspended("com.tencent.mm")
+feature_dpm.suspend("com.tencent.mm")     # 挂起：图标变灰，无法启动
+feature_dpm.unsuspend("com.tencent.mm")
+feature_dpm.is_suspended("com.tencent.mm")
 ```
 
 | 手段 | API | 表现 |
@@ -248,12 +248,12 @@ feature_admin.is_suspended("com.tencent.mm")
 ## 7. 静默授权 / 撤销运行时权限
 
 ```python
-import feature_admin
+import feature_dpm
 
-feature_admin.grant("com.qgb.vomqtt", "android.permission.CAMERA")     # state=1
-feature_admin.deny("com.qgb.vomqtt", "android.permission.CAMERA")      # state=2
-feature_admin.reset_permission("com.qgb.vomqtt", "android.permission.CAMERA")  # state=0（恢复默认）
-feature_admin.permission_state("com.qgb.vomqtt", "android.permission.CAMERA")
+feature_dpm.grant("com.qgb.vomqtt", "android.permission.CAMERA")     # state=1
+feature_dpm.deny("com.qgb.vomqtt", "android.permission.CAMERA")      # state=2
+feature_dpm.reset_permission("com.qgb.vomqtt", "android.permission.CAMERA")  # state=0（恢复默认）
+feature_dpm.permission_state("com.qgb.vomqtt", "android.permission.CAMERA")
 # -> {"ok":true,"op":"permission_state","authorized":true,
 #     "package":"com.qgb.vomqtt","permission":"android.permission.CAMERA","state":1}
 ```
@@ -261,17 +261,17 @@ feature_admin.permission_state("com.qgb.vomqtt", "android.permission.CAMERA")
 常量：
 
 ```python
-feature_admin.PERMISSION_DEFAULT = 0
-feature_admin.PERMISSION_GRANTED = 1
-feature_admin.PERMISSION_DENIED  = 2
+feature_dpm.PERMISSION_DEFAULT = 0
+feature_dpm.PERMISSION_GRANTED = 1
+feature_dpm.PERMISSION_DENIED  = 2
 ```
 
 ### 7.1 全设备权限策略（危险）
 
 ```python
-feature_admin.set_permission_policy(feature_admin.POLICY_AUTO_GRANT)  # 1：所有运行时权限自动授予
-feature_admin.set_permission_policy(feature_admin.POLICY_PROMPT)      # 0：恢复询问
-feature_admin.set_permission_policy(feature_admin.POLICY_AUTO_DENY)   # 2：全部拒绝
+feature_dpm.set_permission_policy(feature_dpm.POLICY_AUTO_GRANT)  # 1：所有运行时权限自动授予
+feature_dpm.set_permission_policy(feature_dpm.POLICY_PROMPT)      # 0：恢复询问
+feature_dpm.set_permission_policy(feature_dpm.POLICY_AUTO_DENY)   # 2：全部拒绝
 ```
 
 > `POLICY_AUTO_GRANT` 会让所有应用（含恶意应用）静默拿到相机/麦克风/定位，用完立刻恢复 `POLICY_PROMPT`。
@@ -281,12 +281,12 @@ feature_admin.set_permission_policy(feature_admin.POLICY_AUTO_DENY)   # 2：全�
 ## 8. 静默安装 / 卸载
 
 ```python
-import feature_admin
+import feature_dpm
 
-feature_admin.install("/data/user/0/com.qgb.xime/files/update.apk", timeout_ms=120000)
+feature_dpm.install("/data/user/0/com.qgb.xime/files/update.apk", timeout_ms=120000)
 # -> {"ok":true,"op":"install","session":123,"status":0,"message":""}
 
-feature_admin.uninstall("com.example.demo", timeout_ms=60000)
+feature_dpm.uninstall("com.example.demo", timeout_ms=60000)
 ```
 
 实现要点（`AdminBridge`）：
@@ -298,9 +298,9 @@ feature_admin.uninstall("com.example.demo", timeout_ms=60000)
 ### 8.1 阻止卸载
 
 ```python
-feature_admin.block_uninstall("com.example.locked", True)
-feature_admin.is_uninstall_blocked("com.example.locked")
-feature_admin.block_uninstall("com.example.locked", False)
+feature_dpm.block_uninstall("com.example.locked", True)
+feature_dpm.is_uninstall_blocked("com.example.locked")
+feature_dpm.block_uninstall("com.example.locked", False)
 ```
 
 > 不要对自己的包名调用，否则会把自己锁住，只能 `clear_owner()` 后才能卸载。
@@ -310,10 +310,10 @@ feature_admin.block_uninstall("com.example.locked", False)
 ## 9. 设备控制
 
 ```python
-feature_admin.lock()          # dpm.lockNow()，需 admin
-feature_admin.reboot()        # dpm.reboot(admin)，需 DO
-feature_admin.wipe("WIPE")    # dpm.wipeData(0)，恢复出厂；confirm 必须字面量 "WIPE"
-feature_admin.wipe()          # 不传 confirm 只返回提示，绝不执行
+feature_dpm.lock()          # dpm.lockNow()，需 admin
+feature_dpm.reboot()        # dpm.reboot(admin)，需 DO
+feature_dpm.wipe("WIPE")    # dpm.wipeData(0)，恢复出厂；confirm 必须字面量 "WIPE"
+feature_dpm.wipe()          # 不传 confirm 只返回提示，绝不执行
 ```
 
 `wipe` 的错误返回：
@@ -327,11 +327,11 @@ feature_admin.wipe()          # 不传 confirm 只返回提示，绝不执行
 ## 10. 系统 UI / 硬件开关
 
 ```python
-feature_admin.set_status_bar_disabled(True)     # 禁用状态栏（DO）
-feature_admin.set_keyguard_disabled(True)       # 禁用锁屏（DO）
-feature_admin.set_camera_disabled(True)         # 禁用相机（admin 即可）
-feature_admin.set_screen_capture_disabled(True)# 禁止截屏/录屏（DO）
-feature_admin.set_content_protection_policy(1)  # 内容保护策略（DO）
+feature_dpm.set_status_bar_disabled(True)     # 禁用状态栏（DO）
+feature_dpm.set_keyguard_disabled(True)       # 禁用锁屏（DO）
+feature_dpm.set_camera_disabled(True)         # 禁用相机（admin 即可）
+feature_dpm.set_screen_capture_disabled(True)# 禁止截屏/录屏（DO）
+feature_dpm.set_content_protection_policy(1)  # 内容保护策略（DO）
 ```
 
 ---
@@ -339,10 +339,10 @@ feature_admin.set_content_protection_policy(1)  # 内容保护策略（DO）
 ## 11. Kiosk 锁定任务模式
 
 ```python
-feature_admin.set_lock_task_packages(["com.qgb.xime"])
-feature_admin.is_lock_task_permitted("com.qgb.xime")   # -> permitted: true
-feature_admin.set_lock_task_features(0)                # bitmask：1=HOME,2=RECENTS,4=NOTIFICATIONS,8=SYSTEM_INFO...
-feature_admin.clear_lock_task_packages()
+feature_dpm.set_lock_task_packages(["com.qgb.xime"])
+feature_dpm.is_lock_task_permitted("com.qgb.xime")   # -> permitted: true
+feature_dpm.set_lock_task_features(0)                # bitmask：1=HOME,2=RECENTS,4=NOTIFICATIONS,8=SYSTEM_INFO...
+feature_dpm.clear_lock_task_packages()
 ```
 
 > 白名单只是授权；真正进入 kiosk 还需前台 Activity 调 `startLockTask()`。
@@ -352,13 +352,13 @@ feature_admin.clear_lock_task_packages()
 ## 12. 用户限制（UserRestriction）
 
 ```python
-feature_admin.set_user_restriction("no_add_user", True)
-feature_admin.set_user_restriction("no_safe_boot", True)
-feature_admin.set_user_restriction("no_factory_reset", True)
-feature_admin.set_user_restriction("no_install_unknown_sources", True)
-feature_admin.set_user_restriction("no_debugging_features", True)
-feature_admin.user_restrictions()          # 只读，返回当前生效集合
-feature_admin.clear_user_restriction("no_factory_reset")
+feature_dpm.set_user_restriction("no_add_user", True)
+feature_dpm.set_user_restriction("no_safe_boot", True)
+feature_dpm.set_user_restriction("no_factory_reset", True)
+feature_dpm.set_user_restriction("no_install_unknown_sources", True)
+feature_dpm.set_user_restriction("no_debugging_features", True)
+feature_dpm.user_restrictions()          # 只读，返回当前生效集合
+feature_dpm.clear_user_restriction("no_factory_reset")
 ```
 
 常用 key（`UserManager.*` 常量字符串）：
@@ -385,10 +385,10 @@ feature_admin.clear_user_restriction("no_factory_reset")
 ## 13. 改 Settings 白名单键
 
 ```python
-feature_admin.set_global("adb_enabled", "1")                 # 打开 USB 调试
-feature_admin.set_global("development_settings_enabled", "1")
-feature_admin.set_global("wifi_on", "1")
-feature_admin.set_secure("install_non_market_apps", "1")
+feature_dpm.set_global("adb_enabled", "1")                 # 打开 USB 调试
+feature_dpm.set_global("development_settings_enabled", "1")
+feature_dpm.set_global("wifi_on", "1")
+feature_dpm.set_secure("install_non_market_apps", "1")
 ```
 
 - 走 `dpm.setGlobalSetting(admin, key, value)` / `dpm.setSecureSetting(admin, key, value)`；
@@ -400,14 +400,14 @@ feature_admin.set_secure("install_non_market_apps", "1")
 ## 14. 密码 / 锁屏策略
 
 ```python
-feature_admin.set_password_quality(0x8000)        # PASSWORD_QUALITY_NUMERIC 等
-feature_admin.set_password_min_length(6)
-feature_admin.set_password_expiration_timeout(0)  # 0=不过期，单位毫秒
-feature_admin.set_max_time_to_lock(30000)         # 30s 自动锁屏
-feature_admin.set_max_failed_passwords_for_wipe(10)
-feature_admin.set_keyguard_disabled_features(0)   # 允许哪些锁屏特性
-feature_admin.set_lock_screen_info("捡到请联系 xxx")
-feature_admin.set_required_password_complexity(2) # 0=NONE 1=LOW 2=MEDIUM 3=HIGH（Android 12+）
+feature_dpm.set_password_quality(0x8000)        # PASSWORD_QUALITY_NUMERIC 等
+feature_dpm.set_password_min_length(6)
+feature_dpm.set_password_expiration_timeout(0)  # 0=不过期，单位毫秒
+feature_dpm.set_max_time_to_lock(30000)         # 30s 自动锁屏
+feature_dpm.set_max_failed_passwords_for_wipe(10)
+feature_dpm.set_keyguard_disabled_features(0)   # 允许哪些锁屏特性
+feature_dpm.set_lock_screen_info("捡到请联系 xxx")
+feature_dpm.set_required_password_complexity(2) # 0=NONE 1=LOW 2=MEDIUM 3=HIGH（Android 12+）
 ```
 
 > `set_password_min_length` / `set_password_quality` 需 admin；`set_required_password_complexity` 需 DO 且 Android 12+。
@@ -417,16 +417,16 @@ feature_admin.set_required_password_complexity(2) # 0=NONE 1=LOW 2=MEDIUM 3=HIGH
 ## 15. 网络 / 备份 / 定位 / 其他
 
 ```python
-feature_admin.set_always_on_vpn("com.example.vpn", lockdown=True)
-feature_admin.clear_always_on_vpn()
+feature_dpm.set_always_on_vpn("com.example.vpn", lockdown=True)
+feature_dpm.clear_always_on_vpn()
 
-feature_admin.set_metered_data_disabled(["com.example.big"], True)
-feature_admin.set_backup_service_enabled(False)
-feature_admin.set_location_enabled(False)
-feature_admin.set_common_criteria_mode(True)
+feature_dpm.set_metered_data_disabled(["com.example.big"], True)
+feature_dpm.set_backup_service_enabled(False)
+feature_dpm.set_location_enabled(False)
+feature_dpm.set_common_criteria_mode(True)
 
-feature_admin.request_bug_report()   # 拉取 bugreport（Android 7+ 需要用户/DO 授权）
-feature_admin.wifi_mac()             # -> mac: 02:00:00:00:00:00（Android 6+ 对普通应用已随机化/隐藏）
+feature_dpm.request_bug_report()   # 拉取 bugreport（Android 7+ 需要用户/DO 授权）
+feature_dpm.wifi_mac()             # -> mac: 02:00:00:00:00:00（Android 6+ 对普通应用已随机化/隐藏）
 ```
 
 ---
@@ -437,17 +437,17 @@ feature_admin.wifi_mac()             # -> mac: 02:00:00:00:00:00（Android 6+ �
 
 ```python
 # 无参
-feature_admin.call("lockNow")
+feature_dpm.call("lockNow")
 
 # 一个 ComponentName 参数：types 里写 component
-feature_admin.call("setStatusBarDisabled", True, types=["bool"])
+feature_dpm.call("setStatusBarDisabled", True, types=["bool"])
 
 # String[] 参数：types 写 strs，Python 侧传逗号分隔字符串
-feature_admin.call("setPackagesSuspended", "com.a,com.b", True, types=["strs", "bool"])
+feature_dpm.call("setPackagesSuspended", "com.a,com.b", True, types=["strs", "bool"])
 
 # 显式类型
-feature_admin.call("setRequiredPasswordComplexity", 2, types=["int"])
-feature_admin.call("setGlobalSetting", "adb_enabled", "1", types=["str", "str"])
+feature_dpm.call("setRequiredPasswordComplexity", 2, types=["int"])
+feature_dpm.call("setGlobalSetting", "adb_enabled", "1", types=["str", "str"])
 ```
 
 `types` 支持：`str` / `int` / `long` / `bool` / `component`（传 `admin()`）/ `null` / `strs`（逗号分隔 → `String[]`）。
@@ -485,7 +485,7 @@ feature_admin.call("setGlobalSetting", "adb_enabled", "1", types=["str", "str"])
 | `Not allowed to set the device owner because there are already some accounts on the device` | 有账号 | 删掉全部账号（见 3.2） |
 | `Not allowed to set the device owner because there are already several users on the device` | 多用户/访客/工作资料/双开/Private Space | `pm list users` 逐个删除，关掉双开，Android 15 关私密空间 |
 | `Not allowed to set the device owner because it is already set` | 已有 DO | 先 `clear_owner()` 或用原 DO 的 `transferOwnership` |
-| `Attempt to remove non-test admin` | `dpm remove-active-admin` 需要 `android:testOnly="true"` | 用 `feature_admin.clear_owner()`，不要给正式包加 `testOnly` |
+| `Attempt to remove non-test admin` | `dpm remove-active-admin` 需要 `android:testOnly="true"` | 用 `feature_dpm.clear_owner()`，不要给正式包加 `testOnly` |
 | `DELETE_FAILED_DEVICE_POLICY_MANAGER` | DO 状态下 adb uninstall | 先 `clear_owner()` |
 | `INSTALL_FAILED_UPDATE_INCOMPATIBLE` | 签名变了（例如改了 SECEXP） | 签名必须冻结；已锁死只能 `clear_owner()` 后卸载 |
 | `SecurityException: Admin ... does not own the device` | 只激活了 admin，没设 DO | 跑 `dpm set-device-owner` |
@@ -504,17 +504,17 @@ DEVICE_TOPIC = "<设备topic>"
 DEVICE_KEY = "<密钥>"
 
 CODE = r'''
-import json, feature_admin
+import json, feature_dpm
 
 out = {}
-out["status"] = feature_admin.status(j=False)
-out["auth"] = feature_admin.is_authorized(j=False)
+out["status"] = feature_dpm.status(j=False)
+out["auth"] = feature_dpm.is_authorized(j=False)
 if out["auth"].get("owner"):
-    out["hide"] = feature_admin.hide("com.tencent.mm", j=False)
-    out["is_hidden"] = feature_admin.is_hidden("com.tencent.mm", j=False)
-    out["unhide"] = feature_admin.unhide("com.tencent.mm", j=False)
-    out["grant"] = feature_admin.grant("com.qgb.vomqtt", "android.permission.CAMERA", j=False)
-    out["reset"] = feature_admin.reset_permission("com.qgb.vomqtt", "android.permission.CAMERA", j=False)
+    out["hide"] = feature_dpm.hide("com.tencent.mm", j=False)
+    out["is_hidden"] = feature_dpm.is_hidden("com.tencent.mm", j=False)
+    out["unhide"] = feature_dpm.unhide("com.tencent.mm", j=False)
+    out["grant"] = feature_dpm.grant("com.qgb.vomqtt", "android.permission.CAMERA", j=False)
+    out["reset"] = feature_dpm.reset_permission("com.qgb.vomqtt", "android.permission.CAMERA", j=False)
 r = json.dumps(out, ensure_ascii=False)
 '''
 

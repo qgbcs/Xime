@@ -9,7 +9,7 @@
 - 握手：T1 getVersion -> C1(openID6, rootKey) -> C2(空) -> C3(pub64||Cipher(advertisData)) -> 业务 C4。
 - 业务：查询帧 0x41 / 控制帧 0x40 / 状态帧 0xC0（含 crc8_854）。
 
-约束沿用 feature_filebrowser.py：
+约束沿用 filebrowser_ui.py：
 - build_view 在主线程执行，只建 View；扫描、握手、收发等耗时操作全部在后台线程；
 - 所有 JVM->Python 回调都包 try/except，异常只记日志，绝不穿透杀进程；
 - 同一种接口的 dynamic_proxy 类全进程只建一次并缓存。

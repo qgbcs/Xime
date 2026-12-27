@@ -13,7 +13,7 @@ def _apply_task_label(context, label="空调"):
     """把最近任务卡片标题固定成页面名（默认“空调”）。
 
     FeedbackActivity.onCreate 先按已固定的桌面图标反查标签，而旧的“制热27℃/制冷26℃”
-    动作图标目标仍是 FeedbackActivity + python_module=feature_midea，也在匹配范围里，
+    动作图标目标仍是 FeedbackActivity + python_module=midea_ui，也在匹配范围里，
     任务卡就被挂成动作名。这里建完页面直接覆盖标题，不必重编 APK。
     """
     try:
@@ -568,23 +568,23 @@ def shortcut_templates():
     return [
         {"key": "midea_off", "label": "空调关机", "icon_text": "关",
          "bg": "#6B7280", "fg": "#FFFFFF",
-         "module": "feature_midea", "func": "run_shortcut_action",
+         "module": "midea_ui", "func": "run_shortcut_action",
          "args": {"action": "off"}},
         {"key": "midea_cool_26", "label": "制冷26℃", "icon_text": "26",
          "bg": "#1A73E8", "fg": "#FFFFFF",
-         "module": "feature_midea", "func": "run_shortcut_action",
+         "module": "midea_ui", "func": "run_shortcut_action",
          "args": {"action": "cool", "temp": 26}},
         {"key": "midea_heat_27", "label": "制热27℃", "icon_text": "27",
          "bg": "#DC2626", "fg": "#FFFFFF",
-         "module": "feature_midea", "func": "run_shortcut_action",
+         "module": "midea_ui", "func": "run_shortcut_action",
          "args": {"action": "heat", "temp": 27}},
         {"key": "midea_cool_24", "label": "制冷24℃", "icon_text": "24",
          "bg": "#1A73E8", "fg": "#FFFFFF",
-         "module": "feature_midea", "func": "run_shortcut_action",
+         "module": "midea_ui", "func": "run_shortcut_action",
          "args": {"action": "cool", "temp": 24}},
         {"key": "midea_heat_20", "label": "制热20℃", "icon_text": "20",
          "bg": "#DC2626", "fg": "#FFFFFF",
-         "module": "feature_midea", "func": "run_shortcut_action",
+         "module": "midea_ui", "func": "run_shortcut_action",
          "args": {"action": "heat", "temp": 20}},
     ]
 
@@ -735,10 +735,10 @@ def shortcut_open(application_context, args="{}"):
 
         host = jclass("com.kingzcheung.xime.ui.feedback.FeedbackActivity")
         intent = Intent(application_context, host)
-        intent.setData(Uri.parse("xime://feature/feature_midea"))
+        intent.setData(Uri.parse("xime://feature/midea_ui"))
         intent.addFlags(int(Intent.FLAG_ACTIVITY_NEW_TASK)
                         | int(Intent.FLAG_ACTIVITY_MULTIPLE_TASK))
-        intent.putExtra("python_module", "feature_midea")
+        intent.putExtra("python_module", "midea_ui")
         intent.putExtra("python_module_label", label)
         application_context.startActivity(intent)
         return "opened"
@@ -761,7 +761,7 @@ def open_midea(wait=8.0):
     page = _ACTIVE.get("page")
     if page is not None:
         return _rpc({"ok": True, "launched": False})
-    if not _launch_host("feature_midea"):
+    if not _launch_host("midea_ui"):
         return _rpc({"ok": False, "error": "launch_failed"})
 
     def waiter():
@@ -775,7 +775,7 @@ def open_midea(wait=8.0):
     return _rpc({"ok": True, "launched": True})
 
 
-def _launch_host(module="feature_midea"):
+def _launch_host(module="midea_ui"):
     """用 Application context 启动 Python 页面宿主，不依赖 Kotlin 侧新增 RPC。"""
     try:
         from android.app import ActivityThread

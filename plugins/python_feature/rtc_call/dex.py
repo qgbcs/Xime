@@ -1,5 +1,5 @@
 # @pkg 模块：实时引擎 dex（由 build_dex.py 生成，勿手改）
-# 单文件组装时本模块按顺序写入，保证 feature_rtc.py 自带可执行引擎。
+# 单文件组装时本模块按顺序写入，保证 rtc_ui.py 自带可执行引擎。
 
 # DEX_B64_BEGIN
 _DEX_B64 = (

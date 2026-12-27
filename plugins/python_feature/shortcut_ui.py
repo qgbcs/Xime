@@ -1,6 +1,6 @@
 """桌面图标管理：纯 Python 原生页面，列出并管理 xime 创建的快捷方式。
 
-参照 feature_task_ui.py / feature_dpm.py / feature_filebrowser.py 的约定：
+参照 task_ui.py / dpm_ui.py / filebrowser_ui.py 的约定：
 - build_view 在 FeedbackActivity.onCreate 的主线程执行，只建 View；
 - ShortcutManager 的查询 / 改名 / 换图标 / 删除全部丢后台线程，结果用 _post 回主线程；
 - 所有 JVM->Python 回调都包 try/except，异常只记日志，绝不穿透杀进程；
@@ -24,6 +24,7 @@
 边缘功能：任何异常只降级为状态条文本或 Toast，不影响 MQTT/HTTP 主流程。
 """
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -635,6 +636,45 @@ def _confirm(context, title, message, on_ok, ok_text="确定"):
         _log("confirm", error)
 
 
+def _dialog_actions(context, title, message, actions):
+    """多选项弹窗：actions = [(按钮文本, 回调)]，最多三个（正面/中性/负面各一个）。
+
+    和 _confirm 同样的做法：按钮的 onClick 自己接管，先关弹窗再执行回调，
+    所以点“复制/删除”不会因为默认 dismiss 行为丢掉操作。回调传 None 只关窗。
+    """
+    try:
+        from android.app import AlertDialog
+        entries = [(str(text), fn) for text, fn in list(actions)[:3]]
+        builder = AlertDialog.Builder(context)
+        builder.setTitle(str(title))
+        builder.setMessage(str(message))
+        slots = (("setPositiveButton", AlertDialog.BUTTON_POSITIVE),
+                 ("setNeutralButton", AlertDialog.BUTTON_NEUTRAL),
+                 ("setNegativeButton", AlertDialog.BUTTON_NEGATIVE))
+        for (setter, _which), (text, _fn) in zip(slots, entries):
+            getattr(builder, setter)(text, None)
+        dialog = builder.create()
+        dialog.show()
+        for index, (_setter, which) in enumerate(slots[:len(entries)]):
+            fn = entries[index][1]
+
+            def fire(_which=which, _fn=fn):
+                try:
+                    dialog.dismiss()
+                except Exception as error:
+                    _log("dialog dismiss", error)
+                if _fn is None:
+                    return
+                try:
+                    _fn()
+                except BaseException as error:
+                    _log("dialog action", error)
+
+            dialog.getButton(which).setOnClickListener(_click_class()(fire))
+    except Exception as error:
+        _log("dialog actions", error)
+
+
 def _dialog_input(context, title, initial, on_ok, hint=""):
     """单行输入框弹窗；内容在确认时回传，空串也会回调。"""
     try:
@@ -1229,6 +1269,296 @@ def _create_shortcut(label, module, func, args, icon_path=None, icon_text=None,
     return payload
 
 
+def _copy_args(row):
+    """取动作图标的参数字典；不是 JSON 对象时返回 None（那种图标没法再衍生一个 id）。"""
+    try:
+        payload = json.loads(str(row.get("args") or "").strip() or "{}")
+    except Exception:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _resource_icon_png(context, resource_path):
+    """把 APK 内置 drawable（如空调矢量图）栅格化成私有 PNG，供复制图标复用。"""
+    try:
+        from android.graphics import Bitmap, Canvas
+        name = str(resource_path or "").split("/")[-1].split(".")[0]
+        if not name:
+            return ""
+        resources = context.getResources()
+        ident = resources.getIdentifier(name, "drawable", str(context.getPackageName()))
+        if ident <= 0:
+            return ""
+        drawable = resources.getDrawable(ident, None)
+        size = 192
+        bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        drawable.setBounds(0, 0, size, size)
+        drawable.draw(Canvas(bitmap))
+        return _save_bitmap_png(context, bitmap, "copy")
+    except Exception as error:
+        _log("resource icon png", error)
+        return ""
+
+
+def _icon_text_of(row):
+    """复制用的图标文字：先看记住的 icon_text，再从标签里抠数字（制热17℃ -> 17）。"""
+    text = str(row.get("icon_text") or "").strip()
+    if text:
+        return text
+    label = str(row.get("label") or "").strip()
+    digits = re.findall(r"\d+", label)
+    if digits:
+        return digits[0]
+    return label[:2]
+
+
+def _icon_palette(row):
+    """复制用的配色：模块自己的 shortcut_templates 里有同款就用它（约定式依赖注入）。
+
+    先按完整参数匹配；没有同温度的模板时退一步只按动作（heat/cool/off）匹配，
+    这样制热17 也能拿到制热该有的红色，而不是回退成默认深灰。
+    """
+    module = str(row.get("module") or "").strip()
+    if not module:
+        return "", ""
+    args = _copy_args(row) or {}
+    action = str(args.get("action") or "")
+    try:
+        provider = getattr(importlib.import_module(module), "shortcut_templates", None)
+        loose = ("", "")
+        for item in (provider() or []):
+            wanted = dict(item.get("args") or {})
+            bg = str(item.get("bg") or "")
+            fg = str(item.get("fg") or "")
+            if all(str(args.get(key)) == str(value) for key, value in wanted.items()):
+                return bg, fg
+            if action and str(wanted.get("action") or "") == action and not loose[0]:
+                loose = (bg, fg)
+        return loose
+    except Exception as error:
+        _log("icon palette", error)
+    return "", ""
+
+
+def _inferred_path_plausible(row, path):
+    """历史兜底猜的文件带数字时，要求数字对得上这个图标（heat27_red.png 不能配给制热17）。"""
+    stem = os.path.splitext(os.path.basename(str(path or "")))[0]
+    numbers = re.findall(r"\d+", stem)
+    if not numbers:
+        return True
+    haystack = "%s %s" % (row.get("label") or "", row.get("args") or "")
+    return all(number in haystack for number in numbers)
+
+
+def _copy_icon_path(context, row):
+    """复制图标时让新图标和原图标长得一样。
+
+    顺序：记住的图标文件 -> 内置矢量 -> 历史兜底猜的文件 -> 按标签重画。历史兜底只按
+    参数模糊匹配，制热17 会命中 heat27_red.png，所以先用数字核对，对不上就重画一张 17。
+    """
+    path = str(row.get("icon_path") or "").strip()
+    if path.startswith("res/drawable/"):
+        return _resource_icon_png(context, path)
+    if str(row.get("icon_kind") or "") == "inferred":
+        if path and os.path.isfile(path) and _inferred_path_plausible(row, path):
+            return path
+        path = ""
+    if path and os.path.isfile(path):
+        return path
+    text = _icon_text_of(row)
+    bg, fg = _icon_palette(row)
+    try:
+        made = _generate_icon_png(context, text, bg or _ICON_BG_DEFAULT, fg or _ICON_FG_DEFAULT)
+        if made:
+            return made
+    except Exception as error:
+        _log("copy icon path", error)
+    return ""
+
+
+def _page_shortcut_id(module):
+    """页面图标的复制 id：同一模块可以有多个，用时间戳错开。"""
+    digest = hashlib.sha256(("%s|%d" % (module, int(time.time() * 1000))).encode("utf-8")).digest()
+    return "xime_page_" + "".join("%02x" % b for b in bytearray(digest[:4]))
+
+
+def _pin_page_shortcut(context, label, module, icon_path=""):
+    """固定一个“打开页面”图标（FeedbackActivity + xime://feature/<module>）。
+
+    RpcUiController.createActionShortcut 只造动作图标，所以页面图标的复制这里自己做；
+    requestPinShortcut 会弹系统确认框，和“新建”图标的行为一致。
+    """
+    from java import jclass
+    from java.util import ArrayList
+
+    manager = _manager(context)
+    if manager is None:
+        return {"ok": False, "error": "ShortcutManager 不可用"}
+    try:
+        if not bool(manager.isRequestPinShortcutSupported()):
+            return {"ok": False, "error": "当前桌面不支持固定图标"}
+    except Exception as error:
+        _log("pin supported", error)
+        return {"ok": False, "error": "%s: %s" % (type(error).__name__, error)}
+    text = str(label or "").strip() or str(module)
+    path = str(icon_path or "").strip()
+    if not path:
+        try:
+            path = _generate_icon_png(context, text[:2])
+        except Exception as error:
+            _log("pin page icon", error)
+            path = ""
+    try:
+        from android.graphics import BitmapFactory
+        from android.graphics.drawable import Icon
+        bitmap = BitmapFactory.decodeFile(path) if path else None
+        if bitmap is None:
+            return {"ok": False, "error": "图标解码失败：%s" % path}
+        sid = _page_shortcut_id(module)
+        target = _build_target_intent(context, {"component": "FeedbackActivity"},
+                                      module, "", "{}", text)
+        builder_cls = jclass("android.content.pm.ShortcutInfo$Builder")
+        builder = builder_cls(context, sid)
+        builder.setShortLabel(text)
+        builder.setLongLabel(text)
+        builder.setIcon(Icon.createWithBitmap(bitmap))
+        builder.setIntent(target)
+        shortcut = builder.build()
+        batch = ArrayList()
+        batch.add(shortcut)
+        try:
+            manager.updateShortcuts(batch)
+        except Exception as error:
+            _log("update page copy", error)
+        requested = bool(manager.requestPinShortcut(shortcut, None))
+    except Exception as error:
+        return {"ok": False, "error": "%s: %s" % (type(error).__name__, error)}
+    _remember_icon(context, sid, path, {"kind": "copy", "text": text})
+    return {"ok": requested, "requested": requested, "id": sid, "label": text,
+            "module": module, "component": "FeedbackActivity", "need_confirm": True}
+
+
+def _duplicate_shortcut(context, row):
+    """复制图标：同标签同目标，另起一个 id 再请求固定到桌面（即“生成第二个”）。
+
+    动作图标的 id 由 module|func|args 派生，所以往 args 里加一个 _copy 序号区分；
+    动作函数只读自己认识的字段，多一个 _copy 不影响执行。页面图标则另起 xime_page_* id。
+    """
+    module = str(row.get("module") or "").strip()
+    label = str(row.get("label") or "").strip() or str(row.get("id") or "")
+    func = str(row.get("func") or "").strip()
+    kind = str(row.get("component") or "")
+    if not module:
+        return {"ok": False, "error": "该图标没有可复制的 Python 模块"}
+    icon_path = _copy_icon_path(context, row)
+    if kind != "ShortcutActionActivity":
+        return _pin_page_shortcut(context, label, module, icon_path)
+    if not func:
+        return {"ok": False, "error": "动作图标缺少函数名，无法复制"}
+    args = _copy_args(row)
+    if args is None:
+        return {"ok": False, "error": "参数不是 JSON 对象，暂不支持复制"}
+    seq = 0
+    try:
+        for item in _read_shortcuts(context):
+            if str(item.get("module") or "") != module or str(item.get("func") or "") != func:
+                continue
+            same = _copy_args(item) or {}
+            try:
+                seq = max(seq, int(same.get("_copy") or 0))
+            except Exception:
+                continue
+    except Exception as error:
+        _log("copy sequence", error)
+    args["_copy"] = seq + 1
+    args_text = json.dumps(args, ensure_ascii=False, separators=(",", ":"))
+    icon_text = str(row.get("icon_text") or "").strip() or label
+    payload = _create_shortcut(label, module, func, args_text, icon_path, icon_text,
+                               {"kind": "copy", "text": icon_text})
+    if isinstance(payload, dict):
+        payload["copy_of"] = str(row.get("id") or "")
+        payload["args"] = args_text
+    return payload
+
+
+# 模块改名（feature_xxx -> xxx_ui）：桌面上已固定的图标与输入法菜单项里存的是旧名字。
+# feature_admin 是 DPM 的后端 RPC 模块，改名为 feature_dpm；原界面 feature_dpm 改名为 dpm_ui。
+_MODULE_ALIASES = {
+    "feature_midea": "midea_ui",
+    "feature_rtc": "rtc_ui",
+    "feature_qrscan": "qrscan_ui",
+    "feature_filebrowser": "filebrowser_ui",
+    "feature_notification": "notification_ui",
+    "feature_task_ui": "task_ui",
+    "feature_dpm": "dpm_ui",
+    "feature_ble": "ble_ui",
+    "feature_admin": "feature_dpm",
+}
+
+
+def _mapped_module(name):
+    """旧模块名换成新名字；不是旧名字的返回空串。"""
+    return _MODULE_ALIASES.get(str(name or "").strip(), "")
+
+
+def _migrate_shortcut_modules(context):
+    """把桌面上旧模块名的图标原地改到新模块：桌面位置、图标都不变。"""
+    migrated, failed = [], []
+    for row in _read_shortcuts(context):
+        old = str(row.get("module") or "").strip()
+        new = _mapped_module(old)
+        if not new:
+            continue
+        sid = str(row.get("id") or "")
+        try:
+            payload = _update_shortcut_target(context, sid, new, row.get("func") or "",
+                                              row.get("args") or "{}", row.get("label") or "")
+        except BaseException as exc:
+            payload = {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
+        if isinstance(payload, dict) and payload.get("ok"):
+            migrated.append({"id": sid, "from": old, "to": new})
+        else:
+            failed.append({"id": sid, "from": old,
+                           "error": (payload or {}).get("error") if isinstance(payload, dict) else payload})
+    return {"ok": not failed, "migrated": migrated, "failed": failed}
+
+
+def _migrate_menu_modules():
+    """把输入法菜单项里存着的旧模块名换成新名字（配置持久化在 RpcUiController）。"""
+    items = _read_menu_items()
+    changed = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        old = str(item.get("module") or "").strip()
+        new = _mapped_module(old)
+        if not new:
+            continue
+        item["module"] = new
+        changed.append({"label": item.get("label"), "from": old, "to": new})
+    if not changed:
+        return {"ok": True, "updated": 0, "items": []}
+    result = _write_menu_items(items)
+    result["updated"] = len(changed)
+    result["items"] = changed
+    return result
+
+
+def _migrate_modules_quietly():
+    """后台跑一次模块名迁移；任何异常只记日志，不影响页面和主流程。"""
+    context = _app_context()
+    if context is None:
+        return
+    for name, fn in (("shortcuts", lambda: _migrate_shortcut_modules(context)),
+                     ("menu", _migrate_menu_modules)):
+        try:
+            payload = fn()
+            if payload.get("ok") is False:
+                _log("migrate %s" % name, payload.get("error"))
+        except BaseException as error:
+            _log("migrate %s" % name, error)
+
+
 # ---------------------------------------------------------------- 新建模板
 
 # 通用动作模板放这里；业务能力（如空调不同温度）由对应模块通过 shortcut_templates() 注入。
@@ -1238,7 +1568,7 @@ _BUILTIN_TEMPLATES = (
     {"key": "screen-off", "label": "关屏", "icon_text": "屏",
      "module": "feature_shortcut", "func": "run_screen_off_action", "args": {}},
 )
-_TEMPLATE_MODULES = ("feature_midea", "feature_shortcut")
+_TEMPLATE_MODULES = ("midea_ui", "feature_shortcut")
 
 
 def _provider_templates():
@@ -1917,7 +2247,14 @@ class _Page:
         if not _can_edit(row):
             _toast(self.context, "系统声明图标不可删除")
             return
-        self._confirm_remove(row)
+        sid = str(row.get("id") or "")
+        _dialog_actions(
+            self.context, "图标操作",
+            "「%s」\nid: %s\n\n复制会生成第二个同样的图标（系统会弹窗确认）。"
+            % (row.get("label") or sid, sid),
+            (("复制图标", lambda: self._duplicate(row)),
+             ("删除", lambda: self._confirm_remove(row)),
+             ("取消", None)))
 
     # ---------------- 二级页（详情）
     def open_detail(self, row):
@@ -2051,7 +2388,7 @@ class _Page:
                 self.edit_label = self._edit_box(editor, "标签", row.get("label"))
                 self.edit_module = self._edit_box(
                     editor, "模块 python_module", row.get("module"),
-                    hint="Python 模块名，例如 feature_midea")
+                    hint="Python 模块名，例如 midea_ui")
                 func_hint = ("签名 func(applicationContext, argsJson) -> str"
                              if _is_action_component(row) else "页面图标可留空")
                 self.edit_func = self._edit_box(
@@ -2252,6 +2589,11 @@ class _Page:
                      lambda: _disable_shortcut(self.context, row.get("id"))),
                  "删除")
 
+    def _duplicate(self, row):
+        """长按菜单的“复制图标”：新 id + 新 intent，请系统固定第二个图标。"""
+        self._run_background("shortcut-duplicate",
+                             lambda: _duplicate_shortcut(self.context, row))
+
     def _confirm_enable(self, row):
         _confirm(self.context, "启用图标",
                  "恢复「%s」到桌面？\n部分桌面需要重新拖入图标才会显示。"
@@ -2403,7 +2745,7 @@ class _Page:
                 box.addView(self._menu_item_card(index, self.menu_items[index]))
             tips = self._section("说明", "字段语义与 MenuBar.parseDynamicMenuItems 一致")
             for line in (
-                "模块 module 非空：点击菜单项打开对应 Python 页面，如 feature_filebrowser。",
+                "模块 module 非空：点击菜单项打开对应 Python 页面，如 filebrowser_ui。",
                 "模块为空时按动作 action 触发内置项：clipboard / quicksend / schema / emoji / settings / customize / reload。",
                 "action 写 python:<模块名> 也可打开页面。",
                 "排序 order 越小越靠前；内置项为 0/10/20…，动态项默认 45。",
@@ -2471,7 +2813,7 @@ class _Page:
         fields = (
             ("标签 label", str(item.get("label") or ""), "输入法菜单显示文字"),
             ("图标 icon", str(item.get("icon") or ""), "单个 emoji 或字符，留空用标签首字"),
-            ("模块 module", str(item.get("module") or ""), "如 feature_filebrowser / shortcut_ui"),
+            ("模块 module", str(item.get("module") or ""), "如 filebrowser_ui / shortcut_ui"),
             ("动作 action", str(item.get("action") or ""),
              "module 为空时生效：clipboard/quicksend/emoji/settings/reload 等"),
             ("排序 order", str(item.get("order", 45)), "越小越靠前；内置 0/10/20…，默认 45"),
@@ -2581,7 +2923,7 @@ class _Page:
             ("图标文字", "", "1-4 个字；留空用名称"),
             ("背景颜色", _ICON_BG_DEFAULT, "如 #1F2937 或 1F2937"),
             ("前景颜色", _ICON_FG_DEFAULT, "如 #FFFFFF 或 FFFFFF"),
-            ("模块", "", "Python 模块名，例如 feature_midea"),
+            ("模块", "", "Python 模块名，例如 midea_ui"),
             ("函数", "", "签名 func(appContext, argsJson)"),
             ("参数", "{}", "JSON，原样传给函数"),
             ("图标 PNG 路径", "", "可选；填了优先用文件，不按颜色生成"),
@@ -2688,6 +3030,9 @@ def build_view(context):
     page = _Page(context)
     _ACTIVE.clear()
     _ACTIVE["page"] = page
+    # 旧模块名（feature_xxx）的桌面图标与菜单项在后台静默迁移，失败只记日志
+    threading.Thread(target=_migrate_modules_quietly, name="shortcut-migrate",
+                     daemon=True).start()
     return page.root
 
 
@@ -2889,7 +3234,7 @@ def enable_shortcut(shortcut_id):
         return _rpc({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)})
 
 
-def create_shortcut_action(label="快捷动作", module="feature_task_ui",
+def create_shortcut_action(label="快捷动作", module="task_ui",
                            func="shortcut_open", args="{}", icon=None, icon_text=None,
                            bg=_ICON_BG_DEFAULT, fg=_ICON_FG_DEFAULT):
     """RPC：新建动作图标；App 不在前台时系统会拒绝固定。
@@ -2902,6 +3247,38 @@ def create_shortcut_action(label="快捷动作", module="feature_task_ui",
                 "text": icon_text if icon else icon_label_text,
                 "bg": bg, "fg": fg}
         return _rpc(_create_shortcut(label, module, func, args, path, icon_text, meta))
+    except BaseException as exc:
+        return _rpc({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)})
+
+
+def duplicate_shortcut(shortcut_id):
+    """RPC：复制一个图标（生成第二个），返回新 id 与固定请求结果。"""
+    try:
+        context = _app_context()
+        info = _find_shortcut(context, shortcut_id)
+        if info is None:
+            return _rpc({"ok": False, "error": "未找到该图标"})
+        row = _apply_icon_meta(context, _info_row(info), _load_icon_meta(context))
+        return _rpc(_duplicate_shortcut(context, row))
+    except BaseException as exc:
+        return _rpc({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)})
+
+
+def migrate_modules():
+    """RPC：把桌面图标与输入法菜单项里的旧模块名（feature_xxx）迁到新名字。"""
+    try:
+        context = _app_context()
+        result = {"ok": True}
+        try:
+            result["shortcuts"] = _migrate_shortcut_modules(context)
+        except BaseException as exc:
+            result["shortcuts"] = {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
+        try:
+            result["menu"] = _migrate_menu_modules()
+        except BaseException as exc:
+            result["menu"] = {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
+        result["ok"] = bool(result["shortcuts"].get("ok") and result["menu"].get("ok"))
+        return _rpc(result)
     except BaseException as exc:
         return _rpc({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)})
 

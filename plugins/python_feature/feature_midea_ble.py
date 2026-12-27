@@ -1,7 +1,7 @@
 """美的 BLE 桥的持久状态：Java 桥 Class 句柄 + 事件轮询线程 + 接收者。
 
-feature_midea 会被 app.reload_module 从 sys.modules 删除后重新 import，模块级
-变量全部重建。早先把 DexClassLoader 载入的 Class 和轮询线程都放在 feature_midea
+midea_ui 会被 app.reload_module 从 sys.modules 删除后重新 import，模块级
+变量全部重建。早先把 DexClassLoader 载入的 Class 和轮询线程都放在 midea_ui
 里，reload 后旧 Class 上的 GATT 连接与扫描回调再没有句柄：Android 端一直占着
 设备，新连接直接 133、扫描被拒，只能手动关开蓝牙系统栈才能恢复。
 

@@ -387,7 +387,7 @@ private fun MenuItemButtonContent(
 /**
  * 解析 RPC 下发的菜单动态项（ime.menu.items#json）。
  * 元素：{label, icon, module, action, order, visible}
- * - module 非空：打开该 Python 模块页面（如 feature_filebrowser）
+ * - module 非空：打开该 Python 模块页面（如 filebrowser_ui）
  * - 否则按 action 触发内置动作（clipboard/quicksend/schema/emoji/settings/customize/reload）
  * - order 越小越靠前，缺省 45（在「问题反馈」之后、方案开关之前）
  */

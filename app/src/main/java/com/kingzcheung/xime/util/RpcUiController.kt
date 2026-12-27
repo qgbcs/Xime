@@ -1291,7 +1291,7 @@ object RpcUiController {
                 .setIntent(actionIntent(appContext, "feature_shortcut", "show_time_action"))
                 .setIcon(Icon.createWithBitmap(buildClockIcon()))
             else -> {
-                val module = "feature_midea"
+                val module = "midea_ui"
                 builder.setExtras(android.os.PersistableBundle().apply {
                     putString(FeedbackActivity.EXTRA_MODULE, module)
                 })
@@ -1311,7 +1311,7 @@ object RpcUiController {
      * 启动时迁移旧版专用 Activity 的 pinned 快捷方式：
      * - ScreenOffActivity -> ShortcutActionActivity + feature_shortcut.run_screen_off_action
      * - ShortcutToastActivity -> ShortcutActionActivity + feature_shortcut.show_time_action
-     * - MideaEntryActivity -> FeedbackActivity + python_module=feature_midea
+     * - MideaEntryActivity -> FeedbackActivity + python_module=midea_ui
      *
      * 旧类已删除，这里按旧 intent.component 精确识别并原地 updateShortcuts，
      * 保留原 id、标签与桌面位置；没有旧快捷方式时零改动。失败只降级。
@@ -1338,7 +1338,7 @@ object RpcUiController {
                 oldMideaEntry -> Intent(appContext, FeedbackActivity::class.java).apply {
                     action = Intent.ACTION_VIEW
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
-                    putExtra(FeedbackActivity.EXTRA_MODULE, "feature_midea")
+                    putExtra(FeedbackActivity.EXTRA_MODULE, "midea_ui")
                 }
                 else -> continue
             }

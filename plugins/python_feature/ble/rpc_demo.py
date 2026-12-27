@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""通过 MQTT RPC 部署/操作 feature_ble。
+"""通过 MQTT RPC 部署/操作 ble_ui。
 
 设备信息（request topic / 私钥）只从命令行传入，本文件不保存任何真实值。
 默认在 multi_mqtt 仓库根目录运行；也可用 --client-dir 指定 client 所在目录。
@@ -31,7 +31,7 @@ import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-REMOTE_MODULE = "/data/user/0/com.qgb.xime/files/site-packages/feature_ble.py"
+REMOTE_MODULE = "/data/user/0/com.qgb.xime/files/site-packages/ble_ui.py"
 
 
 def build_deploy(module_path):
@@ -40,14 +40,14 @@ def build_deploy(module_path):
     return (
         "import base64, importlib, sys\n"
         "try:\n"
-        "    import feature_ble as old\n"
+        "    import ble_ui as old\n"
         "    old.stop()\n"
         "except Exception:\n"
         "    pass\n"
         "open(%r, 'wb').write(base64.b64decode(%r))\n"
-        "sys.modules.pop('feature_ble', None)\n"
+        "sys.modules.pop('ble_ui', None)\n"
         "importlib.invalidate_caches()\n"
-        "import feature_ble as b\n"
+        "import ble_ui as b\n"
         "print('VERSION', b.version())\n"
         "print('STATUS', b.status())\n"
     ) % (REMOTE_MODULE, payload)
@@ -58,7 +58,7 @@ def build_code(args):
         return build_deploy(args.module)
     if args.action == "server":
         return (
-            "import time, feature_ble as b\n"
+            "import time, ble_ui as b\n"
             "print('START', b.start_server())\n"
             "time.sleep(1.5)\n"
             "print('STATUS', b.status())\n"
@@ -66,7 +66,7 @@ def build_code(args):
         )
     if args.action == "client":
         return (
-            "import time, feature_ble as b\n"
+            "import time, ble_ui as b\n"
             "print('START', b.start_client(%d))\n"
             "time.sleep(4)\n"
             "print('STATUS', b.status())\n"
@@ -74,38 +74,38 @@ def build_code(args):
         )
     if args.action == "send":
         return (
-            "import feature_ble as b\n"
+            "import ble_ui as b\n"
             "print('SEND', b.send(%r))\n" % args.text
         )
     if args.action == "send_hex":
         return (
-            "import feature_ble as b\n"
+            "import ble_ui as b\n"
             "print('SEND', b.send_bytes(bytes.fromhex(%r)))\n" % args.hex
         )
     if args.action == "recv":
         return (
-            "import feature_ble as b\n"
+            "import ble_ui as b\n"
             "print('RECV', b.recv_text(%r))\n" % args.timeout
         )
     if args.action == "status":
         return (
-            "import feature_ble as b\n"
+            "import ble_ui as b\n"
             "print('STATUS', b.status())\n"
             "print('EVENTS', b.poll())\n"
         )
     if args.action == "caps":
         return (
-            "import feature_ble as b\n"
+            "import ble_ui as b\n"
             "print('CAPS', b.caps())\n"
         )
     if args.action == "page":
         return (
             "import time\n"
-            "import feature_ble as b\n"
+            "import ble_ui as b\n"
             "from java import jclass\n"
             "ctx = b._app()\n"
             "jclass('com.kingzcheung.xime.ui.feedback.FeedbackActivity')"
-            ".Companion.start(ctx, 'feature_ble')\n"
+            ".Companion.start(ctx, 'ble_ui')\n"
             "time.sleep(2.0)\n"
             "page = b._UI.get('page')\n"
             "print('PAGE', page is not None, 'closed=', None if page is None else page.closed)\n"
@@ -114,7 +114,7 @@ def build_code(args):
         )
     if args.action == "logs":
         return (
-            "import feature_ble as b\n"
+            "import ble_ui as b\n"
             "page = b._UI.get('page')\n"
             "if page is None:\n"
             "    print('PAGE', None)\n"
@@ -125,12 +125,12 @@ def build_code(args):
         )
     if args.action == "host":
         return (
-            "import feature_ble as b\n"
+            "import ble_ui as b\n"
             "print('HOST', b._host_conns())\n"
         )
     if args.action == "stop":
         return (
-            "import feature_ble as b\n"
+            "import ble_ui as b\n"
             "try:\n"
             "    b.stop()\n"
             "except Exception:\n"
@@ -144,48 +144,48 @@ def build_code(args):
             "print('MENU', jclass('com.kingzcheung.xime.util.RpcUiController').uiSet(\n"
             "    'ime.menu.items', 'json',\n"
             "    json.dumps([{'label': '蓝牙收发', 'icon': '',\n"
-            "                 'module': 'feature_ble', 'order': -1}],\n"
+            "                 'module': 'ble_ui', 'order': -1}],\n"
             "               ensure_ascii=False)))\n"
         )
     # ---- 界面功能的 RPC 等价入口（与页面按钮一一对应）
     if args.action == "ui-open":
         return (
-            "import feature_ble as b\n"
+            "import ble_ui as b\n"
             "print('UI', b.ui_open())\n"
         )
     if args.action == "ui-close":
         return (
-            "import feature_ble as b\n"
+            "import ble_ui as b\n"
             "print('UI', b.ui_close())\n"
         )
     if args.action == "ui-state":
         return (
-            "import feature_ble as b\n"
+            "import ble_ui as b\n"
             "print('UI', b.ui_state())\n"
         )
     if args.action == "ui-role":
         return (
-            "import feature_ble as b\n"
+            "import ble_ui as b\n"
             "print('UI', b.ui_role(%r))\n" % args.role
         )
     if args.action == "ui-send":
         return (
-            "import feature_ble as b\n"
+            "import ble_ui as b\n"
             "print('UI', b.ui_send_text(%r))\n" % args.text
         )
     if args.action == "ui-hex":
         return (
-            "import feature_ble as b\n"
+            "import ble_ui as b\n"
             "print('UI', b.ui_send_hex(%r))\n" % args.hex
         )
     if args.action == "ui-bulk":
         return (
-            "import feature_ble as b\n"
+            "import ble_ui as b\n"
             "print('UI', b.ui_send_bulk(%d))\n" % args.size
         )
     if args.action == "ui-clear":
         return (
-            "import feature_ble as b\n"
+            "import ble_ui as b\n"
             "print('UI', b.ui_clear_logs())\n"
         )
     raise SystemExit("未知 action: %s" % args.action)
@@ -213,7 +213,7 @@ def main():
     parser.add_argument("--key", required=True, help="客户端私钥或数字表达式")
     parser.add_argument("--client-dir", default=os.getcwd(),
                         help="multi_mqtt 仓库目录（含 client/）")
-    parser.add_argument("--module", default=os.path.join(HERE, "feature_ble.py"))
+    parser.add_argument("--module", default=os.path.join(HERE, "ble_ui.py"))
     parser.add_argument("--scan-ms", type=int, default=15000)
     parser.add_argument("--text", default="hello")
     parser.add_argument("--hex", default="00ff")

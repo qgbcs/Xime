@@ -10,7 +10,7 @@
 - 其他品牌/原生 Android 手机没有同样的顶部提示，本次需要确认：
   1. 这是怎么实现的；
   2. 普通 app 有没有权限；
-  3. `plugins/python_feature/feature_notification.py` 能否创建「这种胶囊 + 任意按钮」；
+  3. `plugins/python_feature/notification_ui.py` 能否创建「这种胶囊 + 任意按钮」；
   4. 胶囊内部是否只能放按钮，能否放其他控件。
 
 ## 2. 调查方法
@@ -141,22 +141,22 @@
 | 状态栏顶部胶囊本身 | 不能放任何按钮或其他控件；只显示图标 + 短状态文案（如手电筒图标 + 已开启/已关闭），点击/长按展开卡片 |
 | 展开后的流体云卡片（官方 Seedling/UPK） | 不是只能放按钮；按模板/UPK 可放文本、图标/图片、进度条、强调信息、按钮、开关、点击区域等，但受 OPPO 模板与白名单约束 |
 | 手电筒内置卡片（含 4.2 的 extras 触发方式） | 固定 UI：图标 + 已开启/已关闭 + 关闭/开启开关；无法自定义按钮或控件 |
-| 普通 Android 通知（`feature_notification.py`） | 仅标准通知控件；本模块只暴露最多 3 个 `addAction` 按钮（文字+图标+点击动作），不能放输入框/滑块等其他控件，也不会变成流体云胶囊 |
+| 普通 Android 通知（`notification_ui.py`） | 仅标准通知控件；本模块只暴露最多 3 个 `addAction` 按钮（文字+图标+点击动作），不能放输入框/滑块等其他控件，也不会变成流体云胶囊 |
 
-## 6. feature_notification.py 能力评估
+## 6. notification_ui.py 能力评估
 
 - 远程 pty 仓库为浅克隆/grafted，历史只有 `ca43e0d feat(notification): 新增 RPC 自定义通知与按钮，支持长期驻留及 Toast 时长配置` 一个可见提交。
-- 提交说明的设计目标：**不改动 APK Kotlin 代码、不重新编译 APK**，在 `plugins/python_feature/feature_notification.py` 用纯 Python 热更新，基于 `NotificationCompat.Builder` + `NotificationChannel` 发通知，按钮/内容点击通过 `PendingIntent.getActivity` 指向 `ShortcutActionActivity` 回到 Python；`persistent` 强制 ongoing/autoCancel=false，按钮默认不 dismiss；Toast 仅支持短/长两档。
+- 提交说明的设计目标：**不改动 APK Kotlin 代码、不重新编译 APK**，在 `plugins/python_feature/notification_ui.py` 用纯 Python 热更新，基于 `NotificationCompat.Builder` + `NotificationChannel` 发通知，按钮/内容点击通过 `PendingIntent.getActivity` 指向 `ShortcutActionActivity` 回到 Python；`persistent` 强制 ongoing/autoCancel=false，按钮默认不 dismiss；Toast 仅支持短/长两档。
 - 代码能力：
   - `notify(title, text, id, buttons, importance, persistent, ongoing, auto_cancel, toast_duration_ms, silent, only_alert_once, big_text, sub_text, timeout_ms, tap, small_icon, color)`；
-  - `buttons` 最多取 3 个，转为 `builder.addAction(icon_res, label, pending)`（[feature_notification.py](../../plugins/python_feature/feature_notification.py) 第 180-232、380-385 行）；
+  - `buttons` 最多取 3 个，转为 `builder.addAction(icon_res, label, pending)`（[notification_ui.py](../../plugins/python_feature/notification_ui.py) 第 180-232、380-385 行）；
   - 支持默认按钮处理器 `on_button`（记录 last_action、Toast、按 dismiss 取消通知）和自定义 `module/func/args` 动作；
   - **没有** `RemoteViews` / `setCustomContentView`、没有 Seedling/流体云 API、没有写入 `seedling_event` 等系统 extras。
 - 实测（2026-12-24）：在手机执行用户示例代码（`id=4250`、`persistent=True`、按钮「按钮A」「关闭」）：
   - 返回 `ok=true`、`buttons=["按钮A","关闭"]`、`ongoing=true`、`auto_cancel=false`、`channel_id="xime_custom_high"`；
   - `dumpsys notification`：`pkg=com.qgb.xime id=4250 channel=xime_custom_high ... contentView=null flags=ONGOING_EVENT actions=2`，无 `seedling_event`；
   - 结论：生成的是普通高优先级常驻通知，**不是流体云顶部胶囊**；测试后已取消通知 4250。
-- 如需让 `feature_notification.py` 支持更多能力：
+- 如需让 `notification_ui.py` 支持更多能力：
   - 普通通知内放进度条/图片/自定义布局：需在 Python/Kotlin 侧增加对应 NotificationCompat style 或 `RemoteViews`（仍然只是普通通知，不是胶囊，且自定义布局通常需要布局资源）；
   - 想显示官方流体云胶囊/任意卡片：只能走 OPPO 开放平台 Seedling 接入 + 白名单（或后续系统升级到支持 Android 16 Live Updates API 的版本，按原生规范发 promoted ongoing 通知，外观仍由系统决定）；
   - 仅伪造 `seedling_event=flashlightEvent` 只能触发固定的手电筒卡片，无法实现「胶囊 + 任意按钮」。

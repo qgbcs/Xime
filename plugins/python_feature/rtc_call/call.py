@@ -695,7 +695,7 @@ def _connect_by_topic(topic, media="video", cam=0, dual=False):
             return {"ok": False, "error": "当前正在通话"}
     _clear_steps()
     _step("开始连接", True, topic)
-    result = shared_rpc(topic, "import feature_rtc as m\nprint(m.host_info())", timeout=10.0)
+    result = shared_rpc(topic, "import rtc_ui as m\nprint(m.host_info())", timeout=10.0)
     info, error = _endpoint_of(result)
     if info is None:
         _step("查询对端端点", False, error)

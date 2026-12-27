@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""编译 BlePeerBridge.java 并把 classes.dex 以 base64 写回 feature_ble.py。
+"""编译 BlePeerBridge.java 并把 classes.dex 以 base64 写回 ble_ui.py。
 
 依赖（都可用同名环境变量或参数传入）：
     ECJ_JAR       Eclipse 编译器（ecj.jar）
@@ -22,7 +22,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 JAVA_SRC = os.path.join(ROOT, "java")
-PY_TARGET = os.path.join(ROOT, "feature_ble.py")
+PY_TARGET = os.path.join(ROOT, "ble_ui.py")
 
 
 def run(cmd):
@@ -83,7 +83,7 @@ def main():
                          "# DEX_B64_BEGIN\n_DEX_B64 = (\n" + block + ")\n# DEX_B64_END",
                          src, flags=re.S)
     if count != 1:
-        sys.exit("feature_ble.py 里 DEX_B64 标记不唯一")
+        sys.exit("ble_ui.py 里 DEX_B64 标记不唯一")
     with open(PY_TARGET, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(new)
     print("dex %d bytes, base64 %d chars -> %s" % (len(dex), len(b64), PY_TARGET))
