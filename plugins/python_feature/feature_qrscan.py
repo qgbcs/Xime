@@ -698,6 +698,8 @@ class _Page(object):
         self.result_shown = False
         self.last_stats = {}
         self.frames_seen = 0
+        self.born = time.time()          # 本页创建时间：等预览面只认它，不认全局帧数
+        self.preview_mounted = False     # 引擎是不是真的挂上了预览面
         self.fps_ts = 0.0
         self.fps = 0.0
         self.lines = []
@@ -1513,12 +1515,29 @@ class _Page(object):
                         surface = self.surface.getHolder().getSurface()
                         ready = bool(surface is not None and surface.isValid())
                     except Exception:
+                        surface = None
                         ready = False
-                    if ready or self.frames_seen > 40:
+                    # 只能用“本页创建后过了多久”当宽限期：frames_seen 读的是引擎静态
+                    # 计数，上一场会话的帧数会让新页面在第一拍就误判成“早就就绪”，
+                    # 于是拿着还不合法的 Surface 去 start，引擎这次会话就没有预览
+                    # 目标，画面永远是黑的（帧还在跑，只是不进 SurfaceView）。
+                    if ready or (time.time() - self.born) > 2.5:
                         self.started = True
-                        _log_event("界面就绪，启动引擎")
+                        self.preview_mounted = ready
+                        _log_event("界面就绪，启动引擎" if ready
+                                   else "预览面未就绪，先无预览启动")
                         start_scan(self.req_w, self.req_h,
                                    surface if ready else None)
+                elif not self.preview_mounted:
+                    # 晚到的预览面：补挂一次，引擎会带预览重建会话
+                    try:
+                        late = self.surface.getHolder().getSurface()
+                        if late is not None and late.isValid():
+                            _call("attachPreview", late)
+                            self.preview_mounted = True
+                            _log_event("预览面晚到，已补挂")
+                    except Exception as error:
+                        _log("attach_preview", error)
                 stats = _loads(_call("stats"))
                 events = _loads(_call("poll", _jint(self.seq)))
                 self.seq = int(events.get("seq") or self.seq)
