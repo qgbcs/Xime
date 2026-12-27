@@ -265,6 +265,11 @@ def collect_items(project: Path):
                 candidate = version_dir / sub
                 if candidate.exists():
                     items.append(str(candidate.relative_to(home)))
+        modules_dir = gradle_caches / "modules-2"
+        if modules_dir.is_dir():
+            # 依赖缓存（files-2.1 的 jar + metadata-* 描述符）：不收它，新机器就要
+            # 重下 1GB 依赖并逐个 module 联网探测，实测能把依赖解析拖到 13 分钟
+            items.append(str(modules_dir.relative_to(home)))
     if (project / OVERRIDE_DIR).is_dir():
         items.append(f"{name}/{OVERRIDE_DIR}")
     return [item for item in items if (home / item).exists()]
@@ -285,6 +290,8 @@ def collect_excludes(project: Path):
         f"{name}/app/.cxx/*/*/*/boost-*.tar.xz",
         # transforms 的进程锁与内部 GC 状态由目标机器自行重建
         ".gradle/caches/*/transforms/.internal",
+        # 依赖缓存的进程锁同理
+        ".gradle/caches/modules-2/*.lock",
     ]
 
 
@@ -594,6 +601,10 @@ def command_push(args):
 
         log("[2/4] 生成缓存清单...")
         native = native_fingerprint(project)
+        if not list((project / "app" / ".cxx").glob("**/.ninja_log")):
+            # 没有 .ninja_log，ninja 会认为每条命令都没跑过，对端会把原生全量重编；
+            # 缓存看着正常但实际白存，必须显式告警
+            log("警告: app/.cxx 下没有 .ninja_log，这份缓存的原生产物不会被复用")
         manifest = {
             "version": 2,
             "format": "chunked",
