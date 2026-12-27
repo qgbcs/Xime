@@ -1,0 +1,5 @@
+# 构建产物与本地工具链（体积大、可从 rtc_tools 分支重新拉取，不入库）
+__pycache__/
+build/
+*.dex
+qr_tools/*.jar
