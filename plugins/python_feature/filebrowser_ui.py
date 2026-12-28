@@ -24,6 +24,10 @@ _SEARCH_VISIT = 30000      # 搜索最多访问的目录项，避免卡死
 _PAGE_BG = "#F7F8FA"
 _BAR_BG = "#FFFFFF"
 _INK = "#1F2937"
+
+# 临时验证开关：在顶栏标出 adb 点不到的高度（0 表示直接取状态栏 inset）
+_DBG_MARK_UNTOUCHABLE = True
+_DBG_CUTOFF = 0
 _MUTED = "#6B7280"
 _ACCENT = "#1A73E8"
 _LINE = "#ECEFF3"
@@ -138,6 +142,12 @@ def _status_bar(context):
     except Exception:
         pass
     return _dp(context, 24)
+
+
+def _signed(value):
+    """Java int 是 32 位有符号：0xFF00E676 / 0x80000000 这类要先转负数，否则 OverflowError。"""
+    value = int(value) & 0xFFFFFFFF
+    return value - 0x100000000 if value > 0x7FFFFFFF else value
 
 
 def _color(value):
@@ -497,6 +507,44 @@ def _save_bookmarks(context, bookmarks):
         _log("save bookmarks", error)
 
 
+# 记住的打开方式：后缀 -> {package, activity}
+_OPEN_WITH_FILE = "filebrowser_open_with.json"
+
+
+def _open_with_path(context):
+    try:
+        return os.path.join(str(context.getFilesDir().getAbsolutePath()), _OPEN_WITH_FILE)
+    except Exception:
+        return None
+
+
+def _load_open_with(context):
+    path = _open_with_path(context)
+    if path and os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if isinstance(data, dict):
+                return {str(key).lower(): value for key, value in data.items()
+                        if isinstance(value, dict)}
+        except Exception as error:
+            _log("load open with", error)
+    return {}
+
+
+def _save_open_with(context, mapping):
+    path = _open_with_path(context)
+    if not path:
+        return
+    temp = path + ".tmp"
+    try:
+        with open(temp, "w", encoding="utf-8") as handle:
+            json.dump(mapping, handle, ensure_ascii=False, indent=2)
+        os.replace(temp, path)
+    except Exception as error:
+        _log("save open with", error)
+
+
 def _install_back_handler(context, page):
     """把返回键挂到内容根视图：根视图持有焦点，按键先经过它，Kotlin 宿主无需改动。"""
     try:
@@ -585,7 +633,7 @@ def _apply_fullscreen(context):
             # 0x04000000 是 FLAG_TRANSLUCENT_STATUS：系统会在状态栏后面糊一层灰蒙层，
             # 看着就是"没顶住全屏"。真正要的是 0x80000000 FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS。
             window.clearFlags(0x04000000)
-            window.addFlags(0x80000000)
+            window.addFlags(_signed(0x80000000))  # 超过 int32，必须传负数
             window.setStatusBarColor(0x00000000)
             # 关掉系统给状态栏加的黑色对比度蒙层，否则顶部一条灰带，看着像没顶住全屏
             window.setStatusBarContrastEnforced(False)
@@ -1091,28 +1139,43 @@ class _Page:
         root.setLayoutParams(ViewGroup.LayoutParams(match, match))
         self.root = root
 
-        # 顶部标题栏
+        # 顶部标题栏：上排是状态栏区域（标题常显），下排是操作按钮，按钮紧贴状态栏下沿
         bar = LinearLayout(context)
-        bar.setOrientation(LinearLayout.HORIZONTAL)
-        bar.setGravity(Gravity.CENTER_VERTICAL)
+        bar.setOrientation(LinearLayout.VERTICAL)
         bar.setBackgroundColor(_color(_BAR_BG))
-        bar.setPadding(_dp(context, 8), 0, _dp(context, 6), 0)
-        root.addView(bar, LinearLayout.LayoutParams(match, _dp(context, 48)))
+        inset0 = _status_bar(context)
+        root.addView(bar, LinearLayout.LayoutParams(match, inset0 + _dp(context, 34)))
         self.bar = bar
 
-        self.back = self._icon_button("←", 20)
-        self.back.setOnClickListener(_click_class()(self.go_back))
-        bar.addView(self.back, LinearLayout.LayoutParams(_dp(context, 34), _dp(context, 34)))
+        # 状态栏区域：标题"内部存储 · N 项"常显，有没有路径编辑框都不变
+        self.title_row = LinearLayout(context)
+        self.title_row.setOrientation(LinearLayout.HORIZONTAL)
+        self.title_row.setGravity(Gravity.CENTER)
+        # 左右留出系统状态栏时钟/信号电池的位置，标题落在中间空档里居中，不被图标压住
+        # 右侧再多留 40px：让标题整体再左移 20px（居中下右边界加 40 = 中心左移 20）
+        self.title_row.setPadding(_dp(context, 48), 0, _dp(context, 140) + 40, 0)
+        bar.addView(self.title_row, LinearLayout.LayoutParams(match, inset0))
 
         self.title = TextView(context)
-        self.title.setTextSize(15)
+        self.title.setTextSize(13)
         self.title.setTextColor(_color(_INK))
         self.title.setSingleLine(True)
         self.title.setEllipsize(_ellipsize_middle())
-        self.title.setPadding(_dp(context, 10), 0, 0, 0)
-        bar.addView(self.title, LinearLayout.LayoutParams(0, wrap, 1.0))
+        self.title.setGravity(Gravity.CENTER)
+        self.title_row.addView(self.title, LinearLayout.LayoutParams(wrap, wrap))
 
-        # 长按底部状态栏：标题位置换成可编辑的完整路径（可复制、可粘贴、回车跳转）
+        # 操作行：返回 + 路径框(编辑时) + 收藏/主页/搜索/排序，紧贴状态栏下沿（不留缝）
+        self.action_row = LinearLayout(context)
+        self.action_row.setOrientation(LinearLayout.HORIZONTAL)
+        self.action_row.setGravity(Gravity.CENTER_VERTICAL)
+        self.action_row.setPadding(_dp(context, 8), 0, _dp(context, 6), 0)
+        bar.addView(self.action_row, LinearLayout.LayoutParams(match, _dp(context, 34)))
+
+        self.back = self._icon_button("←", 20)
+        self.back.setOnClickListener(_click_class()(self.go_back))
+        self.action_row.addView(self.back, LinearLayout.LayoutParams(_dp(context, 34), _dp(context, 34)))
+
+        # 长按底部状态栏：操作行里插入可编辑的完整路径（可复制、可粘贴、回车跳转）
         self.path_edit = EditText(context)
         self.path_edit.setTextSize(13)
         self.path_edit.setTextColor(_color(_INK))
@@ -1123,26 +1186,32 @@ class _Page:
         self.path_edit.setOnFocusChangeListener(_focus_class()(self._on_path_edit_focus))
         # 多选态下路径框只是展示，用户明确点它才进入编辑（弹键盘）
         self.path_edit.setOnClickListener(_click_class()(self._focus_path_edit))
-        bar.addView(self.path_edit, LinearLayout.LayoutParams(0, wrap, 1.0))
+        self.action_row.addView(self.path_edit, LinearLayout.LayoutParams(0, wrap, 1.0))
         self._path_editing = False
+        self._open_with_cache = None    # 后缀 -> 记住的打开方式（懒加载）
+        self._open_dialog = None
+
+        # 弹性占位：不编辑时把按钮顶到右侧；编辑时让位给路径框
+        self.bar_spacer = View(context)
+        self.action_row.addView(self.bar_spacer, LinearLayout.LayoutParams(0, 1, 1.0))
 
         self.bookmark_btn = self._icon_button("★", 17)
         self.bookmark_btn.setOnClickListener(_click_class()(self.bookmarks_dialog))
         self.bookmark_btn.setOnLongClickListener(_long_click_class()(self._add_current_bookmark_click))
-        bar.addView(self.bookmark_btn, LinearLayout.LayoutParams(_dp(context, 34), _dp(context, 34)))
+        self.action_row.addView(self.bookmark_btn, LinearLayout.LayoutParams(_dp(context, 34), _dp(context, 34)))
 
         self.home = self._icon_button("⌂", 18)
         self.home.setOnClickListener(_click_class()(
             lambda: self.navigate(_ROOT if os.path.isdir(_ROOT) else "/")))
-        bar.addView(self.home, LinearLayout.LayoutParams(_dp(context, 34), _dp(context, 34)))
+        self.action_row.addView(self.home, LinearLayout.LayoutParams(_dp(context, 34), _dp(context, 34)))
 
         self.search_btn = self._icon_button("⌕", 19)
         self.search_btn.setOnClickListener(_click_class()(self.enter_search))
-        bar.addView(self.search_btn, LinearLayout.LayoutParams(_dp(context, 34), _dp(context, 34)))
+        self.action_row.addView(self.search_btn, LinearLayout.LayoutParams(_dp(context, 34), _dp(context, 34)))
 
         self.sort_btn = self._icon_button("⇅", 17)
         self.sort_btn.setOnClickListener(_click_class()(self.sort_dialog))
-        bar.addView(self.sort_btn, LinearLayout.LayoutParams(_dp(context, 34), _dp(context, 34)))
+        self.action_row.addView(self.sort_btn, LinearLayout.LayoutParams(_dp(context, 34), _dp(context, 34)))
 
         # 面包屑
         self.crumb_scroll = HorizontalScrollView(context)
@@ -1155,7 +1224,7 @@ class _Page:
         # 显式白底：crumbs 可点击后不会沿用主题按压高亮，退出编辑时不留灰条
         self.crumbs.setBackgroundColor(_color(_BAR_BG))
         self.crumb_scroll.addView(self.crumbs, ViewGroup.LayoutParams(wrap, match))
-        root.addView(self.crumb_scroll, LinearLayout.LayoutParams(match, _dp(context, 28)))
+        root.addView(self.crumb_scroll, LinearLayout.LayoutParams(match, _dp(context, 24)))
         # 像 Windows 资源管理器：点蓝色分段跳转，点这一行空白处变成可编辑路径框。
         # 面包屑容器最小宽度撑满屏宽，空白处才落在可点击的 crumbs 上（ScrollView 自己不吃 click）。
         try:
@@ -1258,13 +1327,17 @@ class _Page:
         self.sel_count.setTextColor(_color(_ACCENT))
         self.select_box.addView(self.sel_count, LinearLayout.LayoutParams(0, match, 1.15))
 
-        for label, handler in (("全选", self.select_all), ("反选", self.invert_selection),
-                               ("复制", self.do_copy), ("移动", self.do_move),
-                               ("删除", self.do_delete), ("改名", self.do_rename),
-                               ("分享", self.do_share), ("取消", self.clear_selection)):
+        for label, handler, weight in (("全选", self.select_all, 1.0),
+                                       ("反选", self.invert_selection, 1.0),
+                                       ("复制", self.do_copy, 1.0), ("移动", self.do_move, 1.0),
+                                       ("删除", self.do_delete, 1.0), ("改名", self.do_rename, 1.0),
+                                       ("分享", self.do_share, 1.0),
+                                       # 单个文件：重新选打开方式（可改掉已记住的）
+                                       ("打开方式", self.open_with_selected, 1.45),
+                                       ("取消", self.clear_selection, 1.0)):
             button = self._bar_button(label)
             button.setOnClickListener(_click_class()(handler))
-            self.select_box.addView(button, LinearLayout.LayoutParams(0, match, 1.0))
+            self.select_box.addView(button, LinearLayout.LayoutParams(0, match, weight))
 
         # 长按底部（含各按钮）→ 顶部换成可编辑的完整路径；点面包屑空白处同样是编辑（见上）
         for holder in (self.status, self.crumb_scroll, bottom, self.normal_box, self.select_box):
@@ -1276,17 +1349,41 @@ class _Page:
     # ---------------- 顶栏让位 / 路径编辑
 
     def apply_status_inset(self):
-        """顶住全屏后，顶栏背景铺到最上沿，内容（按钮）下移一个状态栏高度 + 一点余量。"""
+        """顶住全屏后，顶栏背景铺到最上沿：状态栏那一段放常显标题，操作按钮紧贴其下沿。"""
         try:
             context = self.context
             inset = _status_bar(context)
-            gap = _dp(context, 6)  # 按钮再往下一点，但整栏仍旧紧凑
-            self.bar.setPadding(_dp(context, 8), inset + gap, _dp(context, 6), 0)
+            row = self.title_row.getLayoutParams()
+            row.height = inset
+            self.title_row.setLayoutParams(row)
             params = self.bar.getLayoutParams()
-            params.height = _dp(context, 48) + inset + gap
+            params.height = inset + _dp(context, 34)
             self.bar.setLayoutParams(params)
+            if _DBG_MARK_UNTOUCHABLE:
+                self._mark_untouchable(_DBG_CUTOFF if _DBG_CUTOFF > 0 else inset)
         except Exception as error:
             _log("apply status inset", error)
+
+    def _mark_untouchable(self, cutoff):
+        """临时验证：把 adb 点不到的那一段用淡蓝标出来，边界用 1px 细线卡准。"""
+        try:
+            from android.graphics.drawable import ColorDrawable
+
+            decor = self.context.getWindow().getDecorView()
+            overlay = decor.getOverlay()
+            width = int(decor.getWidth())
+            if width <= 0:
+                width = int(self.root.getWidth())
+            band = ColorDrawable(_signed(0x1A5B8DEF))   # 淡蓝 10%：adb 点不到
+            band.setBounds(0, 0, width, cutoff)
+            edge = ColorDrawable(_signed(0x552F6FDB))   # 细线：可点击的第一行
+            edge.setBounds(0, cutoff, width, cutoff + 1)
+            overlay.add(band)
+            overlay.add(edge)
+            self._dbg_overlay = (overlay, band, edge)
+            _trace("mark untouchable 0..%d w=%d" % (cutoff, width))
+        except Exception as error:
+            _log("mark untouchable", error)
 
     def _show_ime(self, view):
         try:
@@ -1310,11 +1407,12 @@ class _Page:
         except Exception as error:
             _log("hide ime", error)
 
-    def _edit_path(self, target=None, show_ime=True):
-        """把顶部标题位换成完整路径输入框（可复制、可编辑、回车跳转）。
+    def _edit_path(self, target=None, show_ime=False):
+        """把操作行里的路径框换成完整路径（可复制、可编辑、回车跳转）。
 
         target 为空时用当前目录；长按某个文件时传入该文件全路径，输入框里带文件名。
-        show_ime=False 用于多选态：只显示路径，不抢焦点、不弹软键盘，用户点它才编辑。
+        默认不弹软键盘、不抢焦点：键盘一旦弹起，第一次返回会被输入法吃掉，又要按两次。
+        用户点一下路径框（_focus_path_edit）才真正进入输入。
         """
         from android.view import View
 
@@ -1322,16 +1420,14 @@ class _Page:
             path = target or self.path
             self._path_editing = True
             self._path_edit_touched = False
-            self.title.setVisibility(View.GONE)
             self.path_edit.setText(path)
+            self.path_edit.setSelection(len(path))
             self.path_edit.setVisibility(View.VISIBLE)
+            self.bar_spacer.setVisibility(View.GONE)
+            self.path_edit.clearFocus()
             if show_ime:
-                self.path_edit.setSelection(len(path))
                 self.path_edit.requestFocus()
                 self._show_ime(self.path_edit)
-            else:
-                # 不抢焦点，也不留光标/选择手柄，避免看着像正在输入
-                self.path_edit.clearFocus()
             self._push_edit_back()
         except Exception as error:
             _log("edit path", error)
@@ -1360,7 +1456,7 @@ class _Page:
             _log("sync edit path", error)
 
     def _push_edit_back(self):
-        """编辑路径期间接管返回键：先收起编辑框，不退出页面。"""
+        """编辑路径期间接管返回键：一次完成——收起编辑框并继续返回（上级/退出）。"""
         self._pop_edit_back()
         try:
             from android.os import Build
@@ -1374,7 +1470,7 @@ class _Page:
             class EditBackProxy(dynamic_proxy(callback_cls)):
                 def onBackInvoked(self):
                     try:
-                        page._end_path_edit(commit=False)
+                        page._back_after_edit()
                     except BaseException as error:
                         _log("edit back", error)
 
@@ -1427,7 +1523,7 @@ class _Page:
             self._hide_ime(self.path_edit)
             self.path_edit.clearFocus()
             self.path_edit.setVisibility(View.GONE)
-            self.title.setVisibility(View.VISIBLE)
+            self.bar_spacer.setVisibility(View.VISIBLE)
             # 焦点还给根视图，后续返回键仍由页面的 handle_back 逐级处理
             self.root.requestFocus()
         except Exception as error:
@@ -1442,6 +1538,36 @@ class _Page:
         else:
             self.set_status("路径不存在：%s" % target)
             self._sync_title()
+
+    def _back_after_edit(self):
+        """编辑路径时按返回：一次完成——收起输入框，并继续执行正常的返回（上级/退出）。"""
+        try:
+            self._end_path_edit(commit=False)
+        except Exception as error:
+            _log("back after edit", error)
+        return self._back_step(from_edit=True)
+
+    def _back_step(self, from_edit=False):
+        """返回的公共逻辑：多选 → 退出搜索 → 上级目录 → 顶级目录退出。"""
+        if self.selected:
+            self.clear_selection()
+            return True
+        if self.mode == "search":
+            self.exit_search()
+            return True
+        if self.path in ("/", "", _ROOT):
+            if from_edit:
+                # 收起编辑框这一下已经算过"第一次返回"，直接退出，不用再按第二次
+                self.context.finish()
+            elif time.time() - self._last_back <= 2.0:
+                self.context.finish()
+            else:
+                self._last_back = time.time()
+                self.set_status("已到顶级目录，再按一次返回退出")
+                _toast(self.context, "再按一次返回退出")
+            return True
+        self.navigate(_parent(self.path))
+        return True
 
     def _icon_button(self, text, size):
         from android.view import Gravity
@@ -1688,25 +1814,8 @@ class _Page:
             return True
         self._back_stamp = now
         if getattr(self, "_path_editing", False):
-            self._end_path_edit(commit=False)
-            return True
-        if self.selected:
-            self.clear_selection()
-            return True
-        if self.mode == "search":
-            self.exit_search()
-            return True
-        if self.path in ("/", "", _ROOT):
-            now = time.time()
-            if now - self._last_back <= 2.0:
-                self.context.finish()
-            else:
-                self._last_back = now
-                self.set_status("已到顶级目录，再按一次返回退出")
-                _toast(self.context, "再按一次返回退出")
-            return True
-        self.navigate(_parent(self.path))
-        return True
+            return self._back_after_edit()
+        return self._back_step()
 
     # ---------------- 渲染
     def _render(self, keep_scroll=False):
@@ -1979,8 +2088,7 @@ class _Page:
 
     # ---------------- 标题 / 面包屑 / 底栏
     def _sync_title(self):
-        if getattr(self, "_path_editing", False):
-            return  # 正在编辑完整路径，标题先别覆盖输入框
+        # 标题在状态栏那一行常显，和操作行里的路径框互不干扰，编辑时也照样更新
         try:
             if self.mode == "search":
                 suffix = " · 搜索中…" if self.searching else ""
@@ -2001,8 +2109,10 @@ class _Page:
             if index:
                 sep = TextView(self.context)
                 sep.setText("/")
-                sep.setTextSize(10)
+                # 与蓝字同字号并垂直居中，基线才对得齐；否则 10sp 的斜杠会明显偏下
+                sep.setTextSize(11)
                 sep.setTextColor(_color(_MUTED))
+                sep.setGravity(Gravity.CENTER_VERTICAL)
                 sep.setPadding(_dp(self.context, 3), 0, _dp(self.context, 3), 0)
                 self.crumbs.addView(sep, LinearLayout.LayoutParams(
                     self._wrap, self._match))
@@ -2306,24 +2416,172 @@ class _Page:
         self._apply_bottom()
 
     # ---------------- 打开 / 分享
-    def open_file(self, path):
-        try:
-            from android.content import Intent
-            from android.net import Uri
-            from java.io import File
+    def _suffix_of(self, path):
+        """打开方式记忆的键：小写后缀（带点），没有后缀用空串。"""
+        return os.path.splitext(os.path.basename(path))[1].lower()
 
+    def _open_with_map(self):
+        if self._open_with_cache is None:
+            self._open_with_cache = _load_open_with(self.context)
+        return self._open_with_cache
+
+    def _open_targets(self, path):
+        """能打开该文件的应用：[(标签, 包名, Activity)]，取不到就返回空列表。"""
+        from android.content import Intent
+        from android.net import Uri
+        from java.io import File
+
+        items = []
+        try:
+            package_manager = self.context.getPackageManager()
+            intent = Intent(Intent.ACTION_VIEW)
+            intent.setDataAndType(Uri.fromFile(File(path)), _mime_of(path))
+            infos = package_manager.queryIntentActivities(intent, 0)
+            for index in range(int(infos.size())):
+                info = infos.get(index)
+                activity = info.activityInfo
+                try:
+                    label = str(info.loadLabel(package_manager))
+                except Exception:
+                    label = str(activity.packageName)
+                items.append((label, str(activity.packageName), str(activity.name)))
+        except Exception as error:
+            _log("open targets", error)
+        return items
+
+    def _launch_view(self, path, package=None, name=None):
+        from android.content import ComponentName, Intent
+        from android.net import Uri
+        from java.io import File
+
+        _relax_file_uri()
+        intent = Intent(Intent.ACTION_VIEW)
+        intent.setDataAndType(Uri.fromFile(File(path)), _mime_of(path))
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        intent.addFlags(0x00000001)  # FLAG_GRANT_READ_URI_PERMISSION
+        if package and name:
+            intent.setComponent(ComponentName(package, name))
+        self.context.startActivity(intent)
+
+    def open_file(self, path, choose=None):
+        """点文件：有记住的打开方式就直接用；没有（或指定 choose）就弹自己的选择框。"""
+        try:
             if not os.path.isfile(path):
                 self.set_status("文件不存在")
                 return
-            _relax_file_uri()
-            intent = Intent(Intent.ACTION_VIEW)
-            intent.setDataAndType(Uri.fromFile(File(path)), _mime_of(path))
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            intent.addFlags(0x00000001)  # FLAG_GRANT_READ_URI_PERMISSION
-            self.context.startActivity(Intent.createChooser(intent, "打开方式"))
+            suffix = self._suffix_of(path)
+            if choose is None:
+                # 先按后缀直接打开；记住的组件失效了就清掉，回落到选择框
+                choose = self._open_with_map().get(suffix)
+                if choose:
+                    try:
+                        self._launch_view(path, choose.get("package"), choose.get("activity"))
+                        return
+                    except Exception as error:
+                        _log("open remembered", error)
+                        self._open_with_map().pop(suffix, None)
+                        _save_open_with(self.context, self._open_with_map())
+            self._open_with_dialog(path, suffix)
         except Exception as error:
             _log("open file", error)
             self.set_status("没有可打开该文件的应用")
+
+    def _open_with_dialog(self, path, suffix):
+        """打开方式选择框：勾选"记住"后，同后缀的文件以后点一下就直接用它打开。"""
+        from android.app import AlertDialog
+        from android.view import ViewGroup
+        from android.widget import CheckBox, LinearLayout, ScrollView, TextView
+
+        context = self.context
+        targets = self._open_targets(path)
+        if not targets:
+            self.set_status("没有可打开该文件的应用")
+            return
+        remembered = self._open_with_map().get(suffix) or {}
+        current = (str(remembered.get("package") or ""), str(remembered.get("activity") or ""))
+
+        box = LinearLayout(context)
+        box.setOrientation(LinearLayout.VERTICAL)
+        box.setPadding(_dp(context, 18), _dp(context, 10), _dp(context, 18), _dp(context, 6))
+
+        check = CheckBox(context)
+        check.setText("记住，以后 %s 都用它打开" % (suffix or "这类文件"))
+        check.setChecked(True)
+        check.setTextSize(12)
+        check.setTextColor(_color(_INK))
+        box.addView(check, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                                                    ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        holder = {"dialog": None}
+
+        def pick(package, name):
+            if check.isChecked():
+                self._open_with_map()[suffix] = {"package": package, "activity": name}
+                _save_open_with(self.context, self._open_with_map())
+            dialog = holder.get("dialog")
+            if dialog is not None:
+                try:
+                    dialog.dismiss()
+                except Exception:
+                    pass
+            try:
+                self._launch_view(path, package, name)
+            except Exception as error:
+                _log("open with pick", error)
+                self.set_status("打开失败：%s" % error)
+
+        for label, package, name in targets:
+            row = LinearLayout(context)
+            row.setOrientation(LinearLayout.VERTICAL)
+            row.setPadding(_dp(context, 6), _dp(context, 8), _dp(context, 6), _dp(context, 8))
+            row.setBackground(_rounded(context, _SOFT, 12))
+
+            text = TextView(context)
+            text.setText(label + ("（已记住）" if (package, name) == current else ""))
+            text.setTextSize(14)
+            text.setTextColor(_color(_INK if (package, name) != current else _ACCENT))
+            text.setSingleLine(True)
+            text.setEllipsize(_ellipsize_end())
+            row.addView(text, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                                                        ViewGroup.LayoutParams.WRAP_CONTENT))
+
+            where = TextView(context)
+            where.setText(package)
+            where.setTextSize(10)
+            where.setTextColor(_color(_MUTED))
+            where.setSingleLine(True)
+            where.setEllipsize(_ellipsize_middle())
+            row.addView(where, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                                                         ViewGroup.LayoutParams.WRAP_CONTENT))
+
+            row.setOnClickListener(_click_class()(
+                lambda package=package, name=name: pick(package, name)))
+            params = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                                              ViewGroup.LayoutParams.WRAP_CONTENT)
+            params.topMargin = _dp(context, 4)
+            box.addView(row, params)
+
+        scroll = ScrollView(context)
+        scroll.addView(box, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                                                   ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        builder = AlertDialog.Builder(context)
+        builder.setTitle("打开方式：%s" % os.path.basename(path))
+        builder.setView(scroll)
+        builder.setNegativeButton("取消", None)
+        holder["dialog"] = builder.show()
+        self._open_dialog = holder
+
+    def open_with_selected(self):
+        """多选态底部「打开方式」：强制弹选择框，用来改掉已经记住的打开方式。"""
+        files = [path for path in self.selected if os.path.isfile(path)]
+        if not files:
+            self.set_status("只支持对单个文件选择打开方式")
+            return
+        if len(files) > 1:
+            self.set_status("只能对单个文件选择打开方式")
+            return
+        self.open_file(files[0], choose=True)
 
     def do_share(self):
         paths = [path for path in self.selected if os.path.isfile(path)]
