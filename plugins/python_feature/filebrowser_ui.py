@@ -1118,6 +1118,9 @@ class _Page:
         self._back_callback = None
         self._search_runnable = _runnable_class()(self._run_search)
         self._clear_status_runnable = None
+        self._reveal = None          # 待定位的目标路径（跳目录后滚动到它）
+        self._search_back = None     # 「所在文件夹」跳走前的搜索现场（返回时恢复）
+        self._restoring_search = False
         self._trace_init = True
         self._build()
         self.navigate(self.path, keep_scroll=False)
@@ -1273,7 +1276,12 @@ class _Page:
         self.list_box.setBackgroundColor(_color(_BAR_BG))
         self.list_box.setMotionEventSplittingEnabled(False)
         self.scroll.addView(self.list_box, ViewGroup.LayoutParams(match, wrap))
-        root.addView(self.scroll, LinearLayout.LayoutParams(match, 0, 1.0))
+        # 列表与底栏叠在同一个 Frame 里：底栏半透明，滚动到的条目能从它下面透出来
+        from android.widget import FrameLayout
+
+        self.list_frame = FrameLayout(context)
+        self.list_frame.addView(self.scroll, FrameLayout.LayoutParams(match, match))
+        root.addView(self.list_frame, LinearLayout.LayoutParams(match, 0, 1.0))
 
         # 状态栏（操作结果提示）
         self.status = TextView(context)
@@ -1291,10 +1299,14 @@ class _Page:
         bottom = LinearLayout(context)
         bottom.setOrientation(LinearLayout.HORIZONTAL)
         bottom.setGravity(Gravity.CENTER_VERTICAL)
-        bottom.setBackgroundColor(_color(_BAR_BG))
-        bottom.setPadding(_dp(context, 6), 0, _dp(context, 6), 0)
-        root.addView(bottom, LinearLayout.LayoutParams(match, _dp(context, 46)))
+        # 底栏悬浮在列表之上、80% 不透明：滚动的条目从下面隐隐透出，按钮文字仍然清楚
+        bottom.setBackgroundColor(_color("#CCFFFFFF"))
+        bottom.setPadding(_dp(context, 2), _dp(context, 2), _dp(context, 2), _dp(context, 2))
+        self.bottom_lp = FrameLayout.LayoutParams(match, _dp(context, 46), Gravity.BOTTOM)
+        self.list_frame.addView(bottom, self.bottom_lp)
         self.bottom = bottom
+        # 列表底部留出底栏高度，最后几条不会被底栏永远遮住
+        self.list_box.setPadding(0, 0, 0, _dp(context, 46))
 
         self.normal_box = LinearLayout(context)
         self.normal_box.setOrientation(LinearLayout.HORIZONTAL)
@@ -1317,32 +1329,65 @@ class _Page:
         self.btn_refresh.setOnClickListener(_click_class()(lambda: self.navigate(self.path)))
         self.normal_box.addView(self.btn_refresh, LinearLayout.LayoutParams(0, match, 1.0))
 
+        # 多选操作栏：两行分类铺开，所有动作常显，不藏进「更多」菜单
+        # 第一行＝定位 / 查看 / 选择，第二行＝文件操作
         self.select_box = LinearLayout(context)
-        self.select_box.setOrientation(LinearLayout.HORIZONTAL)
-        self.select_box.setGravity(Gravity.CENTER_VERTICAL)
+        self.select_box.setOrientation(LinearLayout.VERTICAL)
         self.select_box.setVisibility(View.GONE)
         bottom.addView(self.select_box, LinearLayout.LayoutParams(0, match, 1.0))
 
+        # 上排＝文件操作，下排＝选择与定位
+        self.select_row_ops = LinearLayout(context)
+        self.select_row_ops.setOrientation(LinearLayout.HORIZONTAL)
+        self.select_row_ops.setGravity(Gravity.CENTER_VERTICAL)
+        self.select_box.addView(self.select_row_ops, LinearLayout.LayoutParams(match, 0, 1.0))
+
+        self.select_row_sel = LinearLayout(context)
+        self.select_row_sel.setOrientation(LinearLayout.HORIZONTAL)
+        self.select_row_sel.setGravity(Gravity.CENTER_VERTICAL)
+        self.select_box.addView(self.select_row_sel, LinearLayout.LayoutParams(match, 0, 1.0))
+
+        # 上排：复制 / 移动 / 改名 / 删除 / 打开方式
+        for label, handler, color in (("复制", self.do_copy, None),
+                                      ("移动", self.do_move, None),
+                                      ("改名", self.do_rename, None),
+                                      ("删除", self.do_delete, "#D93025"),
+                                      ("打开方式", self.open_with_selected, None)):
+            button = self._bar_button(label)
+            if color:
+                button.setTextColor(_color(color))
+            button.setOnClickListener(_click_class()(handler))
+            self.select_row_ops.addView(button, LinearLayout.LayoutParams(0, match, 1.0))
+
+        # 下排：已选 / 全选 / 反选 / [所在文件夹] / 分享 / 取消
         self.sel_count = self._bar_button("已选 0")
         self.sel_count.setTextColor(_color(_ACCENT))
-        self.select_box.addView(self.sel_count, LinearLayout.LayoutParams(0, match, 1.15))
+        self.select_row_sel.addView(self.sel_count, LinearLayout.LayoutParams(0, match, 1.2))
 
-        for label, handler, weight in (("全选", self.select_all, 1.0),
-                                       ("反选", self.invert_selection, 1.0),
-                                       ("复制", self.do_copy, 1.0), ("移动", self.do_move, 1.0),
-                                       ("删除", self.do_delete, 1.0), ("改名", self.do_rename, 1.0),
-                                       ("分享", self.do_share, 1.0),
-                                       # 单个文件：重新选打开方式（可改掉已记住的）
-                                       ("打开方式", self.open_with_selected, 1.45),
-                                       ("取消", self.clear_selection, 1.0)):
+        for label, handler in (("全选", self.select_all), ("反选", self.invert_selection)):
             button = self._bar_button(label)
             button.setOnClickListener(_click_class()(handler))
-            self.select_box.addView(button, LinearLayout.LayoutParams(0, match, weight))
+            self.select_row_sel.addView(button, LinearLayout.LayoutParams(0, match, 1.0))
+
+        # 「所在文件夹」只在搜索模式出现：搜索结果跳目录才有意义
+        self.btn_reveal = self._bar_button("所在文件夹")
+        self.btn_reveal.setTextColor(_color(_ACCENT))
+        self.btn_reveal.setOnClickListener(_click_class()(self.open_containing_folder))
+        self.btn_reveal.setVisibility(View.GONE)
+        self.select_row_sel.addView(self.btn_reveal, LinearLayout.LayoutParams(0, match, 1.6))
+
+        for label, handler, color in (("分享", self.do_share, None),
+                                      ("取消", self.clear_selection, _MUTED)):
+            button = self._bar_button(label)
+            if color:
+                button.setTextColor(_color(color))
+            button.setOnClickListener(_click_class()(handler))
+            self.select_row_sel.addView(button, LinearLayout.LayoutParams(0, match, 1.0))
 
         # 长按底部（含各按钮）→ 顶部换成可编辑的完整路径；点面包屑空白处同样是编辑（见上）
         for holder in (self.status, self.crumb_scroll, bottom, self.normal_box, self.select_box):
             holder.setOnLongClickListener(_long_click_class()(self._edit_path))
-        for box in (self.normal_box, self.select_box):
+        for box in (self.normal_box, self.select_box, self.select_row_ops, self.select_row_sel):
             for index in range(box.getChildCount()):
                 box.getChildAt(index).setOnLongClickListener(_long_click_class()(self._edit_path))
 
@@ -1555,6 +1600,8 @@ class _Page:
         if self.mode == "search":
             self.exit_search()
             return True
+        if self._restore_search_back():
+            return True
         if self.path in ("/", "", _ROOT):
             if from_edit:
                 # 收起编辑框这一下已经算过"第一次返回"，直接退出，不用再按第二次
@@ -1678,6 +1725,7 @@ class _Page:
             self.entries = items
             self._render(keep_scroll)
             self._sync_title()
+            self._apply_reveal()
         _post(apply)
         return True
 
@@ -2133,8 +2181,18 @@ class _Page:
         selecting = bool(self.selected)
         self.normal_box.setVisibility(View.GONE if selecting else View.VISIBLE)
         self.select_box.setVisibility(View.VISIBLE if selecting else View.GONE)
+        # 两行操作栏多占一行高度：46dp（浏览态） <-> 88dp（多选态）
+        try:
+            self.bottom_lp.height = _dp(self.context, 88 if selecting else 46)
+            self.list_box.setPadding(0, 0, 0, self.bottom_lp.height)
+            self.bottom.requestLayout()
+        except Exception as error:
+            _log("bottom height", error)
         if selecting:
             self.sel_count.setText("已选 %d" % len(self.selected))
+            # 「所在文件夹」只在搜索模式出现
+            self.btn_reveal.setVisibility(
+                View.VISIBLE if self.mode == "search" else View.GONE)
         with _CLIP_LOCK:
             ready = bool(_CLIP.get("paths"))
         self.btn_paste.setTextColor(_color(_INK if ready else "#B9C0C8"))
@@ -2929,6 +2987,82 @@ class _Page:
 
         _dialog_choice(self.context, "排序与显示", options, self.sort_key, pick)
 
+    # ---------------- 搜索结果定位
+    def open_containing_folder(self):
+        """跳到选中条目所在目录，并在列表里定位到它。
+
+        搜索结果是跨目录的，光跳到目录没用，
+        所以跳过去之后把目标行滚动到视野内。
+        """
+        if not self.selected:
+            return
+        target = self.selected[-1]
+        folder = _parent(target)
+        if not os.path.isdir(folder):
+            self.set_status("所在目录不存在：%s" % folder)
+            return
+        name = os.path.basename(target.rstrip("/")) or target
+        if self.mode == "search":
+            # 记住搜索现场：跳走之后按返回还能回到搜索结果和滚动位置
+            self._search_back = {"query": self.search_query,
+                                 "scroll": int(self.scroll.getScrollY()),
+                                 "entries": self.entries}
+        self.clear_selection()
+        if self.mode == "search":
+            self.mode = "browse"
+            self._hide_search()
+        self.set_status("打开 %s 所在文件夹" % name)
+        self._reveal = target
+        self.navigate(folder, keep_scroll=False)
+
+    def _apply_reveal(self):
+        """跳到所在目录后，把目标行滚到视野内。"""
+        target = getattr(self, "_reveal", None)
+        if not target:
+            return
+        self._reveal = None
+        ref = self._rows.get(target)
+        if ref is None:
+            return
+        try:
+            self.scroll.smoothScrollTo(0, max(0, int(ref[0].getTop()) - self._row_pitch))
+        except Exception as error:
+            _log("reveal scroll", error)
+
+    def _restore_search_back(self):
+        """从「所在文件夹」跳出去之后按返回：回到搜索态，带原关键词和滚动位置。"""
+        state = getattr(self, "_search_back", None)
+        if not state:
+            return False
+        self._search_back = None
+        query = state.get("query") or ""
+        if not query:
+            return False
+        from android.view import View
+
+        self.mode = "search"
+        self.search_query = query
+        self.crumb_scroll.setVisibility(View.GONE)
+        self.search_bar.setVisibility(View.VISIBLE)
+        self._restoring_search = True
+        try:
+            self.search_edit.setText(query)
+            self.search_edit.clearFocus()
+        except Exception as error:
+            _log("restore search text", error)
+        finally:
+            self._restoring_search = False
+        self.entries = state.get("entries") or []
+        self.selected = []
+        self.searching = False
+        self._render()
+        self._apply_bottom()
+        self._sync_title()
+        self._saved_scroll = int(state.get("scroll") or 0)
+        self._kick_grow()
+        self.set_status("已回到搜索结果：%s" % query)
+        return True
+
     # ---------------- 搜索
     def enter_search(self):
         from android.view import View
@@ -2979,6 +3113,8 @@ class _Page:
             pass
 
     def _on_search_text(self, text):
+        if getattr(self, "_restoring_search", False):
+            return      # 从「所在文件夹」返回时回填文字，不要触发重新搜索
         self.search_query = str(text or "").strip()
         handler = _handler()
         handler.removeCallbacks(self._search_runnable)
